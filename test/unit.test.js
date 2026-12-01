@@ -283,6 +283,70 @@ test('switchBlockReason：超速拦切，临期超速仍可切换', async () => 
   }
 });
 
+test('skipExpiring：临期白名单不判临期、不用席位第二档、不进推送', async () => {
+  const { isExpiringMember, switchBlockReason } = await import('../src/account-switch.js');
+  const { maxUsersForMember } = await import('../src/account-presence.js');
+  const { isExpiringSwitchableMember } = await import('../src/notify.js');
+  const prevBlock = process.env.BLOCK_SPEEDING_SWITCH;
+  const prevExempt = process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT;
+  const prevPro = process.env.PRO_MAX_USERS;
+  process.env.BLOCK_SPEEDING_SWITCH = 'true';
+  process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT = 'false';
+  process.env.PRO_MAX_USERS = '2,4';
+  try {
+    await loadAppConfig();
+    const nowMs = Date.parse('2026-11-20T12:00:00+08:00');
+    const resetIso = '2026-11-23T00:00:00+08:00';
+    const base = {
+      id: 'whitelist',
+      planName: 'Pro',
+      lastSnapshot: {
+        meters: { totalPercentUsed: 40 },
+        window: {
+          startIso: '2026-11-01T00:00:00+08:00',
+          resetIso,
+        },
+      },
+    };
+    assert.equal(isExpiringMember(base, nowMs), true);
+    assert.equal(isExpiringSwitchableMember(base, nowMs), true);
+    assert.equal(maxUsersForMember(base), 4);
+
+    const skipped = { ...base, skipExpiring: true };
+    assert.equal(isExpiringMember(skipped, nowMs), false);
+    assert.equal(isExpiringSwitchableMember(skipped, nowMs), false);
+    assert.equal(maxUsersForMember(skipped), 2);
+
+    // 白名单后不再按临期豁免超速拦切
+    const speedingSkipped = {
+      id: 'speeding-skipped',
+      skipExpiring: true,
+      lastSnapshot: {
+        meters: { totalPercentUsed: 85 },
+        window: {
+          startIso: '2026-11-18T00:00:00+08:00',
+          resetIso,
+        },
+      },
+    };
+    assert.equal(isExpiringMember(speedingSkipped, nowMs), false);
+    assert.match(switchBlockReason(speedingSkipped, { nowMs }), /超速/);
+    // 去掉白名单则临期优先，超速也可切
+    assert.equal(
+      switchBlockReason({ ...speedingSkipped, skipExpiring: false }, { nowMs }),
+      null,
+    );
+  } finally {
+    if (prevBlock === undefined) delete process.env.BLOCK_SPEEDING_SWITCH;
+    else process.env.BLOCK_SPEEDING_SWITCH = prevBlock;
+    if (prevExempt === undefined) delete process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT;
+    else process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT = prevExempt;
+    if (prevPro === undefined) delete process.env.PRO_MAX_USERS;
+    else process.env.PRO_MAX_USERS = prevPro;
+    await loadAppConfig();
+  }
+});
+
 test('maxUsersForMember 临期账号用第二档席位', async () => {
   const { maxUsersForMember } = await import('../src/account-presence.js');
   const prev = process.env.PRO_MAX_USERS;

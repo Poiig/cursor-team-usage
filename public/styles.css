@@ -2250,6 +2250,12 @@ td.cell-time {
   font-weight: 550;
 }
 
+.sheet .switch.member-skip-expiring {
+  display: inline-flex;
+  margin: 4px 0 2px;
+  font-weight: 500;
+}
+
 .sheet textarea {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;

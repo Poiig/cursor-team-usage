@@ -37,6 +37,7 @@ let side = null;
  *   email?: string,
  *   hostname?: string | null,
  *   source?: 'manual' | 'report',
+ *   skipExpiring?: boolean,
  *   tokenExpiresAt?: string | null,
  *   planName?: string | null,
  *   membershipType?: string | null,
@@ -170,6 +171,7 @@ export function toPublicMember(m) {
     email: m.email ?? m.lastSnapshot?.email,
     hostname: m.hostname ?? null,
     source: normalizeMemberSource(m.source),
+    skipExpiring: Boolean(m.skipExpiring),
     tokenHint: maskToken(m.cookieValue),
     tokenExpiresAt: m.tokenExpiresAt ?? tokenExpiresAtIso(m.cookieValue),
     planName: m.planName ?? m.lastSnapshot?.plan?.planName ?? null,
@@ -231,7 +233,7 @@ export async function addMember(input) {
 
 /**
  * @param {string} id
- * @param {{ displayName?: string, sessionToken?: string }} patch
+ * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean }} patch
  */
 export async function updateMember(id, patch) {
   const store = await readStore();
@@ -256,6 +258,9 @@ export async function updateMember(id, patch) {
   }
   if (patch.hostname != null) {
     member.hostname = String(patch.hostname).trim() || null;
+  }
+  if (patch.skipExpiring != null) {
+    member.skipExpiring = Boolean(patch.skipExpiring);
   }
   // 只有网页改 Token 才升为人工号；改显示名不应把插件上报号标成「人工」
   if (patch.sessionToken != null && String(patch.sessionToken).trim()) {

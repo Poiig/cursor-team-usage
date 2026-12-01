@@ -118,7 +118,8 @@ export function maxUsersForMember(member) {
     }
   }
   if (!tier) return null;
-  // 临期账号用第二档（更宽松）；与看板「临期」同口径（周订用独立阈值）
+  // 临期白名单不走第二档；其余与看板「临期」同口径（周订用独立阈值）
+  if (member?.skipExpiring) return tier.normal;
   const days = daysUntilReset(member?.lastSnapshot?.window?.resetIso);
   const expiring =
     days != null && days <= getExpiringWithinDaysForSnapshot(member?.lastSnapshot);

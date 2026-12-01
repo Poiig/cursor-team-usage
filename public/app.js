@@ -52,6 +52,8 @@ const els = {
   onboardingProgress: document.getElementById('onboardingProgress'),
   onboardingContent: document.getElementById('onboardingContent'),
   displayName: document.getElementById('fieldDisplayName'),
+  skipExpiring: document.getElementById('fieldSkipExpiring'),
+  skipExpiringRow: document.getElementById('memberSkipExpiringRow'),
   memberMethodTabs: document.getElementById('memberMethodTabs'),
   memberMethodLocal: document.getElementById('memberMethodLocal'),
   memberMethodOauth: document.getElementById('memberMethodOauth'),
@@ -248,10 +250,10 @@ function expiringWithinDaysFor(member) {
 
 /**
  * 非异常且额度周期在临期阈值内重置（含已到期）→ 临期。
- * 异常优先归异常，不重复计入临期。
+ * 异常优先归异常，不重复计入临期；白名单账号永不判临期。
  */
 function isExpiringMember(member) {
-  if (!member || isAbnormalMember(member)) return false;
+  if (!member || member.skipExpiring || isAbnormalMember(member)) return false;
   const days = daysUntil(member.lastSnapshot?.window?.resetIso);
   return days != null && days <= expiringWithinDaysFor(member);
 }
@@ -549,11 +551,14 @@ function metaChips(member) {
     member.source === 'manual'
       ? '<span class="chip neutral" title="本机导入 / OAuth 登录入池；仅改显示名不会标人工">人工</span>'
       : '';
+  const skipExpiringChip = member.skipExpiring
+    ? '<span class="chip neutral" title="不参与临期筛选、企微推送与席位第二档">临期白名单</span>'
+    : '';
   const syncedChip =
     syncedText == null
       ? '<span class="chip neutral">额度尚未更新</span>'
       : `<span class="chip neutral" title="自动调用 API 获取额度的时间">额度更新 ${escapeHtml(syncedText)}</span>`;
-  return `${remainChip}${resetChip}${tokenChip}${sourceChip}${syncedChip}`;
+  return `${remainChip}${resetChip}${tokenChip}${sourceChip}${skipExpiringChip}${syncedChip}`;
 }
 
 function personDetailHref(username) {
@@ -2664,6 +2669,7 @@ function setMemberMethod(method) {
   els.memberMethodLocal?.classList.toggle('hidden', memberMethod !== 'local');
   els.memberMethodOauth?.classList.toggle('hidden', memberMethod !== 'oauth');
   els.btnSaveDisplayNameOnly?.classList.toggle('hidden', !editing?.id);
+  els.skipExpiringRow?.classList.toggle('hidden', !editing?.id);
   if (els.btnSaveMember) {
     els.btnSaveMember.textContent =
       memberMethod === 'oauth'
@@ -2683,6 +2689,7 @@ function openMemberDialog(member = null) {
   stopOauthPoll();
   els.dialogTitle.textContent = member ? '更新账号' : '添加账号';
   els.displayName.value = member?.displayName || '';
+  if (els.skipExpiring) els.skipExpiring.checked = Boolean(member?.skipExpiring);
   if (els.oauthLoginHint) {
     els.oauthLoginHint.textContent =
       '将打开 Cursor 登录页；在浏览器完成登录后，看板会自动入池（约 5 分钟内有效）。';
@@ -3281,9 +3288,12 @@ els.btnSaveDisplayNameOnly?.addEventListener('click', async () => {
   try {
     await api(`/api/members/${editing.id}`, {
       method: 'PUT',
-      body: JSON.stringify({ displayName }),
+      body: JSON.stringify({
+        displayName,
+        skipExpiring: Boolean(els.skipExpiring?.checked),
+      }),
     });
-    toast('已更新显示名');
+    toast('已保存设置');
     closeMemberDialog();
     await load();
   } catch (e) {
@@ -3371,7 +3381,11 @@ els.list.addEventListener('click', async (event) => {
 
     if (action === 'edit') {
       if (!isAdmin()) return toast('需要管理员权限');
-      openMemberDialog({ id, displayName: member?.displayName || '' });
+      openMemberDialog({
+        id,
+        displayName: member?.displayName || '',
+        skipExpiring: Boolean(member?.skipExpiring),
+      });
       return;
     }
 

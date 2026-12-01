@@ -224,7 +224,9 @@ function daysUntilReset(iso, nowMs = Date.now()) {
  * @param {number} [nowMs]
  */
 export function isExpiringMember(member, nowMs = Date.now()) {
-  if (!member || member.lastError || isFreePlanMember(member)) return false;
+  if (!member || member.skipExpiring || member.lastError || isFreePlanMember(member)) {
+    return false;
+  }
   const used = usageTotalPercentOf(member);
   if (used != null && used >= 100) return false;
   const days = daysUntilReset(member.lastSnapshot?.window?.resetIso, nowMs);

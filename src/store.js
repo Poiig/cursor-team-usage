@@ -43,7 +43,7 @@ export async function addMember(input) {
 
 /**
  * @param {string} id
- * @param {{ displayName?: string, sessionToken?: string }} patch
+ * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean }} patch
  */
 export async function updateMember(id, patch) {
   return api().updateMember(id, patch);

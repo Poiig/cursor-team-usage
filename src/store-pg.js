@@ -41,6 +41,7 @@ let pool = null;
  *   email?: string,
  *   hostname?: string | null,
  *   source?: 'manual' | 'report',
+ *   skipExpiring?: boolean,
  *   tokenExpiresAt?: string | null,
  *   planName?: string | null,
  *   membershipType?: string | null,
@@ -87,6 +88,7 @@ function rowToMember(row) {
     email: row.email ?? undefined,
     hostname: row.hostname ?? null,
     source: normalizeMemberSource(row.source),
+    skipExpiring: Boolean(row.skip_expiring),
     tokenExpiresAt: row.token_expires_at
       ? new Date(row.token_expires_at).toISOString()
       : tokenExpiresAtIso(row.cookie_value),
@@ -121,6 +123,7 @@ export function toPublicMember(m) {
     email: m.email ?? m.lastSnapshot?.email,
     hostname: m.hostname ?? null,
     source: normalizeMemberSource(m.source),
+    skipExpiring: Boolean(m.skipExpiring),
     tokenHint: maskToken(m.cookieValue),
     tokenExpiresAt: m.tokenExpiresAt ?? tokenExpiresAtIso(m.cookieValue),
     planName: m.planName ?? m.lastSnapshot?.plan?.planName ?? null,
@@ -190,7 +193,8 @@ export async function init() {
       ADD COLUMN IF NOT EXISTS prev_cycle_summary JSONB,
       ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'report',
       ADD COLUMN IF NOT EXISTS prev_cookie_value TEXT,
-      ADD COLUMN IF NOT EXISTS prev_email TEXT
+      ADD COLUMN IF NOT EXISTS prev_email TEXT,
+      ADD COLUMN IF NOT EXISTS skip_expiring BOOLEAN NOT NULL DEFAULT FALSE
   `);
   await db().query(`
     CREATE TABLE IF NOT EXISTS usage_events (
@@ -538,7 +542,7 @@ export async function addMember(input) {
 
 /**
  * @param {string} id
- * @param {{ displayName?: string, sessionToken?: string, hostname?: string }} patch
+ * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean }} patch
  */
 export async function updateMember(id, patch) {
   const member = await getMemberInternal(id);
@@ -548,6 +552,7 @@ export async function updateMember(id, patch) {
   let cookieValue = member.cookieValue;
   let userId = member.userId;
   let hostname = member.hostname ?? null;
+  let skipExpiring = Boolean(member.skipExpiring);
   let tokenExpiresAt = member.tokenExpiresAt ?? tokenExpiresAtFromCookie(cookieValue);
 
   if (patch.displayName != null) {
@@ -569,13 +574,16 @@ export async function updateMember(id, patch) {
   if (patch.hostname != null) {
     hostname = String(patch.hostname).trim() || null;
   }
+  if (patch.skipExpiring != null) {
+    skipExpiring = Boolean(patch.skipExpiring);
+  }
 
   const now = new Date().toISOString();
   // 只有网页改 Token 才升为人工号；改显示名不应把插件上报号标成「人工」
   const promoteManual = Boolean(patch.sessionToken != null && String(patch.sessionToken).trim());
   if (promoteManual) {
     await db().query(
-      `UPDATE members SET display_name=$1, cookie_value=$2, user_id=$3, hostname=$4, token_expires_at=$5, source=$6, updated_at=$7 WHERE id=$8`,
+      `UPDATE members SET display_name=$1, cookie_value=$2, user_id=$3, hostname=$4, token_expires_at=$5, source=$6, skip_expiring=$7, updated_at=$8 WHERE id=$9`,
       [
         displayName,
         cookieValue,
@@ -583,14 +591,15 @@ export async function updateMember(id, patch) {
         hostname,
         tokenExpiresAt,
         MEMBER_SOURCE_MANUAL,
+        skipExpiring,
         now,
         id,
       ],
     );
   } else {
     await db().query(
-      `UPDATE members SET display_name=$1, cookie_value=$2, user_id=$3, hostname=$4, token_expires_at=$5, updated_at=$6 WHERE id=$7`,
-      [displayName, cookieValue, userId, hostname, tokenExpiresAt, now, id],
+      `UPDATE members SET display_name=$1, cookie_value=$2, user_id=$3, hostname=$4, token_expires_at=$5, skip_expiring=$6, updated_at=$7 WHERE id=$8`,
+      [displayName, cookieValue, userId, hostname, tokenExpiresAt, skipExpiring, now, id],
     );
   }
   const next = await getMemberInternal(id);

@@ -43,6 +43,7 @@ const sqlJsDir = path.dirname(require.resolve('sql.js'));
  *   email?: string,
  *   hostname?: string | null,
  *   source?: 'manual' | 'report',
+ *   skipExpiring?: boolean,
  *   tokenExpiresAt?: string | null,
  *   planName?: string | null,
  *   membershipType?: string | null,
@@ -97,6 +98,7 @@ function rowToMember(row) {
     email: row.email ?? undefined,
     hostname: row.hostname ?? null,
     source: normalizeMemberSource(row.source),
+    skipExpiring: Boolean(row.skip_expiring),
     tokenExpiresAt: row.token_expires_at ?? tokenExpiresAtIso(row.cookie_value),
     planName: row.plan_name ?? null,
     membershipType: row.membership_type ?? null,
@@ -156,6 +158,7 @@ export function toPublicMember(m) {
     email: m.email ?? m.lastSnapshot?.email,
     hostname: m.hostname ?? null,
     source: normalizeMemberSource(m.source),
+    skipExpiring: Boolean(m.skipExpiring),
     tokenHint: maskToken(m.cookieValue),
     tokenExpiresAt: m.tokenExpiresAt ?? tokenExpiresAtIso(m.cookieValue),
     planName: m.planName ?? m.lastSnapshot?.plan?.planName ?? null,
@@ -247,6 +250,8 @@ function ensureMemberColumns() {
     ['source', "TEXT NOT NULL DEFAULT 'report'"],
     ['prev_cookie_value', 'TEXT'],
     ['prev_email', 'TEXT'],
+    // 临期白名单：不参与临期筛选 / 推送 / 席位第二档
+    ['skip_expiring', 'INTEGER NOT NULL DEFAULT 0'],
   ];
   for (const [name, type] of extras) {
     if (!cols.has(name)) run(`ALTER TABLE members ADD COLUMN ${name} ${type}`);
@@ -784,7 +789,7 @@ export async function addMember(input) {
 
 /**
  * @param {string} id
- * @param {{ displayName?: string, sessionToken?: string, hostname?: string }} patch
+ * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean }} patch
  */
 export async function updateMember(id, patch) {
   const member = await getMemberInternal(id);
@@ -794,6 +799,7 @@ export async function updateMember(id, patch) {
   let cookieValue = member.cookieValue;
   let userId = member.userId;
   let hostname = member.hostname ?? null;
+  let skipExpiring = Boolean(member.skipExpiring);
   let tokenExpiresAt = member.tokenExpiresAt ?? tokenExpiresAtFromCookie(cookieValue);
 
   if (patch.displayName != null) {
@@ -815,6 +821,9 @@ export async function updateMember(id, patch) {
   if (patch.hostname != null) {
     hostname = String(patch.hostname).trim() || null;
   }
+  if (patch.skipExpiring != null) {
+    skipExpiring = Boolean(patch.skipExpiring);
+  }
 
   const now = new Date().toISOString();
   // 只有网页改 Token 才升为人工号；改显示名不应把插件上报号标成「人工」
@@ -823,7 +832,7 @@ export async function updateMember(id, patch) {
   );
   if (promoteManual) {
     run(
-      `UPDATE members SET display_name=?, cookie_value=?, user_id=?, hostname=?, token_expires_at=?, source=?, updated_at=? WHERE id=?`,
+      `UPDATE members SET display_name=?, cookie_value=?, user_id=?, hostname=?, token_expires_at=?, source=?, skip_expiring=?, updated_at=? WHERE id=?`,
       [
         displayName,
         cookieValue,
@@ -831,14 +840,24 @@ export async function updateMember(id, patch) {
         hostname,
         tokenExpiresAt,
         MEMBER_SOURCE_MANUAL,
+        skipExpiring ? 1 : 0,
         now,
         id,
       ],
     );
   } else {
     run(
-      `UPDATE members SET display_name=?, cookie_value=?, user_id=?, hostname=?, token_expires_at=?, updated_at=? WHERE id=?`,
-      [displayName, cookieValue, userId, hostname, tokenExpiresAt, now, id],
+      `UPDATE members SET display_name=?, cookie_value=?, user_id=?, hostname=?, token_expires_at=?, skip_expiring=?, updated_at=? WHERE id=?`,
+      [
+        displayName,
+        cookieValue,
+        userId,
+        hostname,
+        tokenExpiresAt,
+        skipExpiring ? 1 : 0,
+        now,
+        id,
+      ],
     );
   }
   await persist();
