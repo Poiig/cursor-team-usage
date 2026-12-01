@@ -2558,6 +2558,7 @@ test('wecom expiring notify: filter and body', async () => {
   const {
     buildExpiringNotifyText,
     daysUntilReset,
+    formatResetCountdown,
     isExpiringSwitchableMember,
     msUntilNextLocalTime,
     resolveWecomWebhookUrl,
@@ -2596,6 +2597,11 @@ test('wecom expiring notify: filter and body', async () => {
     },
   };
   assert.equal(daysUntilReset(resetSoon, now), 3);
+  assert.equal(
+    formatResetCountdown(new Date(now + 1 * 86400000 + 5 * 3600000).toISOString(), now),
+    '1 天 5 小时后重置',
+  );
+  assert.equal(formatResetCountdown(new Date(now + 5 * 3600000).toISOString(), now), '5 小时后重置');
   assert.equal(isExpiringSwitchableMember(ok, now), true);
   assert.equal(isExpiringSwitchableMember(full, now), false);
   assert.equal(isExpiringSwitchableMember(far, now), false);
@@ -2629,15 +2635,26 @@ test('wecom expiring notify: filter and body', async () => {
   };
   assert.equal(isExpiringSwitchableMember(heavyOk, heavyOkNow), true);
 
+  const xaiOk = {
+    id: 'xai-1',
+    displayName: 'xai-expiring',
+    totalPercentUsed: 30,
+    lastSnapshot: {
+      plan: { planName: 'Premium', includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY' },
+      window: { resetIso: resetSoon },
+      meters: { totalPercentUsed: 30 },
+    },
+  };
   const built = buildExpiringNotifyText({
-    members: [ok, full, far, free],
+    members: [ok, full, far, free, xaiOk],
     panelUrl: 'http://192.168.1.1:3780/',
     nowMs: now,
   });
-  assert.equal(built.count, 1);
+  assert.equal(built.count, 2);
   assert.doesNotMatch(built.text, /expiring-ok/);
   assert.doesNotMatch(built.text, /剩余 100%/);
-  assert.match(built.text, /剩余 60%/);
+  assert.match(built.text, /Cursor订阅 · 剩余 60%/);
+  assert.match(built.text, /XAI统一订阅 · 剩余 70%/);
   assert.match(built.text, /http:\/\/192\.168\.1\.1:3780/);
   assert.match(built.text, /Cursor Team Usage/);
   assert.match(built.text, /切换后按需使用额度和模型。/);

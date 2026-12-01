@@ -6,12 +6,20 @@
 import { computeUsagePace } from '../public/shared.js';
 import { enrichMembersWithPresence } from './account-presence.js';
 import { isExpiringMember, switchBlockReason, usageTotalPercentOf } from './account-switch.js';
-import { getNotifyConfig } from './config.js';
+import { getNotifyConfig, isWeeklyUsageSnapshot } from './config.js';
 import { listMembers } from './store.js';
 import { writeAppLog } from './app-log.js';
 
 /** 没有账单窗口、算不出节奏时的兜底：已用超过此比例不算充足。 */
 export const SUFFICIENT_USED_MAX = 80;
+
+/**
+ * 推送用的订阅族：周额度窗 = XAI 统一订阅，其余按 Cursor 老订阅。
+ * @param {any} member
+ */
+export function notifySubscriptionLabel(member) {
+  return isWeeklyUsageSnapshot(member?.lastSnapshot) ? 'XAI统一订阅' : 'Cursor订阅';
+}
 
 const WECOM_WEBHOOK_BASE = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send';
 
@@ -45,6 +53,27 @@ export function daysUntilReset(iso, nowMs = Date.now()) {
   const ms = t - nowMs;
   if (ms <= 0) return 0;
   return Math.max(1, Math.ceil(ms / 86400000));
+}
+
+/**
+ * 推送用重置倒计时：精确到天+小时（如「1 天 5 小时后重置」）。
+ * @param {unknown} iso
+ * @param {number} [nowMs]
+ */
+export function formatResetCountdown(iso, nowMs = Date.now()) {
+  if (!iso) return '重置日未知';
+  const t = new Date(String(iso)).getTime();
+  if (Number.isNaN(t)) return '重置日未知';
+  const ms = t - nowMs;
+  if (ms <= 0) return '今日重置';
+  const dayMs = 86400000;
+  const hourMs = 3600000;
+  const days = Math.floor(ms / dayMs);
+  const hours = Math.floor((ms % dayMs) / hourMs);
+  if (days > 0 && hours > 0) return `${days} 天 ${hours} 小时后重置`;
+  if (days > 0) return `${days} 天后重置`;
+  if (hours > 0) return `${hours} 小时后重置`;
+  return '不足 1 小时后重置';
 }
 
 /**
@@ -114,10 +143,8 @@ export function buildExpiringNotifyText(input) {
     for (const m of candidates.slice(0, 15)) {
       const used = usageTotalPercentOf(m);
       const left = used == null ? '—' : `${Math.max(0, Math.round((100 - used) * 10) / 10)}%`;
-      const days = daysUntilReset(m.lastSnapshot?.window?.resetIso, nowMs);
-      const resetLabel =
-        days == null ? '重置日未知' : days === 0 ? '今日重置' : `${days} 天后重置`;
-      lines.push(`· 剩余 ${left} · ${resetLabel}`);
+      const resetLabel = formatResetCountdown(m.lastSnapshot?.window?.resetIso, nowMs);
+      lines.push(`· ${notifySubscriptionLabel(m)} · 剩余 ${left} · ${resetLabel}`);
     }
     if (candidates.length > 15) {
       lines.push(`…另有 ${candidates.length - 15} 个账号，详见看板`);
