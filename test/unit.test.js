@@ -317,25 +317,36 @@ test('skipExpiring：临期白名单不判临期、不用席位第二档、不�
     assert.equal(isExpiringSwitchableMember(skipped, nowMs), false);
     assert.equal(maxUsersForMember(skipped), 2);
 
-    // 白名单后不再按临期豁免超速拦切
-    const speedingSkipped = {
-      id: 'speeding-skipped',
-      skipExpiring: true,
+    // 超速拦切用长周期窗口（与 switchBlockReason 用例同口径，避免短窗在 UTC CI 上不算超速）
+    const speedingFar = {
+      id: 'speeding-far-skipped',
       lastSnapshot: {
-        meters: { totalPercentUsed: 85 },
+        meters: { totalPercentUsed: 50 },
         window: {
-          startIso: '2026-11-18T00:00:00+08:00',
+          startIso: '2026-11-19T00:00:00+08:00',
+          resetIso: '2026-12-10T00:00:00+08:00',
+        },
+      },
+    };
+    assert.match(switchBlockReason(speedingFar, { nowMs }), /超速/);
+    assert.match(
+      switchBlockReason({ ...speedingFar, skipExpiring: true }, { nowMs }),
+      /超速/,
+    );
+    // 临期窗 + 白名单：不再临期；去掉白名单则临期优先，超速也可切
+    const nearSpeeding = {
+      id: 'near-speeding',
+      lastSnapshot: {
+        meters: { totalPercentUsed: 50 },
+        window: {
+          startIso: '2026-11-19T00:00:00+08:00',
           resetIso,
         },
       },
     };
-    assert.equal(isExpiringMember(speedingSkipped, nowMs), false);
-    assert.match(switchBlockReason(speedingSkipped, { nowMs }), /超速/);
-    // 去掉白名单则临期优先，超速也可切
-    assert.equal(
-      switchBlockReason({ ...speedingSkipped, skipExpiring: false }, { nowMs }),
-      null,
-    );
+    assert.equal(isExpiringMember({ ...nearSpeeding, skipExpiring: true }, nowMs), false);
+    assert.equal(isExpiringMember(nearSpeeding, nowMs), true);
+    assert.equal(switchBlockReason(nearSpeeding, { nowMs }), null);
   } finally {
     if (prevBlock === undefined) delete process.env.BLOCK_SPEEDING_SWITCH;
     else process.env.BLOCK_SPEEDING_SWITCH = prevBlock;
