@@ -80,9 +80,9 @@ DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/cursor_team_usage
 
 ## Docker / 本机 WSLc
 
-### 部署机（Docker + GHCR）
+### 部署机（Docker，GHCR / Docker Hub）
 
-直接拉取 GHCR 镜像，**不在本机构建**：
+直接拉取镜像，**不在本机构建**。每次推送 master 时 CI 会同时发布到 GHCR（`ghcr.io/poiig/cursor-team-usage`）和 Docker Hub（`poiigzhao/cursor-team-usage`），tag 为 `latest` 与 commit sha。`docker-compose.yml` 默认拉取 GHCR，想用 Docker Hub 时把 `image:` 改为 `poiigzhao/cursor-team-usage:latest`：
 
 ```bash
 cp .env.example .env   # 按需填写 ACCESS_KEY 等
