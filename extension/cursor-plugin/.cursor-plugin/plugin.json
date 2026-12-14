@@ -1,0 +1,10 @@
+{
+  "name": "cursor-team-usage-presence",
+  "version": "0.2.32",
+  "homepage": "https://github.com/Poiig/cursor-team-usage",
+  "description": "Agents / 工作区打开时上报当前 Cursor 账号到团队看板",
+  "author": {
+    "name": "poiig"
+  },
+  "hooks": "hooks/hooks.json"
+}

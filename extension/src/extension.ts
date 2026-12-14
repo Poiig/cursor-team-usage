@@ -18,6 +18,11 @@ import {
   readLocalBuildInfo,
 } from './extensionInstall';
 import { readLocalBridgePort, startLocalBridge } from './localBridge';
+import { registerEmbeddedCursorPlugin } from './cursorPlugin';
+import {
+  markPresenceReportOk,
+  shouldSkipPresenceReport,
+} from './presenceReportThrottle';
 import {
   claimSwitchTicket,
   fetchHomeAccountFromBoard,
@@ -30,7 +35,7 @@ import {
 
 /** 与服务端 PLUGIN_ONLINE_MS=5min 对齐：约 2.5 个周期内无 ping 判离线。 */
 const HEARTBEAT_MS = 2 * 60_000;
-/** 固定行为，不开放配置。 */
+/** 与 Hook 共用节流文件；间隔内 IDE/Hook 只报一次。 */
 const AUTO_REPORT_MS = 10 * 60_000;
 
 let statusBar: vscode.StatusBarItem | undefined;
@@ -67,9 +72,21 @@ function warnOperatorProof(reason: string) {
   void promptReinstallFromBoard(reason);
 }
 
-async function doReport(context: vscode.ExtensionContext, silent: boolean) {
+/**
+ * @param silent 定时/启动静默
+ * @param force 手动「立即上报」或切换后强制，绕过与 Hook 共用的节流
+ */
+async function doReport(
+  context: vscode.ExtensionContext,
+  silent: boolean,
+  force = false,
+) {
   if (switching) {
     updateStatus('正在切换账号，已跳过上报');
+    return;
+  }
+  if (shouldSkipPresenceReport({ force })) {
+    if (!silent) updateStatus('近期已上报（与 Hook 共用节流），已跳过');
     return;
   }
   const gen = switchGeneration;
@@ -95,6 +112,7 @@ async function doReport(context: vscode.ExtensionContext, silent: boolean) {
       updateStatus(`已上报（服务端未写入：${result.rejectReason || result.rejectCode || '业务拒绝'}）`);
       return;
     }
+    markPresenceReportOk('extension');
     const exp = session.exp
       ? new Date(session.exp * 1000).toLocaleString('zh-CN')
       : '未知';
@@ -409,7 +427,9 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(
     statusBar,
-    vscode.commands.registerCommand('cursorTeamUsage.reportNow', () => doReport(context, false)),
+    vscode.commands.registerCommand('cursorTeamUsage.reportNow', () =>
+      doReport(context, false, true),
+    ),
     vscode.commands.registerCommand('cursorTeamUsage.showStatus', () => {
       void vscode.window.showInformationMessage(`Cursor Team Usage：${lastMessage}`);
     }),
@@ -474,10 +494,11 @@ export function activate(context: vscode.ExtensionContext) {
     }),
   );
 
+  registerEmbeddedCursorPlugin(context);
   setupAutoReport(context);
   setupHeartbeat(context);
   void setupLocalBridge(context);
-  // 启动后稍后自动报一次，避开扩展激活尖峰。
+  // 启动后稍后自动报一次（与 Hook 共用节流，近期已报则跳过）。
   setTimeout(() => void doReport(context, true), 8000);
   setTimeout(() => void autoUpdateAndReload(context.extensionPath), 12_000);
 }
