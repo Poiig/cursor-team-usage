@@ -327,7 +327,8 @@ export async function prunePresenceBefore(isoCutoff) {
 }
 
 /**
- * 上报/切换后清理过期 presence 与超额审计行，控制表体积。
+ * 上报/切换后清理超额审计行，控制表体积。
+ * 席位不按时间过期，只随上报/切换覆盖或管理员移除。
  * @param {{ appLogRetentionDays?: number }} [opts]
  */
 export async function pruneOperationalData(opts = {}) {
@@ -336,10 +337,7 @@ export async function pruneOperationalData(opts = {}) {
     REPORT_EVENTS_MAX,
     APPLICATIONS_MAX,
     SWITCH_LOGS_MAX,
-    PRESENCE_KEEP_MS,
   } = await import('./store-side-data.js');
-  const cutoff = new Date(Date.now() - PRESENCE_KEEP_MS).toISOString();
-  await prunePresenceBefore(cutoff);
   await pruneLoginEvents(LOGIN_EVENTS_MAX);
   await pruneReportEvents(REPORT_EVENTS_MAX);
   await pruneApplications(APPLICATIONS_MAX);

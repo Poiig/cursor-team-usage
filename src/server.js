@@ -111,7 +111,6 @@ import {
   enrichMembersWithPresence,
   hydratePresenceFromAppLog,
   listPresenceByUsername,
-  pruneStalePresence,
   recordAccountPresence,
   reconcilePresenceFromActivity,
   removeMemberPresence,
@@ -1745,8 +1744,7 @@ const server = http.createServer(async (req, res) => {
         ok: !refreshed?.lastError,
         error: refreshed?.lastError || null,
       });
-      // 上报路径顺带清过期席位与超额审计，控制表体积
-      await pruneStalePresence().catch(() => {});
+      // 上报路径顺带清超额审计行，控制表体积（席位不按时间过期）
       await pruneOperationalData({ appLogRetentionDays: getLogRetentionDays() }).catch(() => {});
       return sendJson(res, created ? 201 : 200, {
         ok: true,
@@ -1841,7 +1839,6 @@ const server = http.createServer(async (req, res) => {
         结果: log.status,
         错误: log.error || undefined,
       });
-      await pruneStalePresence().catch(() => {});
       await pruneOperationalData({ appLogRetentionDays: getLogRetentionDays() }).catch(() => {});
       return sendJson(res, 200, { ok: true, log });
     }

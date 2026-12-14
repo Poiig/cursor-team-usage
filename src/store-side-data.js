@@ -16,8 +16,8 @@ export const LOGIN_EVENTS_MAX = 2000;
 export const REPORT_EVENTS_MAX = 3000;
 export const APPLICATIONS_MAX = 500;
 export const SWITCH_LOGS_MAX = 5000;
-/** presence 超长保留；席位展示不按断报清空，仅库表防膨胀时清理。 */
-export const PRESENCE_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+/** 启动回填席位时，最多回溯多久的应用日志（席位本身不按时间过期）。 */
+export const PRESENCE_HYDRATE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * @typedef {{

@@ -260,6 +260,8 @@ function isExpiringMember(member) {
 
 function switchBlockReason(member) {
   if (!member) return '账号不存在';
+  // 与临期/推送同一白名单：入名单即不可切
+  if (member.skipExpiring) return '该账号在白名单中，禁止切换';
   if (isFreePlanMember(member)) return 'Free 套餐不可用，请换号';
   if (member.lastError) return '同步异常，请先更新 Token';
   const used = usedPercent(member);
@@ -552,7 +554,7 @@ function metaChips(member) {
       ? '<span class="chip neutral" title="本机导入 / OAuth 登录入池；仅改显示名不会标人工">人工</span>'
       : '';
   const skipExpiringChip = member.skipExpiring
-    ? '<span class="chip neutral" title="不参与临期筛选、企微推送与席位第二档">临期白名单</span>'
+    ? '<span class="chip neutral" title="不参与临期筛选、企微推送与席位第二档；禁止切换">白名单</span>'
     : '';
   const syncedChip =
     syncedText == null

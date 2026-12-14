@@ -251,6 +251,8 @@ function isSpeedingMember(member, nowMs = Date.now()) {
  */
 export function switchBlockReason(member, opts = {}) {
   if (!member) return '成员不存在';
+  // 与临期/推送同一白名单：入名单即不可切
+  if (member.skipExpiring) return '该账号在白名单中，禁止切换';
   if (isFreePlanMember(member)) return 'Free 套餐不可用，请换号';
   if (member.lastError) return '该账号同步异常，请先更新 Token 后再切换';
   const used = usageTotalPercentOf(member);

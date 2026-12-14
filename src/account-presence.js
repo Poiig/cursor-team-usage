@@ -1,7 +1,8 @@
 /**
  * 账号使用人席位：以数据库为准。
- * 写入路径：插件上报 / 切换成功 / 管理员移除；展示只读库，不因断报清空。
- * 启动时可用审计日志把缺失或过期归属纠正写回库。
+ * 写入路径：插件上报 / 切换成功 / 管理员移除；关 Cursor、断报都不清席位。
+ * 同一主机名只属于当前账号，下次上报或切换成功才会挪走。
+ * 启动时可用审计日志把缺失或归属不一致纠正写回库。
  */
 
 import { readFile, rename } from 'node:fs/promises';
@@ -13,18 +14,16 @@ import {
   listStoredReportEvents,
   listSwitchLogs,
   loadAccountPresenceMap,
-  prunePresenceBefore,
   saveAccountPresenceMap,
 } from './store.js';
-import { PRESENCE_KEEP_MS } from './store-side-data.js';
+import { PRESENCE_HYDRATE_MS } from './store-side-data.js';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 /** 升级前本地 JSON；首次读库为空时导入一次后改名，避免反复覆盖库。 */
 const LEGACY_FILE = path.join(ROOT, 'data', 'account-presence.json');
 const LOG_DIR = path.join(ROOT, 'data', 'log');
 /** 仅用于启动时从日志回填，与席位展示无关。 */
-const HYDRATE_MS = PRESENCE_KEEP_MS;
-const KEEP_MS = PRESENCE_KEEP_MS;
+const HYDRATE_MS = PRESENCE_HYDRATE_MS;
 /** 多实例共享库时短缓存，避免长期脏读。 */
 const CACHE_TTL_MS = 5000;
 
@@ -238,10 +237,6 @@ export async function recordAccountPresence(input) {
   const memberId = String(input.memberId || '').trim();
   if (!hostname || !memberId) return;
   const rows = await load();
-  const now = Date.now();
-  for (const [key, row] of Object.entries(rows)) {
-    if (Date.parse(row.lastSeenAt) < now - KEEP_MS) delete rows[key];
-  }
   const key = hostname.toLowerCase();
   const identity = resolvePresenceIdentity(input);
   rows[key] = {
@@ -252,7 +247,7 @@ export async function recordAccountPresence(input) {
     // 新插件带看板用户名；旧插件不带，必须回退本次上报的主机备注，不能沿用旧用户。
     username: identity.username,
     label: identity.label || hostname,
-    lastSeenAt: new Date(now).toISOString(),
+    lastSeenAt: new Date().toISOString(),
   };
   await persist();
 }
@@ -466,18 +461,6 @@ export async function hydratePresenceFromAppLog(now = Date.now()) {
     }
   }
   if (changed) await persist();
-}
-
-/**
- * 删除超过保留期的 presence 行，并清内存缓存。
- * 上报/切换后调用，避免表无限膨胀。
- * @param {number} [now]
- */
-export async function pruneStalePresence(now = Date.now()) {
-  const cutoff = new Date(now - KEEP_MS).toISOString();
-  await prunePresenceBefore(cutoff);
-  cache = null;
-  cacheAt = 0;
 }
 
 /** 用户名 → 当前所在账号（粘性席位），供用户管理列表展示。 */

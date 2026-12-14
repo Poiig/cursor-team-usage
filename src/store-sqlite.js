@@ -250,7 +250,7 @@ function ensureMemberColumns() {
     ['source', "TEXT NOT NULL DEFAULT 'report'"],
     ['prev_cookie_value', 'TEXT'],
     ['prev_email', 'TEXT'],
-    // 临期白名单：不参与临期筛选 / 推送 / 席位第二档
+    // 账号白名单：不参与临期筛选 / 推送 / 席位第二档，并禁止切换
     ['skip_expiring', 'INTEGER NOT NULL DEFAULT 0'],
   ];
   for (const [name, type] of extras) {

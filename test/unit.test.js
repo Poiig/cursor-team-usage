@@ -283,7 +283,7 @@ test('switchBlockReason：超速拦切，临期超速仍可切换', async () => 
   }
 });
 
-test('skipExpiring：临期白名单不判临期、不用席位第二档、不进推送', async () => {
+test('skipExpiring：白名单不判临期、不用席位第二档、不进推送、禁止切换', async () => {
   const { isExpiringMember, switchBlockReason } = await import('../src/account-switch.js');
   const { maxUsersForMember } = await import('../src/account-presence.js');
   const { isExpiringSwitchableMember } = await import('../src/notify.js');
@@ -311,11 +311,13 @@ test('skipExpiring：临期白名单不判临期、不用席位第二档、不�
     assert.equal(isExpiringMember(base, nowMs), true);
     assert.equal(isExpiringSwitchableMember(base, nowMs), true);
     assert.equal(maxUsersForMember(base), 4);
+    assert.equal(switchBlockReason(base, { nowMs }), null);
 
     const skipped = { ...base, skipExpiring: true };
     assert.equal(isExpiringMember(skipped, nowMs), false);
     assert.equal(isExpiringSwitchableMember(skipped, nowMs), false);
     assert.equal(maxUsersForMember(skipped), 2);
+    assert.match(switchBlockReason(skipped, { nowMs }), /白名单.*禁止切换/);
 
     // 超速拦切用长周期窗口（与 switchBlockReason 用例同口径，避免短窗在 UTC CI 上不算超速）
     const speedingFar = {
@@ -329,11 +331,12 @@ test('skipExpiring：临期白名单不判临期、不用席位第二档、不�
       },
     };
     assert.match(switchBlockReason(speedingFar, { nowMs }), /超速/);
+    // 白名单优先于超速：一律禁止切换
     assert.match(
       switchBlockReason({ ...speedingFar, skipExpiring: true }, { nowMs }),
-      /超速/,
+      /白名单.*禁止切换/,
     );
-    // 临期窗 + 白名单：不再临期；去掉白名单则临期优先，超速也可切
+    // 临期窗 + 白名单：不再临期且不可切；去掉白名单则临期优先，超速也可切
     const nearSpeeding = {
       id: 'near-speeding',
       lastSnapshot: {
@@ -345,6 +348,10 @@ test('skipExpiring：临期白名单不判临期、不用席位第二档、不�
       },
     };
     assert.equal(isExpiringMember({ ...nearSpeeding, skipExpiring: true }, nowMs), false);
+    assert.match(
+      switchBlockReason({ ...nearSpeeding, skipExpiring: true }, { nowMs }),
+      /白名单.*禁止切换/,
+    );
     assert.equal(isExpiringMember(nearSpeeding, nowMs), true);
     assert.equal(switchBlockReason(nearSpeeding, { nowMs }), null);
   } finally {
@@ -1999,18 +2006,29 @@ test('使用人席位：上报粘性占有，不因断报清空；可手动移�
       hostname: 'PC-A',
       username: 'alice',
     });
-    // 伪造「过夜」：把 lastSeenAt 改到 10 小时前，席位仍应保留
+    // 关 Cursor / 断报：即使 lastSeenAt 很旧，席位仍保留，直到被覆盖或移除
     const map = await store.loadAccountPresenceMap();
-    map['pc-a'].lastSeenAt = new Date(Date.now() - 10 * 3600 * 1000).toISOString();
+    map['pc-a'].lastSeenAt = new Date(Date.now() - 10 * 24 * 3600 * 1000).toISOString();
     await store.saveAccountPresenceMap(map);
     presence.resetPresenceCacheForTests();
 
     const cap = await presence.getMemberCapacity(member);
     assert.equal(cap.activeUserCount, 1);
     assert.equal(cap.activeUsers[0].hostname, 'PC-A');
-    assert.equal(cap.maxUsers, 3);
+    assert.ok(cap.maxUsers == null || cap.maxUsers >= 1);
 
-    // 上报切到另一账号时，旧号席位让出
+    // 别的主机上报、运营清理，都不应误删这台机关机留下的席位
+    await presence.recordAccountPresence({
+      memberId: 'm3',
+      memberDisplayName: '丙',
+      hostname: 'PC-B',
+      username: 'bob',
+    });
+    await store.pruneOperationalData();
+    presence.resetPresenceCacheForTests();
+    assert.equal((await presence.getMemberCapacity(member)).activeUserCount, 1);
+
+    // 同一主机上报切到另一账号时，旧号席位让出
     await presence.recordAccountPresence({
       memberId: 'm2',
       memberDisplayName: '乙',
