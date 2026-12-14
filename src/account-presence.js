@@ -2,7 +2,7 @@
  * 账号使用人席位：以数据库为准。
  * 写入路径：插件上报 / 切换成功 / 管理员移除；关 Cursor、断报都不清席位。
  * 同一主机名只属于当前账号，下次上报或切换成功才会挪走。
- * 启动时可用审计日志把缺失或归属不一致纠正写回库。
+ * 启动纠正只修「库里已有但归属错了」的行，不把已删除席位从旧审计里复活。
  */
 
 import { readFile, rename } from 'node:fs/promises';
@@ -325,7 +325,8 @@ export async function enrichMembersWithPresence(members) {
 }
 
 /**
- * 用最近成功的切换/上报纠正席位并写回库（缺席或归属不一致时）。
+ * 用最近成功的切换/上报纠正「库里已有」席位的错误归属。
+ * 不复活管理员已移除、或从未再上报的主机——否则每次重启都会把删掉的席位写回来。
  * 不抬新 lastSeenAt 到「现在」，沿用事件时间，避免伪造活跃。
  * @returns {Promise<number>} 写库条数
  */
@@ -371,12 +372,12 @@ export async function reconcilePresenceFromActivity() {
   let wrote = 0;
   for (const [key, ev] of latest) {
     const cur = rows[key];
-    const curSeen = Date.parse(cur?.lastSeenAt || '') || 0;
+    // 库里没有 = 已删或从未占座，等真实上报/切换再写入
+    if (!cur) continue;
+    const curSeen = Date.parse(cur.lastSeenAt || '') || 0;
     const evAt = Date.parse(ev.at) || 0;
-    // 已有更新的上报/切换席位则不动；否则按审计纠正归属并写库
-    if (cur && curSeen > evAt) continue;
+    if (curSeen > evAt) continue;
     if (
-      cur &&
       cur.memberId === ev.memberId &&
       String(cur.username || '') === String(ev.username || '')
     ) {
@@ -400,11 +401,13 @@ export async function reconcilePresenceFromActivity() {
 }
 
 /**
- * 从应用日志（优先库内 app_logs，回退按日文本）回填升级前的上报记录。
+ * 从应用日志回填升级前的上报记录。
+ * 仅当席位表为空时跑（一次性迁移）；表里已有数据时不再用旧日志灌回去。
  * @param {number} [now]
  */
 export async function hydratePresenceFromAppLog(now = Date.now()) {
   const rows = await load();
+  if (Object.keys(rows).length > 0) return;
   let changed = false;
 
   /** @param {string} line @param {number} seenMs */

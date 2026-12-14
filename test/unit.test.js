@@ -2061,6 +2061,75 @@ test('使用人席位：上报粘性占有，不因断报清空；可手动移�
   }
 });
 
+test('reconcile 不复活已删除席位；仅纠正库内错误归属', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-reconcile-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const presence = await import('../src/account-presence.js');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    presence.resetPresenceCacheForTests();
+
+    await presence.recordAccountPresence({
+      memberId: 'm1',
+      memberDisplayName: '甲',
+      hostname: 'PC-GONE',
+      username: 'alice',
+    });
+    assert.equal(await presence.removeMemberPresence('m1', 'PC-GONE'), true);
+
+    const { recordReportEvent } = await import('../src/report-log.js');
+    await recordReportEvent({
+      operatorUsername: 'alice',
+      memberId: 'm1',
+      memberDisplayName: '甲',
+      hostname: 'PC-GONE',
+      ok: true,
+    });
+
+    // 库内仍占着、但审计显示已切到别的号 → 应纠正
+    await presence.recordAccountPresence({
+      memberId: 'm-old',
+      memberDisplayName: '旧',
+      hostname: 'PC-KEEP',
+      username: 'bob',
+    });
+    await recordReportEvent({
+      operatorUsername: 'bob',
+      memberId: 'm-new',
+      memberDisplayName: '新',
+      hostname: 'PC-KEEP',
+      ok: true,
+    });
+
+    presence.resetPresenceCacheForTests();
+    const wrote = await presence.reconcilePresenceFromActivity();
+    assert.ok(wrote >= 1);
+    presence.resetPresenceCacheForTests();
+    assert.equal((await presence.getMemberCapacity({ id: 'm1' })).activeUserCount, 0);
+    assert.equal((await presence.getMemberCapacity({ id: 'm-old' })).activeUserCount, 0);
+    assert.equal((await presence.getMemberCapacity({ id: 'm-new' })).activeUserCount, 1);
+  } finally {
+    presence.resetPresenceCacheForTests();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('插件使用人签名与版本展示', async () => {
   const { loadAppConfig } = await import('../src/config.js');
   await loadAppConfig();
