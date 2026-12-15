@@ -126,10 +126,12 @@ import {
   forgetPluginClient,
   getPluginClientView,
   listPluginClientViews,
+  normalizePluginVersion,
   recordPluginHeartbeat,
   recordPluginInstall,
   recordPluginReport,
 } from './plugin-clients.js';
+import { recordPluginUpgrade } from './plugin-upgrade.js';
 import { listReportEvents, recordReportEvent } from './report-log.js';
 import { runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
 import { getPersonDetail } from './people.js';
@@ -890,6 +892,7 @@ function requiresAdmin(pathname, method) {
   if (pathname.startsWith('/api/reports')) return true;
   if (pathname === '/api/login-logs') return true;
   if (pathname === '/api/report-logs') return true;
+  if (pathname === '/api/upgrade-logs') return true;
   if (pathname === '/api/refresh-all' && method === 'POST') return true;
   const memberWrite = pathname.match(/^\/api\/members\/[^/]+$/);
   if (memberWrite && (method === 'PUT' || method === 'DELETE')) return true;
@@ -1458,6 +1461,13 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { logs });
     }
 
+    if (method === 'GET' && pathname === '/api/upgrade-logs') {
+      await assertAdmin(req);
+      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
+      const logs = await listAppLogs(limit, ['插件升级']);
+      return sendJson(res, 200, { logs });
+    }
+
     if (method === 'GET' && pathname === '/api/reports/previous-cycle') {
       await assertAdmin(req);
       const members = await getAllMembersInternal();
@@ -1551,8 +1561,9 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 404, { error: '尚未安装个性化插件', code: 'PLUGIN_NOT_INSTALLED' });
       }
       const meta = await getExtensionBuildMeta();
+      const localVer = normalizePluginVersion(body?.pluginVersion);
       const update = Boolean(
-        meta.available && isNewerVersion(meta.version, body?.pluginVersion),
+        meta.available && localVer && isNewerVersion(meta.version, localVer),
       );
       return sendJson(res, 200, {
         ok: true,
@@ -1823,6 +1834,38 @@ const server = http.createServer(async (req, res) => {
       });
       await recordPluginInstall(operatorUsername, packed);
       return sendDownload(res, packed.buffer, packed.fileName, 'application/octet-stream');
+    }
+
+    // 插件/Hook 安装完成后回报升级审计（下载 alone 不算升级成功）
+    if (method === 'POST' && pathname === '/api/agent/plugin/upgrade') {
+      assertAccessKey(req);
+      const body = await readBody(req);
+      const operatorUsername = await trustedOperatorName(
+        body?.operatorUsername,
+        body?.operatorProof,
+      );
+      if (!operatorUsername) {
+        return sendJson(res, 401, { error: '插件使用人签名无效', code: 'OPERATOR_PROOF' });
+      }
+      const sourceRaw = String(body?.source || '').trim();
+      const source =
+        sourceRaw === 'hook' ||
+        sourceRaw === 'ide' ||
+        sourceRaw === 'manual' ||
+        sourceRaw === 'gate'
+          ? sourceRaw
+          : 'unknown';
+      const fields = await recordPluginUpgrade({
+        operatorUsername,
+        source,
+        ok: body?.ok !== false,
+        fromVersion: body?.fromVersion,
+        toVersion: body?.toVersion,
+        hostname: body?.hostname,
+        error: body?.error,
+        build: body?.build,
+      });
+      return sendJson(res, 200, { ok: true, fields });
     }
 
     if (method === 'POST' && pathname === '/api/agent/switch/result') {

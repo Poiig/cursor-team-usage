@@ -2323,7 +2323,35 @@ test('插件使用人签名与版本展示', async () => {
   assert.equal(await getPluginClientView(''), null);
 });
 
-test('席位上报节流：Hook 15s 防抖，IDE 10min 备份，force 不跳过', async () => {
+test('插件升级日志字段：成功写版本，失败写错误，剥 hook- 前缀', async () => {
+  const { pluginUpgradeLogFields } = await import('../src/plugin-upgrade.js');
+  const ok = pluginUpgradeLogFields({
+    operatorUsername: 'admin',
+    source: 'hook',
+    ok: true,
+    fromVersion: 'hook-0.2.40',
+    toVersion: '0.2.41',
+    hostname: 'MacBook-Pro',
+  });
+  assert.equal(ok['结果'], '成功');
+  assert.equal(ok['来源'], 'hook');
+  assert.equal(ok['旧版本'], '0.2.40');
+  assert.equal(ok['新版本'], '0.2.41');
+  assert.equal(ok['错误'], undefined);
+
+  const fail = pluginUpgradeLogFields({
+    operatorUsername: 'admin',
+    source: 'ide',
+    ok: false,
+    fromVersion: '0.2.40',
+    toVersion: '0.2.41',
+    error: '下载失败',
+  });
+  assert.equal(fail['结果'], '失败');
+  assert.equal(fail['错误'], '下载失败');
+});
+
+test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过', async () => {
   const {
     shouldSkipByLastOk,
     HOOK_PRESENCE_BURST_MS,
@@ -2331,15 +2359,15 @@ test('席位上报节流：Hook 15s 防抖，IDE 10min 备份，force 不跳过'
     HOOK_UPDATE_CHECK_MIN_INTERVAL_MS,
     isNewerVersion,
   } = await import('../extension/presence-skip.mjs');
-  assert.equal(HOOK_PRESENCE_BURST_MS, 15_000);
+  assert.equal(HOOK_PRESENCE_BURST_MS, 0);
   assert.equal(IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, 10 * 60_000);
   assert.equal(HOOK_UPDATE_CHECK_MIN_INTERVAL_MS, 60 * 60_000);
   const now = Date.parse('2026-12-15T01:00:00.000Z');
   const justNow = new Date(now - 5_000).toISOString();
   const minuteAgo = new Date(now - 60_000).toISOString();
   const elevenMinAgo = new Date(now - 11 * 60_000).toISOString();
-  // Hook：5s 内防抖，1 分钟前可再报（打开必报）
-  assert.equal(shouldSkipByLastOk(justNow, HOOK_PRESENCE_BURST_MS, { nowMs: now }), true);
+  // Hook：间隔 0，刚报过也不跳过
+  assert.equal(shouldSkipByLastOk(justNow, HOOK_PRESENCE_BURST_MS, { nowMs: now }), false);
   assert.equal(shouldSkipByLastOk(minuteAgo, HOOK_PRESENCE_BURST_MS, { nowMs: now }), false);
   // IDE：10 分钟内跳过，超时后备份上报
   assert.equal(

@@ -11,7 +11,8 @@ import { Readable } from 'node:stream';
 import * as vscode from 'vscode';
 import { isNewerVersion as isNewerVersionShared } from '../presence-skip.mjs';
 import { ctuWarn } from './ctuLog';
-import { OperatorProofError, readReporterConfig } from './reporter';
+import { OperatorProofError, readReporterConfig, reportPluginUpgrade } from './reporter';
+import { releaseUpdateLock, tryAcquireUpdateLock } from './updateLock';
 
 export type ExtensionBuildMeta = {
   version: string;
@@ -114,9 +115,34 @@ export async function downloadAndInstallVsix(
 }
 
 /**
- * 用已配置的 Access Key 从看板拉取并安装最新插件。
+ * 升级结果尽量报到看板；失败不挡安装主流程。
  */
-export async function installFromBoardWithAccessKey(): Promise<ExtensionBuildMeta> {
+async function reportUpgradeBestEffort(
+  config: ReturnType<typeof readReporterConfig>,
+  input: {
+    source: 'ide' | 'manual' | 'gate';
+    ok: boolean;
+    fromVersion?: string;
+    toVersion?: string;
+    error?: string;
+    build?: string;
+  },
+): Promise<void> {
+  try {
+    await reportPluginUpgrade(config, input);
+  } catch (e) {
+    ctuWarn('extension', 'upgrade log:', e);
+  }
+}
+
+/**
+ * 用已配置的 Access Key 从看板拉取并安装最新插件。
+ * @param opts.source 有值时安装后上报升级日志
+ */
+export async function installFromBoardWithAccessKey(opts?: {
+  source?: 'ide' | 'manual' | 'gate';
+  fromVersion?: string;
+}): Promise<ExtensionBuildMeta> {
   const config = readReporterConfig();
   if (!config.accessKey) {
     throw new Error('未配置 accessKey，无法从看板拉取插件');
@@ -129,12 +155,36 @@ export async function installFromBoardWithAccessKey(): Promise<ExtensionBuildMet
     throw new Error('看板镜像未附带插件资产');
   }
   const url = `${config.apiBaseUrl}/api/agent/extension/vsix`;
-  await downloadAndInstallVsix(url, {
-    'X-Access-Key': config.accessKey,
-    'X-Console-User': config.operatorUsername,
-    'X-Operator-Proof': config.operatorProof,
-  });
-  return meta;
+  try {
+    await downloadAndInstallVsix(url, {
+      'X-Access-Key': config.accessKey,
+      'X-Console-User': config.operatorUsername,
+      'X-Operator-Proof': config.operatorProof,
+    });
+    if (opts?.source) {
+      await reportUpgradeBestEffort(config, {
+        source: opts.source,
+        ok: true,
+        fromVersion: opts.fromVersion,
+        toVersion: meta.version,
+        build: meta.build,
+      });
+    }
+    return meta;
+  } catch (e) {
+    if (opts?.source) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await reportUpgradeBestEffort(config, {
+        source: opts.source,
+        ok: false,
+        fromVersion: opts.fromVersion,
+        toVersion: meta.version,
+        error: msg,
+        build: meta.build,
+      });
+    }
+    throw e;
+  }
 }
 
 /** 只比数字段，与 presence-skip / 服务端同一规则。 */
@@ -145,12 +195,16 @@ export function isNewerVersion(remote: string, local: string): boolean {
 let updateBusy = false;
 
 /**
- * 看板版本更高时静默安装并重载窗口。心跳下发与启动检查共用，避免两路同时装。
+ * 看板版本更高时静默安装并重载窗口。心跳下发与启动检查共用；与 Hook 共锁。
  */
 export async function autoUpdateAndReload(extensionPath: string): Promise<void> {
   if (updateBusy) return;
   const config = readReporterConfig();
   if (!config.apiBaseUrl || !config.accessKey) return;
+  if (!tryAcquireUpdateLock('ide')) {
+    ctuWarn('extension', 'auto update: skip（Hook/其他窗口正在升级）');
+    return;
+  }
   updateBusy = true;
   try {
     const local = await readLocalBuildInfo(extensionPath);
@@ -159,7 +213,10 @@ export async function autoUpdateAndReload(extensionPath: string): Promise<void> 
       updateBusy = false;
       return;
     }
-    await installFromBoardWithAccessKey();
+    await installFromBoardWithAccessKey({
+      source: 'ide',
+      fromVersion: local.version,
+    });
     await vscode.commands.executeCommand('workbench.action.reloadWindow');
   } catch (e) {
     updateBusy = false;
@@ -168,13 +225,22 @@ export async function autoUpdateAndReload(extensionPath: string): Promise<void> 
     if (e instanceof OperatorProofError) {
       await promptReinstallFromBoard(msg);
     }
+  } finally {
+    releaseUpdateLock();
   }
 }
 
 /** 用户已确认更新：失败要让人看见，签名失效时引导去看板重装。 */
-export async function installAndOfferReload(): Promise<void> {
+export async function installAndOfferReload(extensionPath?: string): Promise<void> {
+  let fromVersion: string | undefined;
   try {
-    const meta = await installFromBoardWithAccessKey();
+    if (extensionPath) {
+      fromVersion = (await readLocalBuildInfo(extensionPath)).version;
+    }
+    const meta = await installFromBoardWithAccessKey({
+      source: 'manual',
+      fromVersion,
+    });
     const reload = await vscode.window.showInformationMessage(
       `已安装 ${meta.version}，需重载窗口后生效`,
       '重载窗口',

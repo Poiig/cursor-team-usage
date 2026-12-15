@@ -1,6 +1,6 @@
 /**
  * IDE 完整上报节流（备份通道）。
- * Hook 打开必报，不走本文件的 10 分钟间隔；成功后写入同一 state，供 IDE 让路。
+ * Hook 每次触发都报，不走本文件的 10 分钟间隔；成功后写入同一 state，供 IDE 让路。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -41,7 +41,7 @@ export function shouldSkipPresenceReport(opts?: { force?: boolean; nowMs?: numbe
   return shouldSkipByLastOk(readState().lastOkAt, PRESENCE_REPORT_MIN_INTERVAL_MS, opts);
 }
 
-/** 扩展侧上报成功后写入，供 Hook 防抖与后续 IDE 备份读取。 */
+/** 扩展侧上报成功后写入，供后续 IDE 备份读取（Hook 本身不节流）。 */
 export function markPresenceReportOk(source: 'extension' | 'hook' = 'extension'): void {
   try {
     ensureDir();

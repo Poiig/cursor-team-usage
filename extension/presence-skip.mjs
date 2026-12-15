@@ -1,13 +1,13 @@
 /**
  * Hook / IDE 完整上报节流与版本比较：纯函数，便于单测。
- * Hook 打开必报（仅短防抖）；IDE 定时/启动作备份（10 分钟）。
+ * Hook 每次触发都报（内网，不节流）；IDE 定时/启动作备份（10 分钟）。
  */
 
 /** IDE 启动与定时上报：距上次成功不足此时长则跳过。 */
 export const IDE_PRESENCE_REPORT_MIN_INTERVAL_MS = 10 * 60 * 1000;
 
-/** Hook：合并同一次打开的 sessionStart + workspaceOpen，不挡再次打开。 */
-export const HOOK_PRESENCE_BURST_MS = 15 * 1000;
+/** Hook 上报间隔：0 = 不节流，每次 sessionStart/workspaceOpen 都打。 */
+export const HOOK_PRESENCE_BURST_MS = 0;
 
 /** Hook 检查插件更新的最短间隔（避免每次打开都打 meta/下包）。 */
 export const HOOK_UPDATE_CHECK_MIN_INTERVAL_MS = 60 * 60 * 1000;

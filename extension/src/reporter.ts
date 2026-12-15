@@ -305,6 +305,50 @@ export async function reportSwitchResult(
 }
 
 /**
+ * 插件升级完成后上报审计日志（Hook / IDE 共用）。
+ */
+export async function reportPluginUpgrade(
+  config: ReporterConfig,
+  input: {
+    source: 'hook' | 'ide' | 'manual' | 'gate';
+    ok: boolean;
+    fromVersion?: string;
+    toVersion?: string;
+    error?: string;
+    build?: string;
+  },
+): Promise<void> {
+  assertReporterConfig(config);
+  if (!config.operatorUsername || !config.operatorProof) {
+    throw new Error('未绑定看板用户（请用个性化安装包重装）');
+  }
+  const res = await fetch(`${config.apiBaseUrl}/api/agent/plugin/upgrade`, {
+    signal: AbortSignal.timeout(30_000),
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Access-Key': config.accessKey,
+    },
+    body: JSON.stringify({
+      source: input.source,
+      ok: input.ok,
+      fromVersion: input.fromVersion,
+      toVersion: input.toVersion,
+      error: input.error,
+      build: input.build,
+      hostname: os.hostname(),
+      operatorUsername: config.operatorUsername,
+      operatorProof: config.operatorProof,
+    }),
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+    const msg = data.error || `上报升级日志失败 HTTP ${res.status}`;
+    throw data.code === 'OPERATOR_PROOF' ? new OperatorProofError(msg) : new Error(msg);
+  }
+}
+
+/**
  * 恢复本机账号后落切换日志（无票据）。
  */
 export async function reportRestoreResult(

@@ -124,6 +124,7 @@ const els = {
   btnSettingsCancel: document.getElementById('btnSettingsCancel'),
   switchLogBody: document.getElementById('switchLogBody'),
   reportLogBody: document.getElementById('reportLogBody'),
+  upgradeLogBody: document.getElementById('upgradeLogBody'),
   loginLogBody: document.getElementById('loginLogBody'),
   refreshLogBody: document.getElementById('refreshLogBody'),
   btnRefreshLogs: document.getElementById('btnRefreshLogs'),
@@ -1096,7 +1097,7 @@ function setAccountStatusFilter(next) {
  * #/accounts[/ok|speeding|expiring|error][?sort=&q=] · #/reports[/prev] · #/logs/<kind> · #/users · #/help
  */
 const ACCOUNT_FILTERS = new Set(['ok', 'speeding', 'expiring', 'error']);
-const LOG_KINDS = new Set(['switches', 'reports', 'refreshes', 'logins']);
+const LOG_KINDS = new Set(['switches', 'reports', 'upgrades', 'refreshes', 'logins']);
 const REPORT_KINDS = new Set(['overview', 'prev']);
 /** @type {'overview' | 'prev'} */
 let activeReportKind = 'overview';
@@ -1280,10 +1281,10 @@ function loadActiveReport() {
   return loadReports();
 }
 
-/** @param {'switches' | 'reports' | 'refreshes' | 'logins'} kind */
+/** @param {'switches' | 'reports' | 'upgrades' | 'refreshes' | 'logins'} kind */
 function setLogKind(kind) {
   const next =
-    kind === 'reports' || kind === 'refreshes' || kind === 'logins'
+    kind === 'reports' || kind === 'upgrades' || kind === 'refreshes' || kind === 'logins'
       ? isAdmin()
         ? kind
         : 'switches'
@@ -1755,13 +1756,14 @@ async function loadLogs() {
     if (isAdmin()) {
       tasks.push(
         api('/api/report-logs?limit=200'),
+        api('/api/upgrade-logs?limit=200'),
         api('/api/login-logs?limit=100'),
         api('/api/refresh-logs?limit=300'),
       );
     }
     // 「切换后新增」最新一段要用账号当前用量，直接打开日志页时账号列表可能还没加载
     const membersTask = membersCache.length ? null : api('/api/members').catch(() => null);
-    const [switchData, reportData, loginData, refreshData] = await Promise.all(tasks);
+    const [switchData, reportData, upgradeData, loginData, refreshData] = await Promise.all(tasks);
     const mem = await membersTask;
     if (mem?.members) membersCache = mem.members;
     switchLogsCache = switchData.logs || [];
@@ -1790,6 +1792,36 @@ async function loadLogs() {
             )
             .join('')
         : '<tr><td colspan="6" class="muted">暂无自动上报记录</td></tr>';
+    }
+
+    if (isAdmin() && els.upgradeLogBody) {
+      const logs = upgradeData?.logs || [];
+      const sourceLabel = (s) =>
+        ({ hook: 'Hook', ide: 'IDE', manual: '手动', gate: '登录门禁' }[String(s || '')] ||
+        s ||
+        '—');
+      els.upgradeLogBody.innerHTML = logs.length
+        ? logs
+            .map((log) => {
+              const f = log.fields || {};
+              const ok = String(f['结果'] || '') === '成功';
+              const ver =
+                [f['旧版本'], f['新版本']].filter(Boolean).join(' → ') || f['新版本'] || '—';
+              return `<tr>
+            <td>${escapeHtml(formatDateTime(log.createdAt) || log.createdAt || '—')}</td>
+            <td>${escapeHtml(f['操作者'] || '—')}</td>
+            <td>${escapeHtml(sourceLabel(f['来源']))}</td>
+            <td>${escapeHtml(ver)}</td>
+            <td>${escapeHtml(f['主机名'] || '—')}</td>
+            <td><span class="badge ${ok ? 'ok' : 'danger'}">${escapeHtml(
+              f['结果'] || '—',
+            )}</span>${
+              f['错误'] ? ` <span class="muted">${escapeHtml(f['错误'])}</span>` : ''
+            }</td>
+          </tr>`;
+            })
+            .join('')
+        : '<tr><td colspan="6" class="muted">暂无插件升级记录</td></tr>';
     }
 
     if (isAdmin() && els.loginLogBody) {

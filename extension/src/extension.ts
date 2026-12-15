@@ -38,7 +38,7 @@ import {
 
 /** 与服务端 PLUGIN_ONLINE_MS=5min 对齐：约 2.5 个周期内无 ping 判离线。 */
 const HEARTBEAT_MS = 2 * 60_000;
-/** IDE 备份定时上报；Hook 打开必报。间隔内若 Hook/IDE 刚成功过则跳过。 */
+/** IDE 备份定时上报；Hook 每次触发都报。IDE 间隔内若刚成功过则跳过。 */
 const AUTO_REPORT_MS = 10 * 60_000;
 
 let statusBar: vscode.StatusBarItem | undefined;
@@ -386,7 +386,10 @@ async function handleEnsureUpdateAndReport(context: vscode.ExtensionContext) {
       isNewerVersion(remote.version, local.version)
     ) {
       updateStatus(`正在更新到 ${remote.version}…`);
-      await installFromBoardWithAccessKey();
+      await installFromBoardWithAccessKey({
+        source: 'gate',
+        fromVersion: local.version,
+      });
       setTimeout(() => {
         void vscode.commands.executeCommand('workbench.action.reloadWindow');
       }, 800);
@@ -426,7 +429,11 @@ async function setupLocalBridge(context: vscode.ExtensionContext) {
       },
       async () => {
         // 仅从已配置看板拉包，不能让网页指定任意 VSIX 来源。
-        await installFromBoardWithAccessKey();
+        const local = await readLocalBuildInfo(context.extensionPath);
+        await installFromBoardWithAccessKey({
+          source: 'manual',
+          fromVersion: local.version,
+        });
         // 让 HTTP 响应先返回给页面，再自动重载；否则运行中的旧扩展仍会报告旧版本。
         setTimeout(() => {
           void vscode.commands.executeCommand('workbench.action.reloadWindow');
@@ -546,7 +553,7 @@ export function activate(context: vscode.ExtensionContext) {
           '取消',
         );
         if (choice !== '重装' && choice !== '立即更新') return;
-        await installAndOfferReload();
+        await installAndOfferReload(context.extensionPath);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         void vscode.window.showErrorMessage(`Cursor Team Usage 检查更新失败：${msg}`);

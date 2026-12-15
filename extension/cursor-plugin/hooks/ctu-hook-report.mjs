@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Cursor Hook：读本机登录态 → POST 看板 /api/agent/report。
- * 打开即报（sessionStart / workspaceOpen）；仅短防抖合并同一次打开的双事件。
+ * 打开即报（sessionStart / workspaceOpen）；不节流，每次触发都 POST。
  * 上报成功后可后台检查看板插件版本，经 cursor CLI 安装（Win/mac/Linux）。
  * 与扩展共用 ~/.cursor/ctu-presence/report.state.json，供 IDE 备份上报让路。
  * Win/mac/Linux：入口分别走 run-report.cmd / .sh；密文解密与扩展同口径。
@@ -30,7 +30,6 @@ import {
   pruneCtuLogs,
 } from '../../ctu-file-log.mjs';
 import {
-  HOOK_PRESENCE_BURST_MS,
   HOOK_UPDATE_CHECK_MIN_INTERVAL_MS,
   isNewerVersion,
   shouldSkipByLastOk,
@@ -41,8 +40,6 @@ const HOOK_SCRIPT = fileURLToPath(import.meta.url);
 const DATA_DIR = CTU_DATA_DIR;
 const STATE = path.join(DATA_DIR, 'report.state.json');
 const UPDATE_LOCK = path.join(DATA_DIR, 'update.lock');
-/** 仅防同一次打开双事件；CTU_HOOK_BURST_MS 可覆盖。 */
-const BURST_MS = Number(process.env.CTU_HOOK_BURST_MS) || HOOK_PRESENCE_BURST_MS;
 const UPDATE_CHECK_MS =
   Number(process.env.CTU_HOOK_UPDATE_CHECK_MS) || HOOK_UPDATE_CHECK_MIN_INTERVAL_MS;
 const UPDATE_LOCK_STALE_MS = 10 * 60 * 1000;
@@ -468,17 +465,6 @@ function writeState(patch) {
   writeFileSync(STATE, JSON.stringify(next) + '\n');
 }
 
-/** 打开必报；仅 15s 内重复触发（sessionStart+workspaceOpen）才跳过。 */
-function shouldSkipBurst() {
-  if (process.env.CTU_HOOK_FORCE === '1' || process.stdin.isTTY) return false;
-  const lastOkAt = readState().lastOkAt;
-  if (!shouldSkipByLastOk(lastOkAt, BURST_MS)) return false;
-  const lastAt = Date.parse(String(lastOkAt || ''));
-  const left = lastAt + BURST_MS - Date.now();
-  log(`skip: 打开防抖 ${Math.ceil(left / 1000)}s（合并同一次打开双事件）`);
-  return true;
-}
-
 /**
  * @param {string} method
  * @param {string} url
@@ -705,6 +691,12 @@ async function runExtensionUpdate() {
         /* ignore */
       }
       log(`update: 下载 VSIX 失败 HTTP ${vsixRes.status} ${hint}`);
+      await reportUpgradeToBoard(build, {
+        ok: false,
+        fromVersion: localVer,
+        toVersion: remoteVer,
+        error: `下载失败 HTTP ${vsixRes.status} ${hint}`,
+      });
       return;
     }
 
@@ -724,18 +716,65 @@ async function runExtensionUpdate() {
       /* ignore */
     }
     if (installed.status !== 0) {
-      log(
-        `update: 安装失败 code=${installed.status} ${String(installed.stderr || installed.stdout || '').slice(0, 300)}`,
-      );
+      const err = String(installed.stderr || installed.stdout || '').slice(0, 300);
+      log(`update: 安装失败 code=${installed.status} ${err}`);
+      await reportUpgradeToBoard(build, {
+        ok: false,
+        fromVersion: localVer,
+        toVersion: remoteVer,
+        error: `安装失败 code=${installed.status} ${err}`,
+      });
       return;
     }
     writeState({
       lastUpdateInstalledAt: new Date().toISOString(),
       lastUpdateVersion: remoteVer,
     });
+    await reportUpgradeToBoard(build, {
+      ok: true,
+      fromVersion: localVer,
+      toVersion: remoteVer,
+    });
     log(`update: 已安装 ${remoteVer}（CLI=${cli}）；重载窗口或重启 Cursor 后生效`);
   } finally {
     releaseUpdateLock();
+  }
+}
+
+/**
+ * Hook 升级结果报到看板；失败只打本地日志。
+ * @param {any} build
+ * @param {{ ok: boolean, fromVersion?: string, toVersion?: string, error?: string }} input
+ */
+async function reportUpgradeToBoard(build, input) {
+  try {
+    const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
+    const { ok, status, data } = await postJson(
+      `${apiBaseUrl}/api/agent/plugin/upgrade`,
+      {
+        'Content-Type': 'application/json',
+        'X-Access-Key': String(build.accessKey),
+      },
+      {
+        source: 'hook',
+        ok: input.ok,
+        fromVersion: input.fromVersion,
+        toVersion: input.toVersion,
+        error: input.error,
+        build: 'cursor-hook',
+        hostname: os.hostname(),
+        operatorUsername: build.operatorUsername,
+        operatorProof: build.operatorProof,
+      },
+      30_000,
+    );
+    if (!ok) {
+      log(`update: 升级日志上报失败 HTTP ${status} ${data.error || data.code || ''}`);
+      return;
+    }
+    log(`update: 升级日志已上报 ${input.fromVersion || '?'} → ${input.toVersion || '?'}`);
+  } catch (e) {
+    log(`update: 升级日志上报异常 ${e?.message || e}`);
   }
 }
 
@@ -755,7 +794,6 @@ async function main() {
   const hook = await readStdin();
   const event = hook?.hook_event_name || process.env.CTU_HOOK_EVENT || 'manual';
   log(`start event=${event} email=${hook?.user_email || ''} node=${process.versions.node} platform=${process.platform}`);
-  if (shouldSkipBurst()) return;
 
   const build = findBuildInfo();
   if (!build) {

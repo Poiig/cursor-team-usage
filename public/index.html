@@ -219,6 +219,7 @@
           <nav class="logs-nav" aria-label="日志类型">
             <button type="button" class="logs-nav-item active" data-log="switches">切换</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="reports">上报</button>
+            <button type="button" class="logs-nav-item admin-only hidden" data-log="upgrades">插件升级</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="refreshes">刷新用量</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="logins">登录</button>
           </nav>
@@ -257,6 +258,23 @@
                     </tr>
                   </thead>
                   <tbody id="reportLogBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="logs-pane hidden" data-log-pane="upgrades">
+              <div class="rank-table-wrap logs-table-wrap">
+                <table class="rank-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>使用人</th>
+                      <th>来源</th>
+                      <th>版本</th>
+                      <th>主机</th>
+                      <th>结果</th>
+                    </tr>
+                  </thead>
+                  <tbody id="upgradeLogBody"></tbody>
                 </table>
               </div>
             </div>
