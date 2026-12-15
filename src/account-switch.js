@@ -497,6 +497,62 @@ export async function claimAccountSwitch(input) {
 }
 
 /**
+ * 恢复本机账号落切换日志（无票据，一次写完）。
+ * shortcut: 用说明列标「恢复本机账号」，要独立类型再加 kind 列。
+ * @param {{
+ *   operatorUsername: string,
+ *   hostname?: string | null,
+ *   email?: string | null,
+ *   userId?: string | null,
+ *   memberId?: string | null,
+ *   ok?: boolean,
+ *   error?: string,
+ * }} input
+ */
+export async function recordHomeAccountRestore(input) {
+  const operatorUsername = String(input.operatorUsername || '').trim();
+  if (!operatorUsername) {
+    const err = new Error('缺少操作者');
+    err.status = 400;
+    throw err;
+  }
+  const email = input.email ? String(input.email).trim() : '';
+  const userId = input.userId ? String(input.userId).trim() : '';
+  let member = input.memberId ? await getMemberInternal(String(input.memberId).trim()) : null;
+  if (!member && (email || userId)) {
+    const all = await getAllMembersInternal();
+    const emailLower = email.toLowerCase();
+    member =
+      all.find(
+        (m) =>
+          (userId && String(m.userId || '') === userId) ||
+          (emailLower && String(m.email || '').toLowerCase() === emailLower),
+      ) || null;
+  }
+  if (!member && input.hostname) {
+    const home = await resolveHomeAccountForHostname(String(input.hostname));
+    if (home?.memberId) member = await getMemberInternal(home.memberId);
+  }
+  const now = new Date().toISOString();
+  const ok = input.ok !== false;
+  return insertSwitchLog({
+    id: randomUUID(),
+    operatorUsername,
+    memberId: member?.id ?? null,
+    memberDisplayName: member?.displayName || email || '本机账号',
+    memberEmail: member?.email ?? (email || null),
+    memberUserId: member?.userId ?? (userId || null),
+    hostname: input.hostname ? String(input.hostname).trim() || null : null,
+    status: ok ? 'success' : 'failed',
+    error: ok ? '恢复本机账号' : String(input.error || '恢复失败'),
+    usageTotalPercent: usageTotalPercentOf(member),
+    claimedAt: now,
+    finishedAt: now,
+    ticketId: null,
+  });
+}
+
+/**
  * 扩展回报切换结果（成功或失败）。
  * @param {{ logId: string, ok: boolean, error?: string, hostname?: string }} input
  */

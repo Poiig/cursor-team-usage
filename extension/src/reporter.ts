@@ -303,3 +303,43 @@ export async function reportSwitchResult(
     throw new Error(data.error || `回报切换结果失败 HTTP ${res.status}`);
   }
 }
+
+/**
+ * 恢复本机账号后落切换日志（无票据）。
+ */
+export async function reportRestoreResult(
+  config: ReporterConfig,
+  input: {
+    ok: boolean;
+    error?: string;
+    email?: string | null;
+    userId?: string | null;
+  },
+): Promise<void> {
+  assertReporterConfig(config);
+  if (!config.operatorUsername || !config.operatorProof) {
+    throw new Error('未绑定看板用户（请用个性化安装包重装）');
+  }
+  const res = await fetch(`${config.apiBaseUrl}/api/agent/switch/restore`, {
+    signal: AbortSignal.timeout(30_000),
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Access-Key': config.accessKey,
+    },
+    body: JSON.stringify({
+      ok: input.ok,
+      error: input.error,
+      email: input.email || undefined,
+      userId: input.userId || undefined,
+      hostname: os.hostname(),
+      operatorUsername: config.operatorUsername,
+      operatorProof: config.operatorProof,
+    }),
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+    const msg = data.error || `回报恢复结果失败 HTTP ${res.status}`;
+    throw data.code === 'OPERATOR_PROOF' ? new OperatorProofError(msg) : new Error(msg);
+  }
+}

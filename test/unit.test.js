@@ -1473,6 +1473,64 @@ test('切换日志：领取后久无回报、未领取票据丢失时判定为�
   );
 });
 
+test('恢复本机账号写入切换日志，说明列为恢复标记', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-restore-log-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const jwt =
+      'eyJhbGciOiJub25lIn0.' +
+      Buffer.from(JSON.stringify({ sub: 'auth0|user_home_restore' })).toString('base64url') +
+      '.x';
+    const added = await store.addMember({
+      displayName: '本机测',
+      sessionToken: buildCookieValue('user_home_restore', jwt),
+    });
+    const { recordHomeAccountRestore } = await import('../src/account-switch.js');
+    const okLog = await recordHomeAccountRestore({
+      operatorUsername: 'admin',
+      hostname: 'MacBook-Pro',
+      userId: 'user_home_restore',
+      email: 'home-restore@example.com',
+      ok: true,
+    });
+    assert.equal(okLog.status, 'success');
+    assert.equal(okLog.error, '恢复本机账号');
+    assert.equal(okLog.memberId, added.id);
+    assert.equal(okLog.memberEmail, 'home-restore@example.com');
+    assert.equal(okLog.hostname, 'MacBook-Pro');
+    assert.equal(okLog.ticketId, null);
+
+    const failLog = await recordHomeAccountRestore({
+      operatorUsername: 'admin',
+      userId: 'user_home_restore',
+      ok: false,
+      error: '写入失败',
+    });
+    assert.equal(failLog.status, 'failed');
+    assert.equal(failLog.error, '写入失败');
+    await sqlite.close();
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('topModelsByTokens 在 limit<=0 时保留全部模型', () => {
   const now = Date.parse('2026-09-15T12:00:00+08:00');
   const events = Array.from({ length: 9 }, (_, i) => ({

@@ -104,6 +104,7 @@ import {
   getSwitchReport,
   listAccountSwitchLogs,
   recommendSwitchMember,
+  recordHomeAccountRestore,
   resolveHomeAccountForHostname,
 } from './account-switch.js';
 import {
@@ -1848,6 +1849,46 @@ const server = http.createServer(async (req, res) => {
         主机名: log.hostname || undefined,
         结果: log.status,
         错误: log.error || undefined,
+      });
+      await pruneOperationalData({ appLogRetentionDays: getLogRetentionDays() }).catch(() => {});
+      return sendJson(res, 200, { ok: true, log });
+    }
+
+    // 恢复本机：无票据，扩展写完 auth 后直接落切换日志
+    if (method === 'POST' && pathname === '/api/agent/switch/restore') {
+      assertAccessKey(req);
+      const body = await readBody(req);
+      const operatorUsername = await trustedOperatorName(
+        body?.operatorUsername,
+        body?.operatorProof,
+      );
+      if (!operatorUsername) {
+        return sendJson(res, 401, { error: '插件使用人签名无效', code: 'OPERATOR_PROOF' });
+      }
+      const log = await recordHomeAccountRestore({
+        operatorUsername,
+        hostname: body?.hostname,
+        email: body?.email,
+        userId: body?.userId,
+        memberId: body?.memberId,
+        ok: body?.ok !== false,
+        error: body?.error,
+      });
+      if (log.status === 'success' && log.memberId) {
+        await recordAccountPresence({
+          memberId: log.memberId,
+          memberDisplayName: log.memberDisplayName,
+          hostname: log.hostname,
+          username: log.operatorUsername,
+          label: log.operatorUsername || log.hostname,
+        });
+      }
+      await writeAppLog('恢复本机账号', {
+        操作者: log.operatorUsername,
+        账号: log.memberDisplayName || log.memberEmail || log.memberId,
+        主机名: log.hostname || undefined,
+        结果: log.status,
+        错误: log.status === 'failed' ? log.error || undefined : undefined,
       });
       await pruneOperationalData({ appLogRetentionDays: getLogRetentionDays() }).catch(() => {});
       return sendJson(res, 200, { ok: true, log });

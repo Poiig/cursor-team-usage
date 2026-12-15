@@ -30,6 +30,7 @@ import {
   fetchHomeAccountFromBoard,
   OperatorProofError,
   readReporterConfig,
+  reportRestoreResult,
   reportSession,
   reportSwitchResult,
   sendHeartbeat,
@@ -229,6 +230,32 @@ async function resolveOrCaptureHomeAccount(
 }
 
 /**
+ * 恢复成败尽量报到看板切换日志；失败不挡本地写回/重启。
+ */
+async function reportRestoreResultBestEffort(
+  config: ReturnType<typeof readReporterConfig>,
+  input: {
+    ok: boolean;
+    error?: string;
+    email?: string | null;
+    userId?: string | null;
+  },
+): Promise<boolean> {
+  for (let i = 0; i < SWITCH_RESULT_ATTEMPTS; i++) {
+    try {
+      await reportRestoreResult(config, input);
+      return true;
+    } catch (e) {
+      ctuWarn('extension', 'switch/restore', i + 1, e);
+      if (i < SWITCH_RESULT_ATTEMPTS - 1) {
+        await new Promise((r) => setTimeout(r, SWITCH_RESULT_GAP_MS));
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * 写回本机账号；无本地备份时先按号池 hostname 找回。
  */
 async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
@@ -236,10 +263,11 @@ async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
     void vscode.window.showWarningMessage('Cursor Team Usage：已有切换正在进行');
     return;
   }
+  const config = readReporterConfig();
   let home = await loadHomeAuthBackup(storageRoot(context));
   if (!home) {
     try {
-      const fromBoard = await fetchHomeAccountFromBoard(readReporterConfig());
+      const fromBoard = await fetchHomeAccountFromBoard(config);
       if (fromBoard) home = await writeHomeAuthBackup(storageRoot(context), fromBoard);
     } catch (e) {
       ctuWarn('extension', 'home-account from board:', e);
@@ -258,6 +286,14 @@ async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
     const label = home.email || home.userId || '本机账号';
     updateStatus(`正在恢复本机账号 ${label}…`);
     await writeLocalCursorAuth(home.auth);
+    const reported = await reportRestoreResultBestEffort(config, {
+      ok: true,
+      email: home.email,
+      userId: home.userId,
+    });
+    if (!reported) {
+      ctuWarn('extension', 'switch/restore 未送达，重启后首次上报会纠正席位');
+    }
     updateStatus(`已恢复本机账号 ${label}，正在重启 Cursor…`);
     void vscode.window.showInformationMessage(
       `Cursor Team Usage：已恢复本机账号 ${label}，即将重启 Cursor`,
@@ -265,6 +301,12 @@ async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
     await scheduleCursorRestart();
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    await reportRestoreResultBestEffort(config, {
+      ok: false,
+      error: msg,
+      email: home.email,
+      userId: home.userId,
+    });
     updateStatus(`恢复失败：${msg}`);
     void vscode.window.showErrorMessage(`Cursor Team Usage 恢复失败：${msg}`);
   } finally {
