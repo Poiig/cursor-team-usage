@@ -571,7 +571,8 @@ async function main() {
       hostname: os.hostname(),
       operatorUsername: build.operatorUsername,
       operatorProof: build.operatorProof,
-      pluginVersion: String(build.version || '0'),
+      // 与 IDE 扩展上报区分：版本带 hook- 前缀；门禁侧 normalizePluginVersion 会剥掉再比较
+      pluginVersion: `hook-${build.version || '0'}`,
       pluginBuild: 'cursor-hook',
       refresh: false,
       clientStartedAt: new Date().toISOString(),
