@@ -2,10 +2,11 @@
 /**
  * Cursor Hook：读本机登录态 → POST 看板 /api/agent/report。
  * 打开即报（sessionStart / workspaceOpen）；仅短防抖合并同一次打开的双事件。
+ * 上报成功后可后台检查看板插件版本，经 cursor CLI 安装（Win/mac/Linux）。
  * 与扩展共用 ~/.cursor/ctu-presence/report.state.json，供 IDE 备份上报让路。
  * Win/mac/Linux：入口分别走 run-report.cmd / .sh；密文解密与扩展同口径。
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import http from 'node:http';
@@ -16,23 +17,35 @@ import {
   readdirSync,
   readFileSync,
   writeFileSync,
-  appendFileSync,
+  unlinkSync,
   statSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  CTU_DATA_DIR,
+  CTU_LOG_RETENTION_DAYS,
+  ctuLog,
+  pruneCtuLogs,
+} from '../../ctu-file-log.mjs';
+import {
   HOOK_PRESENCE_BURST_MS,
+  HOOK_UPDATE_CHECK_MIN_INTERVAL_MS,
+  isNewerVersion,
   shouldSkipByLastOk,
 } from '../../presence-skip.mjs';
 
 const HOOK_DIR = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.join(os.homedir(), '.cursor', 'ctu-presence');
-const LOG = path.join(DATA_DIR, 'report.log');
+const HOOK_SCRIPT = fileURLToPath(import.meta.url);
+const DATA_DIR = CTU_DATA_DIR;
 const STATE = path.join(DATA_DIR, 'report.state.json');
+const UPDATE_LOCK = path.join(DATA_DIR, 'update.lock');
 /** 仅防同一次打开双事件；CTU_HOOK_BURST_MS 可覆盖。 */
 const BURST_MS = Number(process.env.CTU_HOOK_BURST_MS) || HOOK_PRESENCE_BURST_MS;
+const UPDATE_CHECK_MS =
+  Number(process.env.CTU_HOOK_UPDATE_CHECK_MS) || HOOK_UPDATE_CHECK_MIN_INTERVAL_MS;
+const UPDATE_LOCK_STALE_MS = 10 * 60 * 1000;
 const SAFE_PREFIX = 'cursor-safe-storage:v1:';
 const WIN_VERSION = 'v10';
 const WIN_NONCE_LEN = 12;
@@ -59,15 +72,9 @@ function ensureDataDir() {
 }
 
 function log(line) {
-  ensureDataDir();
-  const row = `[${new Date().toISOString()}] ${line}\n`;
+  ctuLog('info', 'hook', line);
   try {
-    appendFileSync(LOG, row);
-  } catch {
-    /* ignore */
-  }
-  try {
-    process.stderr.write(row);
+    process.stderr.write(`[hook] ${line}\n`);
   } catch {
     /* ignore */
   }
@@ -472,8 +479,15 @@ function shouldSkipBurst() {
   return true;
 }
 
-function postJson(url, headers, body, timeoutMs) {
-  const payload = Buffer.from(JSON.stringify(body), 'utf8');
+/**
+ * @param {string} method
+ * @param {string} url
+ * @param {Record<string, string>} headers
+ * @param {Buffer | null} body
+ * @param {number} timeoutMs
+ * @param {'json' | 'buffer'} mode
+ */
+function requestHttp(method, url, headers, body, timeoutMs, mode) {
   const u = new URL(url);
   const lib = u.protocol === 'https:' ? https : http;
   const opts = {
@@ -481,27 +495,31 @@ function postJson(url, headers, body, timeoutMs) {
     hostname: u.hostname,
     port: u.port || (u.protocol === 'https:' ? 443 : 80),
     path: `${u.pathname}${u.search}`,
-    method: 'POST',
-    headers: {
-      ...headers,
-      'Content-Length': String(payload.length),
-    },
+    method,
+    headers: { ...headers },
     timeout: timeoutMs,
   };
+  if (body) opts.headers['Content-Length'] = String(body.length);
   return new Promise((resolve, reject) => {
     const req = lib.request(opts, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
-        const raw = Buffer.concat(chunks).toString('utf8');
+        const buf = Buffer.concat(chunks);
+        const status = res.statusCode || 0;
+        const ok = status >= 200 && status < 300;
+        if (mode === 'buffer') {
+          resolve({ ok, status, buffer: buf });
+          return;
+        }
+        const raw = buf.toString('utf8');
         let data = {};
         try {
           data = raw ? JSON.parse(raw) : {};
         } catch {
           data = { error: raw.slice(0, 200) };
         }
-        const status = res.statusCode || 0;
-        resolve({ ok: status >= 200 && status < 300, status, data });
+        resolve({ ok, status, data });
       });
     });
     req.on('timeout', () => {
@@ -509,15 +527,229 @@ function postJson(url, headers, body, timeoutMs) {
       reject(new Error(`请求超时 ${timeoutMs}ms`));
     });
     req.on('error', reject);
-    req.write(payload);
+    if (body) req.write(body);
     req.end();
   });
+}
+
+function postJson(url, headers, body, timeoutMs) {
+  return requestHttp(
+    'POST',
+    url,
+    { ...headers, 'Content-Type': 'application/json' },
+    Buffer.from(JSON.stringify(body), 'utf8'),
+    timeoutMs,
+    'json',
+  );
+}
+
+function getJson(url, headers, timeoutMs) {
+  return requestHttp('GET', url, headers, null, timeoutMs, 'json');
+}
+
+function getBuffer(url, headers, timeoutMs) {
+  return requestHttp('GET', url, headers, null, timeoutMs, 'buffer');
+}
+
+/** 解析本机 cursor CLI（Win/mac/Linux），供 Hook 后台装插件。 */
+function findCursorCli() {
+  const fromEnv = String(process.env.CURSOR_CLI || '').trim();
+  if (fromEnv && existsSync(fromEnv)) return fromEnv;
+
+  const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+  const looked = spawnSync(whichCmd, ['cursor'], { encoding: 'utf8' });
+  if (looked.status === 0) {
+    const first = String(looked.stdout || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    if (first && existsSync(first)) return first;
+  }
+
+  const home = os.homedir();
+  /** @type {string[]} */
+  const candidates = [];
+  if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Cursor.app/Contents/Resources/app/bin/cursor',
+      path.join(home, 'Applications', 'Cursor.app', 'Contents', 'Resources', 'app', 'bin', 'cursor'),
+    );
+  } else if (process.platform === 'win32') {
+    const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    candidates.push(
+      path.join(local, 'Programs', 'cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+      path.join(local, 'Programs', 'cursor', 'resources', 'app', 'bin', 'cursor.exe'),
+      path.join(local, 'Programs', 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+    );
+  } else {
+    candidates.push(
+      path.join(home, '.cursor-bin', 'cursor'),
+      '/usr/local/bin/cursor',
+      '/usr/bin/cursor',
+    );
+  }
+  return candidates.find((p) => existsSync(p)) || '';
+}
+
+function tryAcquireUpdateLock() {
+  ensureDataDir();
+  try {
+    if (existsSync(UPDATE_LOCK)) {
+      const raw = JSON.parse(readFileSync(UPDATE_LOCK, 'utf8'));
+      const at = Date.parse(String(raw?.at || ''));
+      if (Number.isFinite(at) && Date.now() - at < UPDATE_LOCK_STALE_MS) {
+        return false;
+      }
+    }
+    writeFileSync(
+      UPDATE_LOCK,
+      JSON.stringify({ at: new Date().toISOString(), pid: process.pid, source: 'hook' }) + '\n',
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function releaseUpdateLock() {
+  try {
+    unlinkSync(UPDATE_LOCK);
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * 上报后快速判断是否需要更新；真正下包安装丢到后台，避免撑破 Hook 35s。
+ * @param {any} build
+ */
+function maybeScheduleExtensionUpdate(build) {
+  if (process.env.CTU_HOOK_SKIP_UPDATE === '1') return;
+  const force = process.env.CTU_HOOK_FORCE === '1';
+  if (
+    !force &&
+    shouldSkipByLastOk(readState().lastUpdateCheckAt, UPDATE_CHECK_MS)
+  ) {
+    log('update: 跳过检查（未满间隔）');
+    return;
+  }
+  writeState({ lastUpdateCheckAt: new Date().toISOString() });
+
+  const child = spawn(process.execPath, [HOOK_SCRIPT], {
+    detached: true,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      CTU_HOOK_UPDATE: '1',
+      CTU_HOOK_FORCE: force ? '1' : '0',
+    },
+    windowsHide: true,
+  });
+  child.unref();
+  log(`update: 已调度后台检查/安装 pid=${child.pid || '?'}`);
+}
+
+/**
+ * 后台进程：比版本 → 下 VSIX → cursor CLI 安装（Win/mac/Linux）。
+ */
+async function runExtensionUpdate() {
+  const build = findBuildInfo();
+  if (!build) {
+    log('update: 跳过（无 build-info）');
+    return;
+  }
+  if (!tryAcquireUpdateLock()) {
+    log('update: 跳过（已有更新在进行）');
+    return;
+  }
+  try {
+    const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
+    const localVer = String(build.version || '0');
+    const metaRes = await getJson(`${apiBaseUrl}/api/extension/meta`, {}, 15_000);
+    if (!metaRes.ok) {
+      log(`update: meta 失败 HTTP ${metaRes.status}`);
+      return;
+    }
+    const remoteVer = String(metaRes.data?.version || '');
+    const available = metaRes.data?.available !== false;
+    if (!remoteVer || !available) {
+      log('update: 看板无可用插件资产');
+      return;
+    }
+    if (!isNewerVersion(remoteVer, localVer)) {
+      log(`update: 已是最新 ${localVer}`);
+      return;
+    }
+    log(`update: 发现新版本 ${remoteVer}（当前 ${localVer}），开始下载…`);
+
+    const cli = findCursorCli();
+    if (!cli) {
+      log('update: 未找到 cursor CLI，跳过安装（可设 CURSOR_CLI）');
+      return;
+    }
+
+    const vsixRes = await getBuffer(
+      `${apiBaseUrl}/api/agent/extension/vsix`,
+      {
+        'X-Access-Key': String(build.accessKey),
+        'X-Console-User': String(build.operatorUsername),
+        'X-Operator-Proof': String(build.operatorProof),
+      },
+      180_000,
+    );
+    if (!vsixRes.ok || !vsixRes.buffer?.length) {
+      let hint = '';
+      try {
+        hint = vsixRes.buffer?.toString('utf8').slice(0, 160) || '';
+      } catch {
+        /* ignore */
+      }
+      log(`update: 下载 VSIX 失败 HTTP ${vsixRes.status} ${hint}`);
+      return;
+    }
+
+    const dir = path.join(os.tmpdir(), 'ctu-hook-update');
+    mkdirSync(dir, { recursive: true });
+    const vsixPath = path.join(dir, `reporter-${remoteVer}-${Date.now()}.vsix`);
+    writeFileSync(vsixPath, vsixRes.buffer);
+
+    const installed = spawnSync(cli, ['--install-extension', vsixPath, '--force'], {
+      encoding: 'utf8',
+      timeout: 180_000,
+      windowsHide: true,
+    });
+    try {
+      unlinkSync(vsixPath);
+    } catch {
+      /* ignore */
+    }
+    if (installed.status !== 0) {
+      log(
+        `update: 安装失败 code=${installed.status} ${String(installed.stderr || installed.stdout || '').slice(0, 300)}`,
+      );
+      return;
+    }
+    writeState({
+      lastUpdateInstalledAt: new Date().toISOString(),
+      lastUpdateVersion: remoteVer,
+    });
+    log(`update: 已安装 ${remoteVer}（CLI=${cli}）；重载窗口或重启 Cursor 后生效`);
+  } finally {
+    releaseUpdateLock();
+  }
 }
 
 async function main() {
   if (nodeMajor() < MIN_NODE_MAJOR) {
     log(`skip: Node ${process.versions.node} < ${MIN_NODE_MAJOR}（${process.execPath}）`);
     return;
+  }
+
+  try {
+    const n = pruneCtuLogs(CTU_LOG_RETENTION_DAYS);
+    if (n > 0) log(`已清理过期日志 ${n} 个（保留 ${CTU_LOG_RETENTION_DAYS} 天）`);
+  } catch {
+    /* ignore */
   }
 
   const hook = await readStdin();
@@ -593,6 +825,7 @@ async function main() {
   log(
     `ok created=${Boolean(data.created)} member=${data.member?.id || ''} email=${email} via=${apiBaseUrl}`,
   );
+  maybeScheduleExtensionUpdate(build);
 }
 
 function isExecutedDirectly() {
@@ -606,9 +839,11 @@ function isExecutedDirectly() {
 }
 
 if (isExecutedDirectly()) {
-  main()
-    .catch((e) => log(`error ${e?.message || e}`))
-    .finally(() => {
-      process.exit(0);
-    });
+  const run =
+    process.env.CTU_HOOK_UPDATE === '1'
+      ? runExtensionUpdate().catch((e) => log(`update error ${e?.message || e}`))
+      : main().catch((e) => log(`error ${e?.message || e}`));
+  void run.finally(() => {
+    process.exit(0);
+  });
 }

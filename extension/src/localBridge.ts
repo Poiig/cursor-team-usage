@@ -6,6 +6,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import * as vscode from 'vscode';
+import { ctuError } from './ctuLog';
 
 export type BridgeHandler = (ticketId: string) => void | Promise<void>;
 export type RestoreHandler = () => void | Promise<void>;
@@ -140,7 +141,7 @@ export function startLocalBridge(
         // 先 202，再异步跑确认 / 写库 / 重启
         writeCorsJson(res, cors, 202, { ok: true, accepted: true });
         void Promise.resolve(onRestore()).catch((e) => {
-          console.error('[ctu localBridge] restore failed:', e);
+          ctuError('bridge', 'restore failed:', e);
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -163,7 +164,7 @@ export function startLocalBridge(
         // 先回 202，再异步跑切换（写库 / 重启），避免浏览器等太久
         writeCorsJson(res, cors, 202, { ok: true, accepted: true, ticketId });
         void Promise.resolve(onSwitch(ticketId)).catch((e) => {
-          console.error('[ctu localBridge] switch failed:', e);
+          ctuError('bridge', 'switch failed:', e);
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);

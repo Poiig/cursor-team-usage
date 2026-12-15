@@ -2270,9 +2270,12 @@ test('席位上报节流：Hook 15s 防抖，IDE 10min 备份，force 不跳过'
     shouldSkipByLastOk,
     HOOK_PRESENCE_BURST_MS,
     IDE_PRESENCE_REPORT_MIN_INTERVAL_MS,
+    HOOK_UPDATE_CHECK_MIN_INTERVAL_MS,
+    isNewerVersion,
   } = await import('../extension/presence-skip.mjs');
   assert.equal(HOOK_PRESENCE_BURST_MS, 15_000);
   assert.equal(IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, 10 * 60_000);
+  assert.equal(HOOK_UPDATE_CHECK_MIN_INTERVAL_MS, 60 * 60_000);
   const now = Date.parse('2026-12-15T01:00:00.000Z');
   const justNow = new Date(now - 5_000).toISOString();
   const minuteAgo = new Date(now - 60_000).toISOString();
@@ -2297,6 +2300,37 @@ test('席位上报节流：Hook 15s 防抖，IDE 10min 备份，force 不跳过'
     false,
   );
   assert.equal(shouldSkipByLastOk(null, IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, { nowMs: now }), false);
+  // Hook 更新检查：1 小时内跳过
+  assert.equal(
+    shouldSkipByLastOk(minuteAgo, HOOK_UPDATE_CHECK_MIN_INTERVAL_MS, { nowMs: now }),
+    true,
+  );
+  assert.equal(isNewerVersion('0.2.38', '0.2.37'), true);
+  assert.equal(isNewerVersion('0.2.37', '0.2.38'), false);
+  assert.equal(isNewerVersion('0.2.38', '0.2.38'), false);
+});
+
+test('本机按日日志：日期键与过期清理', async () => {
+  const { mkdtemp, readdir } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const {
+    ctuLogDateKey,
+    pruneCtuLogs,
+    writeCtuLogLineForTest,
+  } = await import('../extension/ctu-file-log.mjs');
+
+  const now = new Date(2026, 11, 15, 12, 0, 0);
+  assert.equal(ctuLogDateKey(now), '2026-12-15');
+
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-logs-'));
+  writeCtuLogLineForTest(dir, '2026-11-01', 'old');
+  writeCtuLogLineForTest(dir, '2026-12-10', 'keep');
+  writeCtuLogLineForTest(dir, '2026-12-15', 'today');
+  const removed = pruneCtuLogs(30, now, dir);
+  assert.equal(removed, 1);
+  const left = (await readdir(dir)).sort();
+  assert.deepEqual(left, ['2026-12-10.log', '2026-12-15.log']);
 });
 
 test('注册申请状态：通过、拒绝、删除后的展示', async () => {

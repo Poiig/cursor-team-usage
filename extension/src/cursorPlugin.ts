@@ -13,6 +13,7 @@ import {
 import path from 'node:path';
 import * as vscode from 'vscode';
 import { buildPresenceHooksJson } from '../presence-hooks-config.mjs';
+import { ctuInfo, ctuWarn } from './ctuLog';
 
 type PluginConfig = { path: string };
 
@@ -56,8 +57,9 @@ function resolveInstalledPluginRoot(
     writePlatformHooksJson(bundled);
     return { pluginRoot: bundled, from: 'extension' };
   } catch (e) {
-    console.warn(
-      '[ctu] 扩展目录 hooks.json 不可写，改用 globalStorage:',
+    ctuWarn(
+      'extension',
+      '扩展目录 hooks.json 不可写，改用 globalStorage:',
       e instanceof Error ? e.message : e,
     );
   }
@@ -68,10 +70,10 @@ function resolveInstalledPluginRoot(
   cpSync(bundled, dest, { recursive: true });
   writePlatformHooksJson(dest);
 
-  // hooks 里 import ../../presence-skip.mjs；找 build-info 也看插件目录上一级
-  const skipSrc = path.join(context.extensionPath, 'presence-skip.mjs');
-  if (existsSync(skipSrc)) {
-    copyFileSync(skipSrc, path.join(storageRoot, 'presence-skip.mjs'));
+  // hooks 里 import ../../presence-skip.mjs / ctu-file-log.mjs；找 build-info 也看上一级
+  for (const name of ['presence-skip.mjs', 'ctu-file-log.mjs']) {
+    const src = path.join(context.extensionPath, name);
+    if (existsSync(src)) copyFileSync(src, path.join(storageRoot, name));
   }
   const buildInfo = path.join(context.extensionPath, 'build-info.json');
   if (existsSync(buildInfo)) {
@@ -106,14 +108,14 @@ export async function registerEmbeddedCursorPlugin(
     pluginRoot = installed.pluginRoot;
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
-    console.warn('[ctu] 准备 cursor-plugin 失败:', reason);
+    ctuWarn('extension', '准备 cursor-plugin 失败:', reason);
     return { ok: false, pluginRoot: null, reason };
   }
 
   const api = pluginsApi();
   if (!api) {
     const reason = '当前宿主无 vscode.cursor.plugins';
-    console.warn(`[ctu] ${reason}，跳过 hook 注册`);
+    ctuWarn('extension', `${reason}，跳过 hook 注册`);
     return { ok: false, pluginRoot, reason };
   }
 
@@ -123,7 +125,7 @@ export async function registerEmbeddedCursorPlugin(
       context.subscriptions.push({
         dispose: () => disposePlugin(api, pluginRoot!),
       });
-      console.log(`[ctu] presence hook 已注册: ${pluginRoot}`);
+      ctuInfo('extension', `presence hook 已注册: ${pluginRoot}`);
       return { ok: true, pluginRoot };
     }
     if (typeof api.registerPath === 'function') {
@@ -131,15 +133,15 @@ export async function registerEmbeddedCursorPlugin(
       context.subscriptions.push({
         dispose: () => disposePlugin(api, pluginRoot!),
       });
-      console.log(`[ctu] presence hook 已 registerPath: ${pluginRoot}`);
+      ctuInfo('extension', `presence hook 已 registerPath: ${pluginRoot}`);
       return { ok: true, pluginRoot };
     }
     const reason = '宿主 plugins API 无 addPlugin/registerPath';
-    console.warn(`[ctu] ${reason}`);
+    ctuWarn('extension', reason);
     return { ok: false, pluginRoot, reason };
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
-    console.warn('[ctu] 注册 cursor-plugin 失败:', reason);
+    ctuWarn('extension', '注册 cursor-plugin 失败:', reason);
     return { ok: false, pluginRoot, reason };
   }
 }

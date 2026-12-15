@@ -20,6 +20,7 @@ import {
 } from './extensionInstall';
 import { readLocalBridgePort, startLocalBridge } from './localBridge';
 import { registerEmbeddedCursorPlugin } from './cursorPlugin';
+import { ctuInfo, ctuWarn, pruneCtuLogsOnActivate } from './ctuLog';
 import {
   markPresenceReportOk,
   shouldSkipPresenceReport,
@@ -149,7 +150,7 @@ async function reportSwitchResultBestEffort(
       await reportSwitchResult(config, input);
       return true;
     } catch (e) {
-      console.warn('[ctu] switch/result', i + 1, e);
+      ctuWarn('extension', 'switch/result', i + 1, e);
       if (i < SWITCH_RESULT_ATTEMPTS - 1) {
         await new Promise((r) => setTimeout(r, SWITCH_RESULT_GAP_MS));
       }
@@ -190,7 +191,7 @@ async function handleAccountSwitch(context: vscode.ExtensionContext, ticketId: s
     // 本机已写入即算成功；席位回报尽量完成后再重启，失败也不挡重启
     const reported = await reportSwitchResultBestEffort(config, { logId, ok: true });
     if (!reported) {
-      console.warn('[ctu] switch/result 未送达，重启后首次上报会纠正席位');
+      ctuWarn('extension', 'switch/result 未送达，重启后首次上报会纠正席位');
     }
     updateStatus(`已写入 ${label}，正在重启 Cursor…`);
     void vscode.window.showInformationMessage(
@@ -222,7 +223,7 @@ async function resolveOrCaptureHomeAccount(
   try {
     boardHome = await fetchHomeAccountFromBoard(readReporterConfig());
   } catch (e) {
-    console.warn('[ctu] home-account from board:', e);
+    ctuWarn('extension', 'home-account from board:', e);
   }
   return ensureHomeAuthBackup(storageRoot(context), note, boardHome);
 }
@@ -241,7 +242,7 @@ async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
       const fromBoard = await fetchHomeAccountFromBoard(readReporterConfig());
       if (fromBoard) home = await writeHomeAuthBackup(storageRoot(context), fromBoard);
     } catch (e) {
-      console.warn('[ctu] home-account from board:', e);
+      ctuWarn('extension', 'home-account from board:', e);
     }
   }
   if (!home) {
@@ -537,15 +538,16 @@ export function activate(context: vscode.ExtensionContext) {
     }),
   );
 
+  pruneCtuLogsOnActivate();
   setupAutoReport(context);
   setupHeartbeat(context);
   void setupLocalBridge(context);
   void registerEmbeddedCursorPlugin(context).then((r) => {
     if (r.ok) {
-      console.log('[ctu] presence hook 安装成功');
+      ctuInfo('extension', 'presence hook 安装成功');
       return;
     }
-    console.warn('[ctu] presence hook 未就绪:', r.reason || 'unknown');
+    ctuWarn('extension', 'presence hook 未就绪:', r.reason || 'unknown');
   });
   // 启动后稍后备份上报一次；若 Hook 刚报过则 10 分钟节流会跳过。
   setTimeout(() => void doReport(context, true), 8000);

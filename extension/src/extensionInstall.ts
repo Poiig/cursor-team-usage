@@ -9,6 +9,8 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import * as vscode from 'vscode';
+import { isNewerVersion as isNewerVersionShared } from '../presence-skip.mjs';
+import { ctuWarn } from './ctuLog';
 import { OperatorProofError, readReporterConfig } from './reporter';
 
 export type ExtensionBuildMeta = {
@@ -135,23 +137,9 @@ export async function installFromBoardWithAccessKey(): Promise<ExtensionBuildMet
   return meta;
 }
 
-/** 只比数字段，与服务端 isNewerVersion 同一规则。 */
+/** 只比数字段，与 presence-skip / 服务端同一规则。 */
 export function isNewerVersion(remote: string, local: string): boolean {
-  const parse = (v: string) =>
-    String(v || '')
-      .split('.')
-      .map((n) => {
-        const x = parseInt(n, 10);
-        return Number.isFinite(x) ? x : 0;
-      });
-  const a = parse(remote);
-  const b = parse(local);
-  const n = Math.max(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    const d = (a[i] || 0) - (b[i] || 0);
-    if (d !== 0) return d > 0;
-  }
-  return false;
+  return isNewerVersionShared(remote, local);
 }
 
 let updateBusy = false;
@@ -176,7 +164,7 @@ export async function autoUpdateAndReload(extensionPath: string): Promise<void> 
   } catch (e) {
     updateBusy = false;
     const msg = e instanceof Error ? e.message : String(e);
-    console.warn('[ctu] auto update:', msg);
+    ctuWarn('extension', 'auto update:', msg);
     if (e instanceof OperatorProofError) {
       await promptReinstallFromBoard(msg);
     }
