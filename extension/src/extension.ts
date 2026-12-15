@@ -14,6 +14,7 @@ import {
   autoUpdateAndReload,
   installAndOfferReload,
   installFromBoardWithAccessKey,
+  isNewerVersion,
   promptReinstallFromBoard,
   readLocalBuildInfo,
 } from './extensionInstall';
@@ -35,7 +36,7 @@ import {
 
 /** 与服务端 PLUGIN_ONLINE_MS=5min 对齐：约 2.5 个周期内无 ping 判离线。 */
 const HEARTBEAT_MS = 2 * 60_000;
-/** 与 Hook 共用节流文件；间隔内 IDE/Hook 只报一次。 */
+/** IDE 备份定时上报；Hook 打开必报。间隔内若 Hook/IDE 刚成功过则跳过。 */
 const AUTO_REPORT_MS = 10 * 60_000;
 
 let statusBar: vscode.StatusBarItem | undefined;
@@ -74,7 +75,7 @@ function warnOperatorProof(reason: string) {
 
 /**
  * @param silent 定时/启动静默
- * @param force 手动「立即上报」或切换后强制，绕过与 Hook 共用的节流
+ * @param force 手动「立即上报」、切换/门禁：绕过 IDE 10 分钟备份节流（Hook 本身不受此限）
  */
 async function doReport(
   context: vscode.ExtensionContext,
@@ -86,7 +87,7 @@ async function doReport(
     return;
   }
   if (shouldSkipPresenceReport({ force })) {
-    if (!silent) updateStatus('近期已上报（与 Hook 共用节流），已跳过');
+    if (!silent) updateStatus('近期已上报（IDE 备份节流），已跳过');
     return;
   }
   const gen = switchGeneration;
@@ -327,6 +328,40 @@ async function closeBridgeServer(): Promise<void> {
   });
 }
 
+/**
+ * 看板登录门禁经 cursor:// 拉起：需要时先更新，再强制上报。
+ * 更新后会重载窗口，启动时还会再报一次。
+ */
+async function handleEnsureUpdateAndReport(context: vscode.ExtensionContext) {
+  try {
+    const config = readReporterConfig();
+    const local = await readLocalBuildInfo(context.extensionPath);
+    const remote = await fetchRemoteBuildMeta(config.apiBaseUrl);
+    if (
+      remote.version &&
+      remote.available !== false &&
+      isNewerVersion(remote.version, local.version)
+    ) {
+      updateStatus(`正在更新到 ${remote.version}…`);
+      await installFromBoardWithAccessKey();
+      setTimeout(() => {
+        void vscode.commands.executeCommand('workbench.action.reloadWindow');
+      }, 800);
+      return;
+    }
+    await doReport(context, true, true);
+    void vscode.window.showInformationMessage('Cursor Team Usage：已强制上报本机账号');
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    updateStatus(`门禁更新/上报失败：${msg}`);
+    if (e instanceof OperatorProofError) {
+      await promptReinstallFromBoard(msg);
+      return;
+    }
+    void vscode.window.showErrorMessage(`Cursor Team Usage 更新或上报失败：${msg}`);
+  }
+}
+
 async function setupLocalBridge(context: vscode.ExtensionContext) {
   await closeBridgeServer();
   const port = readLocalBridgePort();
@@ -373,6 +408,10 @@ async function setupLocalBridge(context: vscode.ExtensionContext) {
           build: build.build,
           operatorUsername: config.operatorUsername,
         };
+      },
+      async () => {
+        await doReport(context, true, true);
+        return { ok: true, message: 'reported' };
       },
     );
   };
@@ -479,6 +518,10 @@ export function activate(context: vscode.ExtensionContext) {
           void handleRestoreHomeAccount(context);
           return;
         }
+        if (route === 'ensure' || params.get('action') === 'ensure') {
+          void handleEnsureUpdateAndReport(context);
+          return;
+        }
         const ticket = params.get('ticket') || '';
         if (!ticket) {
           void vscode.window.showErrorMessage('Cursor Team Usage：切换链接缺少 ticket');
@@ -498,7 +541,7 @@ export function activate(context: vscode.ExtensionContext) {
   setupAutoReport(context);
   setupHeartbeat(context);
   void setupLocalBridge(context);
-  // 启动后稍后自动报一次（与 Hook 共用节流，近期已报则跳过）。
+  // 启动后稍后备份上报一次；若 Hook 刚报过则 10 分钟节流会跳过。
   setTimeout(() => void doReport(context, true), 8000);
   setTimeout(() => void autoUpdateAndReload(context.extensionPath), 12_000);
 }

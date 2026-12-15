@@ -2413,6 +2413,18 @@ td.cell-time {
   background: rgba(0, 0, 0, 0.72);
 }
 
+.plugin-gate-reasons {
+  margin: 0 0 12px;
+  padding-left: 1.2em;
+  font-size: 13px;
+  color: #f0c674;
+  line-height: 1.55;
+}
+
+.plugin-gate-reasons:empty {
+  display: none;
+}
+
 .error-hint {
   color: #ff8b8b;
 }

@@ -1,15 +1,20 @@
 /**
- * 扩展与 Hook 共用席位上报节流，避免 Agents + IDE 双通道短时间重复 POST。
+ * IDE 完整上报节流（备份通道）。
+ * Hook 打开必报，不走本文件的 10 分钟间隔；成功后写入同一 state，供 IDE 让路。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  IDE_PRESENCE_REPORT_MIN_INTERVAL_MS,
+  shouldSkipByLastOk,
+} from '../presence-skip.mjs';
 
 const DATA_DIR = path.join(os.homedir(), '.cursor', 'ctu-presence');
 const STATE_PATH = path.join(DATA_DIR, 'report.state.json');
 
-/** 与 hook 脚本默认一致：10 分钟。 */
-export const PRESENCE_REPORT_MIN_INTERVAL_MS = 10 * 60 * 1000;
+/** 与 presence-skip.mjs 一致，供扩展侧引用。 */
+export const PRESENCE_REPORT_MIN_INTERVAL_MS = IDE_PRESENCE_REPORT_MIN_INTERVAL_MS;
 
 type PresenceReportState = {
   lastOkAt?: string;
@@ -29,17 +34,14 @@ function ensureDir() {
 }
 
 /**
- * 距上次成功上报不足间隔则跳过（切换账号强制上报时传 force）。
+ * IDE 定时/启动静默上报：距上次成功（含 Hook）不足 10 分钟则跳过。
+ * 切换账号、门禁 ensure、命令「立即上报」传 force 绕过。
  */
 export function shouldSkipPresenceReport(opts?: { force?: boolean; nowMs?: number }): boolean {
-  if (opts?.force) return false;
-  const lastAt = Date.parse(String(readState().lastOkAt || ''));
-  if (!Number.isFinite(lastAt)) return false;
-  const now = opts?.nowMs ?? Date.now();
-  return now - lastAt < PRESENCE_REPORT_MIN_INTERVAL_MS;
+  return shouldSkipByLastOk(readState().lastOkAt, PRESENCE_REPORT_MIN_INTERVAL_MS, opts);
 }
 
-/** 扩展侧上报成功后写入，供 Hook 读取。 */
+/** 扩展侧上报成功后写入，供 Hook 防抖与后续 IDE 备份读取。 */
 export function markPresenceReportOk(source: 'extension' | 'hook' = 'extension'): void {
   try {
     ensureDir();

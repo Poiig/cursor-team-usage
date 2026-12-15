@@ -1,5 +1,6 @@
 /** 每个看板用户最近一次安装 / 上报 / 心跳的插件状态。落存储驱动。 */
 
+import { isNewerVersion } from './extension-asset.js';
 import {
   deletePluginClient,
   loadPluginClientsMap,
@@ -140,6 +141,39 @@ export async function listPluginClientViews() {
     if (view) out[name] = view;
   }
   return out;
+}
+
+/**
+ * 单用户插件视图；登录门禁只查自己，不必拉全表。
+ * @param {string} username
+ */
+export async function getPluginClientView(username) {
+  const name = String(username || '').trim();
+  if (!name) return null;
+  const rows = await loadPluginClientsMap();
+  return pluginClientView(rows[name] || null);
+}
+
+/**
+ * 普通用户登录门禁：须装最新版且心跳仍在线。
+ * @param {ReturnType<typeof pluginClientView> | null | undefined} plugin
+ * @param {string | null | undefined} latestVersion
+ */
+export function buildPluginGate(plugin, latestVersion) {
+  const latest = String(latestVersion || '').trim() || null;
+  /** @type {Array<'missing' | 'outdated' | 'stale'>} */
+  const reasons = [];
+  if (!plugin?.version) {
+    reasons.push('missing');
+  } else {
+    if (latest && isNewerVersion(latest, plugin.version)) reasons.push('outdated');
+    if (plugin.online !== true) reasons.push('stale');
+  }
+  return {
+    blocked: reasons.length > 0,
+    reasons,
+    latestVersion: latest,
+  };
 }
 
 /** @param {string} username */

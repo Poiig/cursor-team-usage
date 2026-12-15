@@ -2215,6 +2215,88 @@ test('插件使用人签名与版本展示', async () => {
   await forgetPluginClient(name);
   const left = await listPluginClientViews();
   assert.equal(left[name], undefined);
+
+  const { buildPluginGate, getPluginClientView } = await import('../src/plugin-clients.js');
+  assert.deepEqual(buildPluginGate(null, '0.2.33'), {
+    blocked: true,
+    reasons: ['missing'],
+    latestVersion: '0.2.33',
+  });
+  assert.deepEqual(
+    buildPluginGate(
+      {
+        version: '0.2.30',
+        online: true,
+      },
+      '0.2.33',
+    ),
+    { blocked: true, reasons: ['outdated'], latestVersion: '0.2.33' },
+  );
+  assert.deepEqual(
+    buildPluginGate(
+      {
+        version: '0.2.33',
+        online: false,
+      },
+      '0.2.33',
+    ),
+    { blocked: true, reasons: ['stale'], latestVersion: '0.2.33' },
+  );
+  assert.deepEqual(
+    buildPluginGate(
+      {
+        version: '0.2.33',
+        online: true,
+      },
+      '0.2.33',
+    ),
+    { blocked: false, reasons: [], latestVersion: '0.2.33' },
+  );
+  assert.deepEqual(
+    buildPluginGate(
+      {
+        version: '0.2.30',
+        online: false,
+      },
+      '0.2.33',
+    ),
+    { blocked: true, reasons: ['outdated', 'stale'], latestVersion: '0.2.33' },
+  );
+  assert.equal(await getPluginClientView(''), null);
+});
+
+test('席位上报节流：Hook 15s 防抖，IDE 10min 备份，force 不跳过', async () => {
+  const {
+    shouldSkipByLastOk,
+    HOOK_PRESENCE_BURST_MS,
+    IDE_PRESENCE_REPORT_MIN_INTERVAL_MS,
+  } = await import('../extension/presence-skip.mjs');
+  assert.equal(HOOK_PRESENCE_BURST_MS, 15_000);
+  assert.equal(IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, 10 * 60_000);
+  const now = Date.parse('2026-12-15T01:00:00.000Z');
+  const justNow = new Date(now - 5_000).toISOString();
+  const minuteAgo = new Date(now - 60_000).toISOString();
+  const elevenMinAgo = new Date(now - 11 * 60_000).toISOString();
+  // Hook：5s 内防抖，1 分钟前可再报（打开必报）
+  assert.equal(shouldSkipByLastOk(justNow, HOOK_PRESENCE_BURST_MS, { nowMs: now }), true);
+  assert.equal(shouldSkipByLastOk(minuteAgo, HOOK_PRESENCE_BURST_MS, { nowMs: now }), false);
+  // IDE：10 分钟内跳过，超时后备份上报
+  assert.equal(
+    shouldSkipByLastOk(minuteAgo, IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, { nowMs: now }),
+    true,
+  );
+  assert.equal(
+    shouldSkipByLastOk(elevenMinAgo, IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, { nowMs: now }),
+    false,
+  );
+  assert.equal(
+    shouldSkipByLastOk(justNow, IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, {
+      force: true,
+      nowMs: now,
+    }),
+    false,
+  );
+  assert.equal(shouldSkipByLastOk(null, IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, { nowMs: now }), false);
 });
 
 test('注册申请状态：通过、拒绝、删除后的展示', async () => {

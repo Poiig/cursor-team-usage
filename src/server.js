@@ -121,7 +121,9 @@ import { listLoginEvents, recordLoginEvent } from './login-log.js';
 import { createApplication, lookupApplication, markApplication } from './applications.js';
 import { verifyOperatorUsername } from './operator-proof.js';
 import {
+  buildPluginGate,
   forgetPluginClient,
+  getPluginClientView,
   listPluginClientViews,
   recordPluginHeartbeat,
   recordPluginInstall,
@@ -1196,6 +1198,11 @@ const server = http.createServer(async (req, res) => {
       if (!me || me.disabled || me.pending) {
         return sendJson(res, 401, { error: '未登录', code: 'UNAUTHORIZED' });
       }
+      const [extMeta, plugin] = await Promise.all([
+        getExtensionBuildMeta(),
+        getPluginClientView(me.username),
+      ]);
+      const latestPluginVersion = extMeta.version || null;
       return sendJson(res, 200, {
         username: me.username,
         role: me.role,
@@ -1205,6 +1212,9 @@ const server = http.createServer(async (req, res) => {
         expiringWithinDaysWeekly: getExpiringWithinDaysWeekly(),
         blockSpeedingSwitch: getBlockSpeedingSwitch(),
         blockSpeedingSwitchAdminExempt: getBlockSpeedingSwitchAdminExempt(),
+        plugin,
+        latestPluginVersion,
+        pluginGate: buildPluginGate(plugin, latestPluginVersion),
       });
     }
 

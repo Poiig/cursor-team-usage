@@ -19,6 +19,7 @@ export type CurrentAccountHandler = () =>
 export type ExtensionInfoHandler = () =>
   | Promise<Record<string, unknown>>
   | Record<string, unknown>;
+export type ReportNowHandler = () => void | Promise<{ ok: boolean; message?: string }>;
 
 const DEFAULT_PORT = 3781;
 
@@ -61,6 +62,7 @@ export function startLocalBridge(
   onInstallExtension?: InstallExtensionHandler,
   onCurrentAccount?: CurrentAccountHandler,
   onExtensionInfo?: ExtensionInfoHandler,
+  onReportNow?: ReportNowHandler,
 ): Promise<{ server: http.Server; port: number }> {
   if (port <= 0) {
     return Promise.reject(new Error('local bridge disabled'));
@@ -179,6 +181,22 @@ export function startLocalBridge(
       try {
         const result = await onInstallExtension();
         writeCorsJson(res, cors, 200, result);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        writeCorsJson(res, cors, 400, { error: msg });
+      }
+      return;
+    }
+
+    // 登录门禁：网页确认后强制绕过节流上报一次
+    if (req.method === 'POST' && url.pathname === '/report-now') {
+      if (!onReportNow) {
+        writeCorsJson(res, cors, 501, { error: 'report-now not available' });
+        return;
+      }
+      try {
+        const result = await onReportNow();
+        writeCorsJson(res, cors, 200, result ?? { ok: true });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         writeCorsJson(res, cors, 400, { error: msg });

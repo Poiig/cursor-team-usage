@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Cursor Hook：读本机登录态 → POST 看板 /api/agent/report。
- * 兼容 Node 16+；与扩展共用 ~/.cursor/ctu-presence/report.state.json 节流，避免双通道重复上报。
+ * 打开即报（sessionStart / workspaceOpen）；仅短防抖合并同一次打开的双事件。
+ * 与扩展共用 ~/.cursor/ctu-presence/report.state.json，供 IDE 备份上报让路。
  */
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -18,13 +19,17 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  HOOK_PRESENCE_BURST_MS,
+  shouldSkipByLastOk,
+} from '../../presence-skip.mjs';
 
 const HOOK_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.join(os.homedir(), '.cursor', 'ctu-presence');
 const LOG = path.join(DATA_DIR, 'report.log');
 const STATE = path.join(DATA_DIR, 'report.state.json');
-/** 与扩展 AUTO 上报共用；CTU_HOOK_MIN_INTERVAL_MS 可覆盖（默认 10 分钟）。 */
-const MIN_INTERVAL_MS = Number(process.env.CTU_HOOK_MIN_INTERVAL_MS) || 10 * 60 * 1000;
+/** 仅防同一次打开双事件；CTU_HOOK_BURST_MS 可覆盖。 */
+const BURST_MS = Number(process.env.CTU_HOOK_BURST_MS) || HOOK_PRESENCE_BURST_MS;
 const SAFE_PREFIX = 'cursor-safe-storage:v1:';
 const MAC_SALT = 'saltysalt';
 const MAC_ITERATIONS = 1003;
@@ -242,13 +247,14 @@ function writeState(patch) {
   writeFileSync(STATE, JSON.stringify(next) + '\n');
 }
 
-function shouldSkipThrottle() {
+/** 打开必报；仅 15s 内重复触发（sessionStart+workspaceOpen）才跳过。 */
+function shouldSkipBurst() {
   if (process.env.CTU_HOOK_FORCE === '1' || process.stdin.isTTY) return false;
-  const lastAt = Date.parse(String(readState().lastOkAt || ''));
-  if (!Number.isFinite(lastAt)) return false;
-  const left = lastAt + MIN_INTERVAL_MS - Date.now();
-  if (left <= 0) return false;
-  log(`skip: 节流 ${Math.ceil(left / 1000)}s（间隔 ${Math.round(MIN_INTERVAL_MS / 60000)} 分钟）`);
+  const lastOkAt = readState().lastOkAt;
+  if (!shouldSkipByLastOk(lastOkAt, BURST_MS)) return false;
+  const lastAt = Date.parse(String(lastOkAt || ''));
+  const left = lastAt + BURST_MS - Date.now();
+  log(`skip: 打开防抖 ${Math.ceil(left / 1000)}s（合并同一次打开双事件）`);
   return true;
 }
 
@@ -303,7 +309,7 @@ async function main() {
   const hook = await readStdin();
   const event = hook?.hook_event_name || process.env.CTU_HOOK_EVENT || 'manual';
   log(`start event=${event} email=${hook?.user_email || ''} node=${process.versions.node}`);
-  if (shouldSkipThrottle()) return;
+  if (shouldSkipBurst()) return;
 
   const build = findBuildInfo();
   if (!build) {

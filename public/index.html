@@ -295,7 +295,7 @@
             <button type="button" class="btn primary" id="btnAddUser">+ 添加用户</button>
           </div>
         </div>
-        <p class="hint">别名会显示在账号席位上。老插件没有绑定用户时，席位用该主机对应账号的中文备注。插件列：绿色在线 / 红色离线（IDE 开着时插件每 2 分钟心跳，约 5 分钟无心跳为离线；需 0.2.10+）。登录日志见「日志」页。</p>
+        <p class="hint">别名会显示在账号席位上。老插件没有绑定用户时，席位用该主机对应账号的中文备注。插件列：绿色「在线」= IDE 约每 2 分钟心跳（约 5 分钟无心跳为离线）；「上报 xx 前」= 完整席位上报（Hook 打开触发，IDE 约每 10 分钟备份）。登录日志见「日志」页。</p>
         <div class="rank-table-wrap">
           <table class="rank-table" id="userTable">
             <thead>
@@ -547,6 +547,26 @@
         <footer class="sheet-footer">
           <div class="sheet-footer-right">
             <button type="button" class="btn primary" id="btnForceChangePassword">保存新密码</button>
+          </div>
+        </footer>
+      </div>
+    </dialog>
+
+    <dialog id="forcePluginGateDialog" class="sheet sheet-force" data-force="1">
+      <div class="sheet-body">
+        <header>
+          <h3>需要更新插件并上报</h3>
+        </header>
+        <p class="force-password-lede" id="forcePluginGateLede">
+          须安装最新 Reporter 插件，并在 IDE 中完成一次有效上报后才能继续使用看板。
+        </p>
+        <ul class="plugin-gate-reasons" id="forcePluginGateReasons"></ul>
+        <p class="hint" id="forcePluginGateAccount"></p>
+        <p class="hint error-hint hidden" id="forcePluginGateError"></p>
+        <p class="hint muted" id="forcePluginGateStatus"></p>
+        <footer class="sheet-footer">
+          <div class="sheet-footer-right">
+            <button type="button" class="btn primary" id="btnForcePluginGate">打开 Cursor 并更新上报</button>
           </div>
         </footer>
       </div>

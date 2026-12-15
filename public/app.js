@@ -45,6 +45,13 @@ const els = {
   empty: document.getElementById('emptyState'),
   dialog: document.getElementById('memberDialog'),
   forcePasswordDialog: document.getElementById('forcePasswordDialog'),
+  forcePluginGateDialog: document.getElementById('forcePluginGateDialog'),
+  forcePluginGateLede: document.getElementById('forcePluginGateLede'),
+  forcePluginGateReasons: document.getElementById('forcePluginGateReasons'),
+  forcePluginGateAccount: document.getElementById('forcePluginGateAccount'),
+  forcePluginGateError: document.getElementById('forcePluginGateError'),
+  forcePluginGateStatus: document.getElementById('forcePluginGateStatus'),
+  btnForcePluginGate: document.getElementById('btnForcePluginGate'),
   onboardingDialog: document.getElementById('onboardingDialog'),
   onboardingKicker: document.getElementById('onboardingKicker'),
   onboardingTitle: document.getElementById('onboardingTitle'),
@@ -177,6 +184,13 @@ let editing = null;
 let refreshingAll = false;
 let settings = loadSettings();
 let forcePasswordRequired = false;
+/** 普通用户插件门禁：版本落后或近期未上报时不可关。 */
+let pluginGateRequired = false;
+/** @type {{ blocked?: boolean, reasons?: string[], latestVersion?: string|null } | null} */
+let pluginGateState = null;
+/** @type {{ email?: string|null, userId?: string|null, available?: boolean } | null} */
+let currentCursorBridgeInfo = null;
+let pluginGatePollTimer = null;
 /** @type {{ username: string, role: string, guideCompleted: boolean } | null} */
 let currentUser = null;
 /** @type {object[]} */
@@ -1414,19 +1428,214 @@ async function finishOnboarding() {
 }
 
 /**
- * 强制改密优先于功能引导，避免两个弹窗争夺焦点。
+ * 强制改密、插件门禁优先于功能引导，避免多个弹窗争夺焦点。
  */
 function maybeStartOnboarding() {
   if (
     !currentUser ||
     currentUser.guideCompleted ||
     forcePasswordRequired ||
+    pluginGateRequired ||
     els.forcePasswordDialog?.open ||
+    els.forcePluginGateDialog?.open ||
     els.onboardingDialog?.open
   ) {
     return;
   }
   requestAnimationFrame(() => openOnboarding());
+}
+
+/** @param {string[]} reasons */
+function pluginGateReasonLabels(reasons) {
+  const map = {
+    missing: '尚未安装 Reporter 插件，或看板未收到过你的上报',
+    outdated: '插件版本过旧，须更新到最新版',
+    stale: '近期没有有效上报/心跳（请保持 Cursor IDE 打开）',
+  };
+  return (reasons || []).map((r) => map[r] || r);
+}
+
+/**
+ * 渲染不可关闭的插件门禁；改密未完成时不抢焦点。
+ */
+function openForcePluginGateDialog() {
+  if (!els.forcePluginGateDialog || isAdmin()) return;
+  if (forcePasswordRequired || els.forcePasswordDialog?.open) return;
+  const reasons = pluginGateState?.reasons || [];
+  const latest = pluginGateState?.latestVersion || '';
+  if (els.forcePluginGateReasons) {
+    els.forcePluginGateReasons.innerHTML = pluginGateReasonLabels(reasons)
+      .map((text) => `<li>${escapeHtml(text)}</li>`)
+      .join('');
+  }
+  if (els.forcePluginGateLede) {
+    els.forcePluginGateLede.textContent = latest
+      ? `须安装最新 Reporter（v${latest}），并在 IDE 中完成一次有效上报后才能继续使用看板。`
+      : '须安装最新 Reporter 插件，并在 IDE 中完成一次有效上报后才能继续使用看板。';
+  }
+  if (els.forcePluginGateAccount) {
+    if (currentCursorBridgeInfo?.available === false) {
+      els.forcePluginGateAccount.textContent =
+        '未能识别当前 Cursor 账号。请确认已在 Cursor 登录，并切到 IDE 模式。';
+    } else if (currentCursorBridgeInfo?.email || currentCursorBridgeInfo?.userId) {
+      const account = currentCursorBridgeInfo.email || currentCursorBridgeInfo.userId;
+      const member = membersCache.find(
+        (m) =>
+          (currentCursorBridgeInfo.userId &&
+            String(m.userId || '') === String(currentCursorBridgeInfo.userId)) ||
+          (currentCursorBridgeInfo.email &&
+            String(m.email || '').toLowerCase() ===
+              String(currentCursorBridgeInfo.email).toLowerCase()),
+      );
+      const person = member?.displayName || '名册中未匹配到人员';
+      els.forcePluginGateAccount.textContent = `当前 Cursor 账号：${account} · 对应人员：${person}`;
+    } else {
+      els.forcePluginGateAccount.textContent =
+        '本机桥未连通时无法预览当前账号；点确认后会拉起 Cursor 并尝试上报。';
+    }
+  }
+  els.forcePluginGateError?.classList.add('hidden');
+  if (els.forcePluginGateStatus) els.forcePluginGateStatus.textContent = '';
+  if (!els.forcePluginGateDialog.open) els.forcePluginGateDialog.showModal();
+}
+
+function closeForcePluginGateDialog() {
+  pluginGateRequired = false;
+  if (pluginGatePollTimer) {
+    clearInterval(pluginGatePollTimer);
+    pluginGatePollTimer = null;
+  }
+  if (els.forcePluginGateDialog?.open) els.forcePluginGateDialog.close();
+}
+
+/**
+ * 拉取 /api/auth/me 的门禁字段；普通用户 blocked 时保持弹窗。
+ * @returns {Promise<boolean>} 是否仍被挡住
+ */
+async function refreshPluginGateFromMe() {
+  const me = await api('/api/auth/me');
+  pluginGateState = me.pluginGate || null;
+  if (me.latestPluginVersion) {
+    extensionMeta = { ...(extensionMeta || {}), version: me.latestPluginVersion };
+  }
+  if (isAdmin()) {
+    pluginGateRequired = false;
+    return false;
+  }
+  const blocked = Boolean(pluginGateState?.blocked);
+  pluginGateRequired = blocked;
+  if (!blocked) {
+    closeForcePluginGateDialog();
+    return false;
+  }
+  openForcePluginGateDialog();
+  return true;
+}
+
+/**
+ * 确认后：桥可通则装插件+强制上报，否则 cursor:// ensure 拉起 IDE；再轮询直到过关。
+ */
+async function runPluginGateEnsure() {
+  if (!els.btnForcePluginGate) return;
+  els.forcePluginGateError?.classList.add('hidden');
+  if (els.forcePluginGateStatus) {
+    els.forcePluginGateStatus.textContent = '正在拉起 Cursor / 更新插件…';
+  }
+  setBusy(els.btnForcePluginGate, true, '处理中…');
+  try {
+    await loadExtensionInstallState();
+    const needsInstall =
+      extensionInstallMode === 'install' ||
+      extensionInstallMode === 'update' ||
+      (pluginGateState?.reasons || []).includes('missing') ||
+      (pluginGateState?.reasons || []).includes('outdated');
+    const port = await findLocalBridgePort();
+    let usedBridge = false;
+    if (port != null) {
+      if (needsInstall) {
+        await api('/api/extension/install-link', {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        const res = await fetch(`http://127.0.0.1:${port}/install-extension`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+          signal: AbortSignal.timeout(120_000),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!(res.ok && body.ok !== false)) {
+          throw new Error(body.error || '本机安装插件失败');
+        }
+        usedBridge = true;
+        if (els.forcePluginGateStatus) {
+          els.forcePluginGateStatus.textContent =
+            '插件已提交安装，Cursor 可能即将重载；随后将继续等待上报…';
+        }
+      }
+      try {
+        const reportRes = await fetch(`http://127.0.0.1:${port}/report-now`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (reportRes.ok) usedBridge = true;
+      } catch {
+        /* 重载窗口时桥可能短暂不可用 */
+      }
+    }
+    if (!usedBridge) {
+      openCursorProtocol(
+        'cursor://poiig.cursor-team-usage-reporter/switch?action=ensure',
+      );
+      if (els.forcePluginGateStatus) {
+        els.forcePluginGateStatus.textContent =
+          '已用协议拉起 Cursor。请确认切到 IDE 模式；更新/上报完成后本窗会自动关闭。';
+      }
+    }
+    if (pluginGatePollTimer) clearInterval(pluginGatePollTimer);
+    let tries = 0;
+    pluginGatePollTimer = setInterval(() => {
+      tries += 1;
+      void refreshPluginGateFromMe()
+        .then((blocked) => {
+          if (!blocked) {
+            toast('插件已就绪，上报正常');
+            maybeStartOnboarding();
+            return;
+          }
+          if (els.forcePluginGateStatus && tries % 2 === 0) {
+            els.forcePluginGateStatus.textContent = `仍在等待有效上报…（已检查 ${tries} 次）请保持 Cursor IDE 打开`;
+          }
+          if (tries >= 40) {
+            clearInterval(pluginGatePollTimer);
+            pluginGatePollTimer = null;
+            if (els.forcePluginGateError) {
+              els.forcePluginGateError.textContent =
+                '等待超时。请确认已切到 IDE 模式、插件已更新，再点按钮重试。';
+              els.forcePluginGateError.classList.remove('hidden');
+            }
+          }
+        })
+        .catch((e) => {
+          if (els.forcePluginGateError) {
+            els.forcePluginGateError.textContent = e.message || String(e);
+            els.forcePluginGateError.classList.remove('hidden');
+          }
+        });
+    }, 3000);
+  } catch (e) {
+    if (els.forcePluginGateError) {
+      els.forcePluginGateError.textContent = e.message || String(e);
+      els.forcePluginGateError.classList.remove('hidden');
+    }
+    openCursorProtocol(
+      'cursor://poiig.cursor-team-usage-reporter/switch?action=ensure',
+    );
+  } finally {
+    setBusy(els.btnForcePluginGate, false);
+  }
 }
 
 /** 启动时检查登录身份与是否须强制改密。 */
@@ -1446,12 +1655,19 @@ async function ensurePasswordPolicy() {
     }
     serverBlockSpeedingSwitch = Boolean(me.blockSpeedingSwitch);
     serverBlockSpeedingSwitchAdminExempt = me.blockSpeedingSwitchAdminExempt !== false;
+    pluginGateState = me.pluginGate || null;
+    if (me.latestPluginVersion) {
+      extensionMeta = { ...(extensionMeta || {}), version: me.latestPluginVersion };
+    }
     applyRoleUi();
     // 按地址恢复页面；面板显隐只走 showView，避免 admin-only 把用户管理挂在账号列表下方
     applyRoute();
     forcePasswordRequired = Boolean(me.mustChangePassword);
     if (forcePasswordRequired || sessionStorage.getItem('ctu_force_password') === '1') {
       openForcePasswordDialog();
+    } else if (!isAdmin() && pluginGateState?.blocked) {
+      pluginGateRequired = true;
+      openForcePluginGateDialog();
     }
   } catch {
     /* 未登录时由 api 跳转登录页 */
@@ -2146,8 +2362,7 @@ function renderPrevCycleChartsAndTable(report) {
 }
 
 /**
- * 用户表插件列：在线状态 + 版本（落后最新版标「待升级」）+ 按上报新鲜度着色的时间标签，
- * 管理员扫一眼就能挑出没升级、长期没上报的人。
+ * 用户表插件列：在线=心跳；「上报 xx 前」=完整席位上报（与心跳无关）。
  * @param {string | null | undefined} latestVersion 服务端当前插件版本，未知时不做新旧比较
  */
 function pluginCell(plugin, latestVersion) {
@@ -2156,11 +2371,11 @@ function pluginCell(plugin, latestVersion) {
   const when = formatDateTime(at);
   const ago = formatAgo(at);
   const how = plugin.state === 'reported' ? '上报' : '安装';
-  // online 由服务端按最近上报窗口计算；从未上报也算离线
+  // online 按心跳窗口；从未心跳也算离线
   const presence =
     plugin.online === true
-      ? '<span class="plugin-presence online">在线</span>'
-      : '<span class="plugin-presence offline">离线</span>';
+      ? '<span class="plugin-presence online" title="近期有心跳（约每 2 分钟），与完整上报不是同一回事">在线</span>'
+      : '<span class="plugin-presence offline" title="约 5 分钟无心跳">离线</span>';
   const nums = (v) => String(v).split('.').map((n) => Number.parseInt(n, 10) || 0);
   const [a, b] = [nums(plugin.version), nums(latestVersion || '')];
   const outdated =
@@ -2177,8 +2392,12 @@ function pluginCell(plugin, latestVersion) {
   const ageSec = at ? (Date.now() - new Date(at).getTime()) / 1000 : Infinity;
   // 新鲜度分档：10 分钟内 / 1 小时内 / 1 天内 / 更久
   const fresh = ageSec < 600 ? 'fresh' : ageSec < 3600 ? 'recent' : ageSec < 86400 ? 'stale' : 'dead';
+  const timeTip =
+    how === '上报'
+      ? `完整席位上报于 ${when}（Hook 打开触发 / IDE 备份）`
+      : `安装于 ${when}`;
   const time = ago
-    ? `<span class="plugin-age ${fresh}" title="${escapeHtml(`${how}于 ${when}`)}">${escapeHtml(`${how} ${ago}`)}</span>`
+    ? `<span class="plugin-age ${fresh}" title="${escapeHtml(timeTip)}">${escapeHtml(`${how} ${ago}`)}</span>`
     : '';
   return `<div class="plugin-cell"><div class="plugin-line">${presence}${ver}</div>${time}</div>`;
 }
@@ -2335,7 +2554,11 @@ async function findLocalBridgePort() {
 /** 登录看板后从本机扩展读取当前 Cursor 账号，并匹配名册人员。 */
 async function detectCurrentCursorAccount() {
   const port = await findLocalBridgePort();
-  if (port == null) return;
+  if (port == null) {
+    currentCursorChecked = true;
+    if (pluginGateRequired) openForcePluginGateDialog();
+    return;
+  }
   try {
     const res = await fetch(`http://127.0.0.1:${port}/current-account`, {
       signal: AbortSignal.timeout(3000),
@@ -2343,6 +2566,7 @@ async function detectCurrentCursorAccount() {
     if (!res.ok) return;
     const info = await res.json();
     currentCursorChecked = true;
+    currentCursorBridgeInfo = info;
     const email = String(info.email || '').toLowerCase();
     const userId = String(info.userId || '');
     const member = membersCache.find(
@@ -2354,6 +2578,12 @@ async function detectCurrentCursorAccount() {
     recommendedSwitchId = recommendedMemberFromList()?.id || null;
     renderList();
 
+    if (pluginGateRequired) {
+      openForcePluginGateDialog();
+      return;
+    }
+
+    // 管理员或已过门禁：仍提示一次当前账号（每会话一次）
     const shownKey = `ctu_current_cursor_shown_${currentUser?.username || 'user'}`;
     if (sessionStorage.getItem(shownKey) !== '1') {
       sessionStorage.setItem(shownKey, '1');
@@ -3210,7 +3440,8 @@ els.btnForceChangePassword?.addEventListener('click', async () => {
     forcePasswordRequired = false;
     if (els.forcePasswordDialog?.open) els.forcePasswordDialog.close();
     toast('密码已更新，可继续使用');
-    maybeStartOnboarding();
+    const stillBlocked = await refreshPluginGateFromMe().catch(() => false);
+    if (!stillBlocked) maybeStartOnboarding();
   } catch (e) {
     if (els.forcePasswordError) {
       els.forcePasswordError.textContent = e.message || String(e);
@@ -3230,6 +3461,12 @@ els.forcePasswordDialog?.addEventListener('cancel', (e) => {
   }
 });
 
+els.btnForcePluginGate?.addEventListener('click', () => void runPluginGateEnsure());
+
+els.forcePluginGateDialog?.addEventListener('cancel', (e) => {
+  if (pluginGateRequired) e.preventDefault();
+});
+
 els.btnLogout?.addEventListener('click', async () => {
   try {
     await api('/api/auth/logout', { method: 'POST', body: '{}' });
@@ -3238,6 +3475,10 @@ els.btnLogout?.addEventListener('click', async () => {
   }
   sessionStorage.removeItem('ctu_force_password');
   sessionStorage.removeItem(`ctu_current_cursor_shown_${currentUser?.username || 'user'}`);
+  if (pluginGatePollTimer) {
+    clearInterval(pluginGatePollTimer);
+    pluginGatePollTimer = null;
+  }
   location.href = '/login.html';
 });
 
