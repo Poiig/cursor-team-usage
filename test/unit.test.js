@@ -3621,3 +3621,58 @@ test('cursor-safe-storage Windows v10 AES-GCM 可解', async () => {
   assert.equal(unwrapCursorAuthToken(null), null);
   assert.match(CURSOR_SAFE_STORAGE_PREFIX, /^cursor-safe-storage:v1:/);
 });
+
+test('presence Hook 与扩展同口径：Windows v10 / 明文 / Linux peanuts', async () => {
+  const {
+    decryptWindowsV10,
+    decryptLinuxPeanutsV10,
+    unwrapCursorAuthToken,
+  } = await import('../extension/cursor-plugin/hooks/ctu-hook-report.mjs');
+  const crypto = await import('node:crypto');
+  const key = crypto.randomBytes(32);
+  const nonce = crypto.randomBytes(12);
+  const plain = 'hook.win.token';
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  const ciphertext = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const winPayload = Buffer.concat([Buffer.from('v10'), nonce, ciphertext, tag]);
+  assert.equal(decryptWindowsV10(winPayload, key), plain);
+  assert.equal(unwrapCursorAuthToken(plain), plain);
+  assert.equal(unwrapCursorAuthToken(null), null);
+
+  const linuxPlain = 'hook.linux.token';
+  const linuxKey = crypto.pbkdf2Sync('peanuts', 'saltysalt', 1, 16, 'sha1');
+  const linuxIv = Buffer.alloc(16, 0x20);
+  const linuxCipher = crypto.createCipheriv('aes-128-cbc', linuxKey, linuxIv);
+  const linuxBody = Buffer.concat([linuxCipher.update(linuxPlain, 'utf8'), linuxCipher.final()]);
+  const linuxPayload = Buffer.concat([Buffer.from('v10'), linuxBody]);
+  assert.equal(decryptLinuxPeanutsV10(linuxPayload), linuxPlain);
+});
+
+test('presence Hook 按平台自动选入口', async () => {
+  const {
+    buildPresenceHooksJson,
+    presenceHookCommand,
+  } = await import('../extension/presence-hooks-config.mjs');
+  assert.match(presenceHookCommand('win32'), /run-report\.cmd/);
+  assert.match(presenceHookCommand('darwin'), /run-report\.sh/);
+  assert.match(presenceHookCommand('linux'), /run-report\.sh/);
+  const win = buildPresenceHooksJson('win32');
+  const mac = buildPresenceHooksJson('darwin');
+  for (const event of ['sessionStart', 'workspaceOpen']) {
+    assert.equal(win.hooks[event].length, 1);
+    assert.match(win.hooks[event][0].command, /run-report\.cmd/);
+    assert.equal(mac.hooks[event].length, 1);
+    assert.match(mac.hooks[event][0].command, /run-report\.sh/);
+    assert.ok(win.hooks[event][0].command.includes('${CURSOR_PLUGIN_ROOT}'));
+  }
+});
+
+test('normalizePluginVersion 去掉 hook- 前缀供门禁比较', async () => {
+  const { normalizePluginVersion } = await import('../src/plugin-clients.js');
+  assert.equal(normalizePluginVersion('0.2.36'), '0.2.36');
+  assert.equal(normalizePluginVersion('hook-0.2.36'), '0.2.36');
+  assert.equal(normalizePluginVersion('HOOK-0.2.36'), '0.2.36');
+  assert.equal(normalizePluginVersion(''), '');
+  assert.equal(normalizePluginVersion('bad version'), '');
+});

@@ -3,9 +3,11 @@
  * Cursor Hook：读本机登录态 → POST 看板 /api/agent/report。
  * 打开即报（sessionStart / workspaceOpen）；仅短防抖合并同一次打开的双事件。
  * 与扩展共用 ~/.cursor/ctu-presence/report.state.json，供 IDE 备份上报让路。
+ * Win/mac/Linux：入口分别走 run-report.cmd / .sh；密文解密与扩展同口径。
  */
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 import http from 'node:http';
 import https from 'node:https';
 import {
@@ -15,6 +17,7 @@ import {
   readFileSync,
   writeFileSync,
   appendFileSync,
+  statSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,11 +34,21 @@ const STATE = path.join(DATA_DIR, 'report.state.json');
 /** 仅防同一次打开双事件；CTU_HOOK_BURST_MS 可覆盖。 */
 const BURST_MS = Number(process.env.CTU_HOOK_BURST_MS) || HOOK_PRESENCE_BURST_MS;
 const SAFE_PREFIX = 'cursor-safe-storage:v1:';
+const WIN_VERSION = 'v10';
+const WIN_NONCE_LEN = 12;
+const WIN_TAG_LEN = 16;
+const WIN_KEY_LEN = 32;
+const DPAPI_PREFIX = 'DPAPI';
 const MAC_SALT = 'saltysalt';
 const MAC_ITERATIONS = 1003;
 const MAC_KEY_LEN = 16;
 const MAC_IV = Buffer.alloc(16, 0x20);
 const MIN_NODE_MAJOR = 16;
+const SQLJS_MAX_BYTES = 400 * 1024 * 1024;
+const BUSY_RETRY_TOTAL_MS = 8_000;
+
+/** @type {Buffer | null | undefined} */
+let cachedOsCryptKey;
 
 function ensureDataDir() {
   try {
@@ -159,6 +172,151 @@ function vscdbPath() {
   return path.join(os.homedir(), '.config', 'Cursor', 'User', 'globalStorage', 'state.vscdb');
 }
 
+function candidateLocalStatePaths() {
+  const home = os.homedir();
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    return [path.join(appData, 'Cursor', 'Local State')];
+  }
+  if (process.platform === 'darwin') {
+    return [path.join(home, 'Library', 'Application Support', 'Cursor', 'Local State')];
+  }
+  return [path.join(home, '.config', 'Cursor', 'Local State')];
+}
+
+function winPowerShellExe() {
+  return path.join(
+    process.env.SystemRoot || 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+}
+
+/** Windows DPAPI CurrentUser 解包。 */
+function windowsDpapiUnprotect(blob) {
+  const b64 = blob.toString('base64');
+  const ps = [
+    'Add-Type -AssemblyName System.Security',
+    `$bytes = [Convert]::FromBase64String('${b64}')`,
+    '$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+    '[Convert]::ToBase64String($plain)',
+  ].join('; ');
+  const r = spawnSync(
+    winPowerShellExe(),
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+    { encoding: 'utf8', windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024 },
+  );
+  if (r.error || r.status !== 0) {
+    throw new Error(`DPAPI 解包失败：${r.stderr || r.stdout || r.error?.message || 'unknown'}`);
+  }
+  return Buffer.from(String(r.stdout || '').trim(), 'base64');
+}
+
+function loadWindowsOsCryptKey() {
+  const localStatePath = candidateLocalStatePaths().find((p) => existsSync(p));
+  if (!localStatePath) throw new Error('未找到 Cursor Local State');
+  const parsed = JSON.parse(readFileSync(localStatePath, 'utf8'));
+  const encKeyB64 = parsed?.os_crypt?.encrypted_key;
+  if (!encKeyB64) throw new Error('Local State 无 os_crypt.encrypted_key');
+  const encKey = Buffer.from(encKeyB64, 'base64');
+  if (encKey.subarray(0, DPAPI_PREFIX.length).toString('latin1') !== DPAPI_PREFIX) {
+    throw new Error(`os_crypt 前缀异常：${encKey.subarray(0, 5).toString('latin1')}`);
+  }
+  const key = windowsDpapiUnprotect(encKey.subarray(DPAPI_PREFIX.length));
+  if (key.length !== WIN_KEY_LEN) {
+    throw new Error(`os_crypt 密钥长度 ${key.length}，期望 ${WIN_KEY_LEN}`);
+  }
+  return key;
+}
+
+/** @param {Buffer} payload @param {Buffer} key32 */
+export function decryptWindowsV10(payload, key32) {
+  if (payload.subarray(0, 3).toString('latin1') !== WIN_VERSION) {
+    throw new Error(`非 v10 信封：${payload.subarray(0, 3).toString('latin1')}`);
+  }
+  if (payload.length < 3 + WIN_NONCE_LEN + WIN_TAG_LEN) {
+    throw new Error('v10 密文过短');
+  }
+  const nonce = payload.subarray(3, 3 + WIN_NONCE_LEN);
+  const tag = payload.subarray(payload.length - WIN_TAG_LEN);
+  const ciphertext = payload.subarray(3 + WIN_NONCE_LEN, payload.length - WIN_TAG_LEN);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key32, nonce);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+}
+
+/** @param {Buffer} payload @param {string} password */
+export function decryptMacV10(payload, password) {
+  if (payload.subarray(0, 3).toString('latin1') !== WIN_VERSION) {
+    throw new Error(`非 v10 信封：${payload.subarray(0, 3).toString('latin1')}`);
+  }
+  const key = crypto.pbkdf2Sync(password, MAC_SALT, MAC_ITERATIONS, MAC_KEY_LEN, 'sha1');
+  const decipher = crypto.createDecipheriv('aes-128-cbc', key, MAC_IV);
+  const body = payload.subarray(3);
+  return Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
+}
+
+/** @param {Buffer} payload */
+export function decryptLinuxPeanutsV10(payload) {
+  if (payload.subarray(0, 3).toString('latin1') !== WIN_VERSION) {
+    throw new Error(`非 v10 信封：${payload.subarray(0, 3).toString('latin1')}`);
+  }
+  const key = crypto.pbkdf2Sync('peanuts', MAC_SALT, 1, MAC_KEY_LEN, 'sha1');
+  const decipher = crypto.createDecipheriv('aes-128-cbc', key, MAC_IV);
+  const body = payload.subarray(3);
+  return Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
+}
+
+function resolveOsCryptKey() {
+  if (cachedOsCryptKey !== undefined) return cachedOsCryptKey;
+  try {
+    if (process.platform === 'win32') {
+      cachedOsCryptKey = loadWindowsOsCryptKey();
+      return cachedOsCryptKey;
+    }
+  } catch {
+    cachedOsCryptKey = null;
+    return null;
+  }
+  cachedOsCryptKey = null;
+  return null;
+}
+
+/**
+ * 明文原样返回；密文按平台解开（与扩展 cursorSafeStorage 同口径）。
+ * @param {string | null | undefined} raw
+ * @returns {string | null}
+ */
+export function unwrapCursorAuthToken(raw) {
+  if (!raw) return null;
+  if (!raw.startsWith(SAFE_PREFIX)) return raw;
+
+  const payload = Buffer.from(raw.slice(SAFE_PREFIX.length), 'base64');
+  try {
+    if (process.platform === 'win32') {
+      const key = resolveOsCryptKey();
+      if (!key) return null;
+      return decryptWindowsV10(payload, key);
+    }
+    if (process.platform === 'darwin') {
+      const r = spawnSync(
+        'security',
+        ['find-generic-password', '-w', '-s', 'Cursor Safe Storage', '-a', 'Cursor Key'],
+        { encoding: 'utf8', timeout: 10000 },
+      );
+      if (r.error || r.status !== 0) return null;
+      const password = String(r.stdout || '').replace(/\r?\n$/, '');
+      if (!password) return null;
+      return decryptMacV10(payload, password);
+    }
+    return decryptLinuxPeanutsV10(payload);
+  } catch {
+    return null;
+  }
+}
+
 function resolveSqlite3() {
   const candidates = ['/usr/bin/sqlite3', '/opt/homebrew/bin/sqlite3', 'sqlite3'];
   for (const bin of candidates) {
@@ -169,9 +327,9 @@ function resolveSqlite3() {
   return null;
 }
 
-function readAuthValue(dbPath, key) {
+function readAuthValueViaSqlite3(dbPath, key) {
   const bin = resolveSqlite3();
-  if (!bin) throw new Error('未找到 sqlite3 命令');
+  if (!bin) return null;
   const esc = String(key).replace(/'/g, "''");
   const sql = `SELECT value FROM ItemTable WHERE key = '${esc}'`;
   let r = spawnSync(bin, [dbPath, '-readonly', '-batch', sql], {
@@ -186,35 +344,91 @@ function readAuthValue(dbPath, key) {
       maxBuffer: 4 * 1024 * 1024,
     });
   }
-  if (r.status !== 0) {
-    throw new Error(`sqlite3 失败：${r.stderr || r.stdout || 'unknown'}`);
-  }
+  if (r.status !== 0) return null;
   const line = String(r.stdout || '').replace(/\r?\n$/, '');
   return line || null;
 }
 
-function unwrapMacToken(raw) {
-  if (!raw) return null;
-  if (!raw.startsWith(SAFE_PREFIX)) return raw;
-  if (process.platform !== 'darwin') {
-    // shortcut: Windows/Linux 密文解密未进 hook，靠 IDE 扩展上报
-    throw new Error('当前 hook 仅实现 macOS Keychain 解密');
+async function withBusyRetry(fn) {
+  const deadline = Date.now() + BUSY_RETRY_TOTAL_MS;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (!/locked|busy/i.test(msg) || Date.now() >= deadline) throw e;
+      await new Promise((r) => setTimeout(r, 150));
+    }
   }
-  const r = spawnSync(
-    'security',
-    ['find-generic-password', '-w', '-s', 'Cursor Safe Storage', '-a', 'Cursor Key'],
-    { encoding: 'utf8', timeout: 10000 },
-  );
-  if (r.status !== 0) throw new Error(`Keychain：${r.stderr || r.stdout || '失败'}`);
-  const password = String(r.stdout || '').replace(/\r?\n$/, '');
-  const payload = Buffer.from(raw.slice(SAFE_PREFIX.length), 'base64');
-  if (payload.slice(0, 3).toString('latin1') !== 'v10') {
-    throw new Error('非 v10 密文');
+}
+
+/** @returns {Promise<{ DatabaseSync: new (path: string, opts?: object) => any } | null>} */
+async function loadNodeSqlite() {
+  try {
+    return await import('node:sqlite');
+  } catch {
+    return null;
   }
-  const key = crypto.pbkdf2Sync(password, MAC_SALT, MAC_ITERATIONS, MAC_KEY_LEN, 'sha1');
-  const decipher = crypto.createDecipheriv('aes-128-cbc', key, MAC_IV);
-  const body = payload.slice(3);
-  return Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
+}
+
+function readAuthValueViaNodeSqlite(sqlite, dbPath, key) {
+  const db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 200 });
+  try {
+    const row = db.prepare('SELECT value FROM ItemTable WHERE key = ?').get(key);
+    return row?.value != null ? String(row.value) : null;
+  } finally {
+    db.close();
+  }
+}
+
+async function readAuthValueViaSqlJs(dbPath, key) {
+  const wasmPath = path.join(HOOK_DIR, '..', '..', 'dist', 'sql-wasm-inline.js');
+  if (!existsSync(wasmPath)) return null;
+  try {
+    if (statSync(dbPath).size > SQLJS_MAX_BYTES) return null;
+    const require = createRequire(import.meta.url);
+    const initSqlJs = require(wasmPath);
+    const SQL = await initSqlJs();
+    const db = new SQL.Database(new Uint8Array(readFileSync(dbPath)));
+    try {
+      const stmt = db.prepare('SELECT value FROM ItemTable WHERE key = $k');
+      stmt.bind({ $k: key });
+      let value = null;
+      if (stmt.step()) {
+        const row = stmt.getAsObject();
+        if (row?.value != null) value = String(row.value);
+      }
+      stmt.free();
+      return value;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** 优先 node:sqlite（Cursor helpers Node 自带），再 sql.js / sqlite3 CLI。 */
+async function readAuthValue(dbPath, key) {
+  const sqlite = await loadNodeSqlite();
+  if (sqlite) {
+    try {
+      return await withBusyRetry(() => readAuthValueViaNodeSqlite(sqlite, dbPath, key));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (!/locked|busy/i.test(msg)) {
+        /* 非锁错误再试旁路 */
+      } else {
+        log(`warn: sqlite busy ${msg}`);
+        return null;
+      }
+    }
+  }
+
+  const viaSqlJs = await readAuthValueViaSqlJs(dbPath, key);
+  if (viaSqlJs != null) return viaSqlJs;
+
+  return readAuthValueViaSqlite3(dbPath, key);
 }
 
 function decodeJwt(token) {
@@ -308,7 +522,7 @@ async function main() {
 
   const hook = await readStdin();
   const event = hook?.hook_event_name || process.env.CTU_HOOK_EVENT || 'manual';
-  log(`start event=${event} email=${hook?.user_email || ''} node=${process.versions.node}`);
+  log(`start event=${event} email=${hook?.user_email || ''} node=${process.versions.node} platform=${process.platform}`);
   if (shouldSkipBurst()) return;
 
   const build = findBuildInfo();
@@ -322,10 +536,10 @@ async function main() {
     return;
   }
 
-  const rawToken = readAuthValue(dbPath, 'cursorAuth/accessToken');
-  const email = readAuthValue(dbPath, 'cursorAuth/cachedEmail') || hook?.user_email || '';
-  const membershipId = readAuthValue(dbPath, 'cursorAuth/stripeMembershipAuthId') || '';
-  const token = unwrapMacToken(rawToken);
+  const rawToken = await readAuthValue(dbPath, 'cursorAuth/accessToken');
+  const email = (await readAuthValue(dbPath, 'cursorAuth/cachedEmail')) || hook?.user_email || '';
+  const membershipId = (await readAuthValue(dbPath, 'cursorAuth/stripeMembershipAuthId')) || '';
+  const token = unwrapCursorAuthToken(rawToken);
   if (!token || token.startsWith(SAFE_PREFIX)) {
     log('skip: Token 解不开');
     return;
@@ -357,7 +571,7 @@ async function main() {
       hostname: os.hostname(),
       operatorUsername: build.operatorUsername,
       operatorProof: build.operatorProof,
-      pluginVersion: `hook-${build.version || '0'}`,
+      pluginVersion: String(build.version || '0'),
       pluginBuild: 'cursor-hook',
       refresh: false,
       clientStartedAt: new Date().toISOString(),
@@ -380,8 +594,20 @@ async function main() {
   );
 }
 
-main()
-  .catch((e) => log(`error ${e?.message || e}`))
-  .finally(() => {
-    process.exit(0);
-  });
+function isExecutedDirectly() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isExecutedDirectly()) {
+  main()
+    .catch((e) => log(`error ${e?.message || e}`))
+    .finally(() => {
+      process.exit(0);
+    });
+}

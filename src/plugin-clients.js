@@ -18,6 +18,18 @@ function cleanToken(value, max) {
 }
 
 /**
+ * 插件版本：兼容旧 Hook 上报的 hook-0.2.x，门禁/比较只认 semver 本体。
+ * @param {unknown} value
+ * @param {number} [max]
+ */
+export function normalizePluginVersion(value, max = 40) {
+  const raw = cleanToken(value, max);
+  if (!raw) return '';
+  const m = /^hook-(.+)$/i.exec(raw);
+  return m ? cleanToken(m[1], max) : raw;
+}
+
+/**
  * 清洗主机名，避免日志/库被换行污染。
  * @param {unknown} value
  */
@@ -46,7 +58,9 @@ export function pluginClientView(row) {
   if (!row) return null;
   const reportNewer =
     row.reportedAt && (!row.installedAt || String(row.reportedAt) >= String(row.installedAt));
-  const version = reportNewer ? row.reportVersion || row.version : row.version || row.reportVersion;
+  const version = normalizePluginVersion(
+    reportNewer ? row.reportVersion || row.version : row.version || row.reportVersion,
+  );
   const build = reportNewer ? row.reportBuild || row.build : row.build || row.reportBuild;
   if (!version) return null;
   const reportedAt = row.reportedAt || null;
@@ -70,7 +84,7 @@ export function pluginClientView(row) {
  */
 export async function recordPluginInstall(username, info) {
   const name = String(username || '').trim();
-  const version = cleanToken(info?.version, 40);
+  const version = normalizePluginVersion(info?.version);
   if (!name || !version) return null;
   const rows = await loadPluginClientsMap();
   const prev = rows[name] || {};
@@ -94,7 +108,8 @@ export async function recordPluginReport(username, info) {
   if (!name) return null;
   const rows = await loadPluginClientsMap();
   const prev = rows[name] || {};
-  const version = cleanToken(info?.version, 40) || prev.reportVersion || prev.version || '';
+  const version =
+    normalizePluginVersion(info?.version) || prev.reportVersion || prev.version || '';
   if (!version) return null;
   const now = new Date().toISOString();
   const next = {
@@ -120,7 +135,7 @@ export async function recordPluginHeartbeat(username, info) {
   const rows = await loadPluginClientsMap();
   const prev = rows[name] || {};
   const version =
-    cleanToken(info?.version, 40) || prev.reportVersion || prev.version || '';
+    normalizePluginVersion(info?.version) || prev.reportVersion || prev.version || '';
   if (!version) return null;
   const next = {
     ...prev,

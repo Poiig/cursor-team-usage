@@ -537,10 +537,16 @@ export function activate(context: vscode.ExtensionContext) {
     }),
   );
 
-  registerEmbeddedCursorPlugin(context);
   setupAutoReport(context);
   setupHeartbeat(context);
   void setupLocalBridge(context);
+  void registerEmbeddedCursorPlugin(context).then((r) => {
+    if (r.ok) {
+      console.log('[ctu] presence hook 安装成功');
+      return;
+    }
+    console.warn('[ctu] presence hook 未就绪:', r.reason || 'unknown');
+  });
   // 启动后稍后备份上报一次；若 Hook 刚报过则 10 分钟节流会跳过。
   setTimeout(() => void doReport(context, true), 8000);
   setTimeout(() => void autoUpdateAndReload(context.extensionPath), 12_000);
