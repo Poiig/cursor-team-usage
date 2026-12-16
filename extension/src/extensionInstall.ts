@@ -2,17 +2,21 @@
  * 从看板下载已注入 secret 的 VSIX，并用宿主 API 安装（供本地桥一键安装 / 检查更新）。
  */
 
-import { createWriteStream } from 'node:fs';
+import { createWriteStream, existsSync, readFileSync } from 'node:fs';
 import { mkdir, unlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import * as vscode from 'vscode';
-import { isNewerVersion as isNewerVersionShared } from '../presence-skip.mjs';
+import {
+  isExtensionInstallBusyError,
+  isNewerVersion as isNewerVersionShared,
+  reporterInstallFolderName,
+} from '../presence-skip.mjs';
 import { ctuWarn } from './ctuLog';
 import { OperatorProofError, readReporterConfig, reportPluginUpgrade } from './reporter';
-import { releaseUpdateLock, tryAcquireUpdateLock } from './updateLock';
+import { releaseUpdateLock, waitAcquireUpdateLock } from './updateLock';
 
 export type ExtensionBuildMeta = {
   version: string;
@@ -108,10 +112,38 @@ export async function downloadAndInstallVsix(
   await pipeline(nodeStream, createWriteStream(vsixPath));
   try {
     const uri = vscode.Uri.file(vsixPath);
-    await vscode.commands.executeCommand('workbench.extensions.installExtension', uri);
+    // Windows 上目标目录偶发被占用，rename 失败后短等再装一次
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await vscode.commands.executeCommand('workbench.extensions.installExtension', uri);
+        return;
+      } catch (e) {
+        if (attempt === 2 || !isExtensionInstallBusyError(e)) throw e;
+        await new Promise((r) => setTimeout(r, 800));
+      }
+    }
   } finally {
     await unlink(vsixPath).catch(() => {});
   }
+}
+
+/** 新版本目录已落地：并发安装时另一路可能已经 rename 成功。 */
+function reporterVersionOnDisk(version: string): boolean {
+  const dir = path.join(homedir(), '.cursor', 'extensions', reporterInstallFolderName(version));
+  if (!existsSync(dir)) return false;
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')) as {
+      version?: string;
+    };
+    return String(pkg.version || '') === version;
+  } catch {
+    return false;
+  }
+}
+
+/** 仅升级场景可把「磁盘上已有目标版本」当成成功；同版本重装必须真装。 */
+function upgradeAlreadyOnDisk(fromVersion: string | undefined, toVersion: string): boolean {
+  return Boolean(fromVersion && isNewerVersion(toVersion, fromVersion) && reporterVersionOnDisk(toVersion));
 }
 
 /**
@@ -155,7 +187,34 @@ export async function installFromBoardWithAccessKey(opts?: {
     throw new Error('看板镜像未附带插件资产');
   }
   const url = `${config.apiBaseUrl}/api/agent/extension/vsix`;
+  const lockSource = opts?.source || 'ide';
+  if (!(await waitAcquireUpdateLock(lockSource))) {
+    const err = new Error('另一处正在升级插件，请稍后重试');
+    if (opts?.source) {
+      await reportUpgradeBestEffort(config, {
+        source: opts.source,
+        ok: false,
+        fromVersion: opts.fromVersion,
+        toVersion: meta.version,
+        error: err.message,
+        build: meta.build,
+      });
+    }
+    throw err;
+  }
   try {
+    if (upgradeAlreadyOnDisk(opts?.fromVersion, meta.version)) {
+      if (opts?.source) {
+        await reportUpgradeBestEffort(config, {
+          source: opts.source,
+          ok: true,
+          fromVersion: opts.fromVersion,
+          toVersion: meta.version,
+          build: meta.build,
+        });
+      }
+      return meta;
+    }
     await downloadAndInstallVsix(url, {
       'X-Access-Key': config.accessKey,
       'X-Console-User': config.operatorUsername,
@@ -172,6 +231,18 @@ export async function installFromBoardWithAccessKey(opts?: {
     }
     return meta;
   } catch (e) {
+    if (upgradeAlreadyOnDisk(opts?.fromVersion, meta.version)) {
+      if (opts?.source) {
+        await reportUpgradeBestEffort(config, {
+          source: opts.source,
+          ok: true,
+          fromVersion: opts.fromVersion,
+          toVersion: meta.version,
+          build: meta.build,
+        });
+      }
+      return meta;
+    }
     if (opts?.source) {
       const msg = e instanceof Error ? e.message : String(e);
       await reportUpgradeBestEffort(config, {
@@ -184,6 +255,8 @@ export async function installFromBoardWithAccessKey(opts?: {
       });
     }
     throw e;
+  } finally {
+    releaseUpdateLock();
   }
 }
 
@@ -201,10 +274,6 @@ export async function autoUpdateAndReload(extensionPath: string): Promise<void> 
   if (updateBusy) return;
   const config = readReporterConfig();
   if (!config.apiBaseUrl || !config.accessKey) return;
-  if (!tryAcquireUpdateLock('ide')) {
-    ctuWarn('extension', 'auto update: skip（Hook/其他窗口正在升级）');
-    return;
-  }
   updateBusy = true;
   try {
     const local = await readLocalBuildInfo(extensionPath);
@@ -225,8 +294,6 @@ export async function autoUpdateAndReload(extensionPath: string): Promise<void> 
     if (e instanceof OperatorProofError) {
       await promptReinstallFromBoard(msg);
     }
-  } finally {
-    releaseUpdateLock();
   }
 }
 

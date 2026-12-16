@@ -2363,6 +2363,8 @@ test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过',
     cursorCliWellKnownPaths,
     resolveWindowsCursorCli,
     pickCursorCliFromLookup,
+    reporterInstallFolderName,
+    isExtensionInstallBusyError,
   } = await import('../extension/presence-skip.mjs');
   assert.equal(HOOK_PRESENCE_BURST_MS, 0);
   assert.equal(IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, 10 * 60_000);
@@ -2490,6 +2492,19 @@ test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过',
     ),
     '/usr/bin/cursor',
   );
+  assert.equal(
+    reporterInstallFolderName('0.2.45'),
+    'poiig.cursor-team-usage-reporter-0.2.45',
+  );
+  assert.equal(
+    isExtensionInstallBusyError(
+      new Error(
+        "EPERM: operation not permitted, rename 'c:\\Users\\EDY\\.cursor\\extensions\\.e632060b-979d-4bc9-9e2e-43147eb4d817' -> 'c:\\Users\\EDY\\.cursor\\extensions\\poiig.cursor-team-usage-reporter-0.2.45'",
+      ),
+    ),
+    true,
+  );
+  assert.equal(isExtensionInstallBusyError(new Error('下载插件失败 HTTP 500')), false);
 });
 
 test('本机按日日志：日期键与过期清理', async () => {

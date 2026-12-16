@@ -29,6 +29,24 @@ export function shouldSkipByLastOk(lastOkAt, intervalMs, opts = {}) {
 
 const WIN_CLI_EXT = /\.(cmd|exe|bat)$/i;
 
+/** 与 VS Code 扩展目录命名一致：publisher.name-version。 */
+export function reporterInstallFolderName(version) {
+  return `poiig.cursor-team-usage-reporter-${String(version || '').trim()}`;
+}
+
+/**
+ * Windows 上并发装扩展、或杀毒扫目录时，宿主把临时目录 rename 到正式名会 EPERM/EEXIST。
+ * @param {unknown} error
+ */
+export function isExtensionInstallBusyError(error) {
+  const msg = String(
+    error && typeof error === 'object' && 'message' in error
+      ? /** @type {{ message?: unknown }} */ (error).message
+      : error || '',
+  );
+  return /\b(EPERM|EBUSY|EEXIST|ENOTEMPTY)\b/i.test(msg);
+}
+
 /**
  * Windows 上 Node 只能拉起 .cmd/.exe/.bat。`where cursor` 常先给出无后缀 Unix 脚本，
  * 该文件 exists 但 spawn 会 ENOENT，须改用同目录的 cursor.cmd。

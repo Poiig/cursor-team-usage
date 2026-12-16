@@ -589,10 +589,13 @@ function tryAcquireUpdateLock() {
       if (Number.isFinite(at) && Date.now() - at < UPDATE_LOCK_STALE_MS) {
         return false;
       }
+      unlinkSync(UPDATE_LOCK);
     }
+    // wx：避免与 IDE / 另一 Hook 同时看到无锁后一起写入
     writeFileSync(
       UPDATE_LOCK,
       JSON.stringify({ at: new Date().toISOString(), pid: process.pid, source: 'hook' }) + '\n',
+      { flag: 'wx' },
     );
     return true;
   } catch {
