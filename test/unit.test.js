@@ -3884,6 +3884,34 @@ test('presence Hook 按平台自动选入口', async () => {
   }
 });
 
+test('Windows 上 bash 入口让路，避免双挂连报', async () => {
+  const { existsSync, readFileSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const shUrl = new URL('../extension/cursor-plugin/hooks/run-report.sh', import.meta.url);
+  const src = readFileSync(shUrl, 'utf8');
+  assert.match(src, /MINGW\*|MSYS\*|CYGWIN\*/);
+  assert.match(src, /\[A-Za-z\]:\*/);
+  if (process.platform !== 'win32') return;
+  const gitBash = [
+    'C:\\Programs\\Git\\bin\\bash.exe',
+    'C:\\Program Files\\Git\\bin\\bash.exe',
+  ].find((p) => existsSync(p));
+  if (!gitBash) return;
+  const { spawnSync } = await import('node:child_process');
+  const r = spawnSync(gitBash, [fileURLToPath(shUrl)], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: {
+      ...process.env,
+      CTU_HOOK_SKIP_UPDATE: '1',
+      CURSOR_PLUGIN_ROOT: 'C:\\cursor-plugin',
+    },
+  });
+  assert.equal(r.status, 0);
+  assert.equal(String(r.stderr || ''), '');
+  assert.equal(String(r.stdout || ''), '');
+});
+
 test('normalizePluginVersion 去掉 hook- 前缀供门禁比较', async () => {
   const { normalizePluginVersion } = await import('../src/plugin-clients.js');
   assert.equal(normalizePluginVersion('0.2.36'), '0.2.36');
