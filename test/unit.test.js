@@ -2359,6 +2359,8 @@ test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过',
     HOOK_UPDATE_CHECK_MIN_INTERVAL_MS,
     isNewerVersion,
     cursorCliSpawnSpec,
+    cursorCliFromNodeExecPath,
+    cursorCliWellKnownPaths,
   } = await import('../extension/presence-skip.mjs');
   assert.equal(HOOK_PRESENCE_BURST_MS, 0);
   assert.equal(IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, 10 * 60_000);
@@ -2422,6 +2424,33 @@ test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过',
     'darwin',
   );
   assert.equal(macSpec.command, '/Applications/Cursor.app/Contents/Resources/app/bin/cursor');
+  // 官网安装：从 Cursor 自带 node 反推 CLI，不依赖 brew
+  assert.equal(
+    cursorCliFromNodeExecPath(
+      '/Applications/Cursor.app/Contents/Resources/app/resources/helpers/node',
+      'darwin',
+    ),
+    '/Applications/Cursor.app/Contents/Resources/app/bin/cursor',
+  );
+  assert.equal(cursorCliFromNodeExecPath('/opt/homebrew/bin/node', 'darwin'), '');
+  assert.equal(
+    cursorCliFromNodeExecPath(
+      'C:\\Users\\a\\AppData\\Local\\Programs\\cursor\\resources\\app\\resources\\helpers\\node.exe',
+      'win32',
+    ),
+    'C:\\Users\\a\\AppData\\Local\\Programs\\cursor\\resources\\app\\bin\\cursor.cmd',
+  );
+  const macKnown = cursorCliWellKnownPaths('darwin', '/Users/a');
+  assert.ok(macKnown.includes('/Applications/Cursor.app/Contents/Resources/app/bin/cursor'));
+  assert.ok(macKnown.includes('/opt/homebrew/bin/cursor'));
+  const winKnown = cursorCliWellKnownPaths('win32', 'C:\\Users\\a', {
+    LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local',
+  });
+  assert.ok(
+    winKnown.includes(
+      'C:\\Users\\a\\AppData\\Local\\Programs\\cursor\\resources\\app\\bin\\cursor.cmd',
+    ),
+  );
 });
 
 test('本机按日日志：日期键与过期清理', async () => {

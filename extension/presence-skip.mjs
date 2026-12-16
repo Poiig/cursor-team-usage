@@ -3,6 +3,8 @@
  * Hook 每次触发都报（内网，不节流）；IDE 定时/启动作备份（10 分钟）。
  */
 
+import path from 'node:path';
+
 /** IDE 启动与定时上报：距上次成功不足此时长则跳过。 */
 export const IDE_PRESENCE_REPORT_MIN_INTERVAL_MS = 10 * 60 * 1000;
 
@@ -40,6 +42,71 @@ export function cursorCliSpawnSpec(cli, args, platform = process.platform, comsp
     command: String(comspec || 'cmd.exe'),
     args: ['/d', '/c', cli, ...args],
   };
+}
+
+/**
+ * Hook 若跑在 Cursor 自带 node 上，CLI 就在同一套 app/bin 里，不依赖 PATH/Homebrew。
+ * @param {string} execPath
+ * @param {string} [platform]
+ * @returns {string}
+ */
+export function cursorCliFromNodeExecPath(execPath, platform = process.platform) {
+  const p = String(execPath || '');
+  if (!p) return '';
+  const pth = platform === 'win32' ? path.win32 : path.posix;
+  const base = pth.basename(p).toLowerCase();
+  if (platform === 'win32') {
+    if (base !== 'node.exe') return '';
+  } else if (base !== 'node') {
+    return '';
+  }
+  const helpers = pth.dirname(p);
+  if (pth.basename(helpers).toLowerCase() !== 'helpers') return '';
+  const resources = pth.dirname(helpers);
+  if (pth.basename(resources).toLowerCase() !== 'resources') return '';
+  const app = pth.dirname(resources);
+  if (pth.basename(app).toLowerCase() !== 'app') return '';
+  return pth.join(app, 'bin', platform === 'win32' ? 'cursor.cmd' : 'cursor');
+}
+
+/**
+ * 官网安装与包管理器的常见 CLI 位置。Hook 的 PATH 经常没有 brew，所以不能只靠 which。
+ * @param {string} platform
+ * @param {string} home
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {string[]}
+ */
+export function cursorCliWellKnownPaths(platform, home, env = {}) {
+  if (platform === 'darwin') {
+    return [
+      '/Applications/Cursor.app/Contents/Resources/app/bin/cursor',
+      path.posix.join(home, 'Applications', 'Cursor.app', 'Contents', 'Resources', 'app', 'bin', 'cursor'),
+      '/opt/homebrew/bin/cursor',
+      '/usr/local/bin/cursor',
+    ];
+  }
+  if (platform === 'win32') {
+    const local = env.LOCALAPPDATA || path.win32.join(home, 'AppData', 'Local');
+    const pf = env.ProgramFiles || 'C:\\Program Files';
+    const pf86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    return [
+      path.win32.join(local, 'Programs', 'cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+      path.win32.join(local, 'Programs', 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+      path.win32.join(local, 'Programs', 'cursor', 'resources', 'app', 'bin', 'cursor.exe'),
+      path.win32.join(local, 'Programs', 'Cursor', 'resources', 'app', 'bin', 'cursor.exe'),
+      path.win32.join(pf, 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+      path.win32.join(pf, 'cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+      path.win32.join(pf86, 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+    ];
+  }
+  return [
+    path.posix.join(home, '.cursor-bin', 'cursor'),
+    '/usr/share/cursor/resources/app/bin/cursor',
+    '/usr/share/cursor/bin/cursor',
+    '/opt/Cursor/resources/app/bin/cursor',
+    '/usr/local/bin/cursor',
+    '/usr/bin/cursor',
+  ];
 }
 
 /**

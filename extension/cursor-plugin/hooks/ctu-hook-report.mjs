@@ -31,7 +31,9 @@ import {
 } from '../../ctu-file-log.mjs';
 import {
   HOOK_UPDATE_CHECK_MIN_INTERVAL_MS,
+  cursorCliFromNodeExecPath,
   cursorCliSpawnSpec,
+  cursorCliWellKnownPaths,
   isNewerVersion,
   shouldSkipByLastOk,
 } from '../../presence-skip.mjs';
@@ -538,10 +540,22 @@ function getBuffer(url, headers, timeoutMs) {
   return requestHttp('GET', url, headers, null, timeoutMs, 'buffer');
 }
 
-/** 解析本机 cursor CLI（Win/mac/Linux），供 Hook 后台装插件。 */
+/** 解析本机 cursor CLI（Win/mac/Linux），供 Hook 后台装插件。官网安装与 Homebrew 都要能找到。 */
 function findCursorCli() {
   const fromEnv = String(process.env.CURSOR_CLI || '').trim();
   if (fromEnv && existsSync(fromEnv)) return fromEnv;
+
+  const fromNode = cursorCliFromNodeExecPath(process.execPath);
+  if (fromNode && existsSync(fromNode)) return fromNode;
+  if (process.platform === 'win32' && fromNode) {
+    const exe = fromNode.replace(/\.cmd$/i, '.exe');
+    if (existsSync(exe)) return exe;
+  }
+
+  // Hook 进程 PATH 经常没有 brew，先查官网/常见安装位置
+  for (const p of cursorCliWellKnownPaths(process.platform, os.homedir(), process.env)) {
+    if (existsSync(p)) return p;
+  }
 
   const whichCmd = process.platform === 'win32' ? 'where' : 'which';
   const looked = spawnSync(whichCmd, ['cursor'], { encoding: 'utf8', windowsHide: true });
@@ -558,34 +572,7 @@ function findCursorCli() {
       }
     }
   }
-
-  const home = os.homedir();
-  /** @type {string[]} */
-  const candidates = [];
-  if (process.platform === 'darwin') {
-    candidates.push(
-      '/Applications/Cursor.app/Contents/Resources/app/bin/cursor',
-      path.join(home, 'Applications', 'Cursor.app', 'Contents', 'Resources', 'app', 'bin', 'cursor'),
-    );
-  } else if (process.platform === 'win32') {
-    const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-    const pf = process.env.ProgramFiles || 'C:\\Program Files';
-    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    candidates.push(
-      path.join(local, 'Programs', 'cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
-      path.join(local, 'Programs', 'cursor', 'resources', 'app', 'bin', 'cursor.exe'),
-      path.join(local, 'Programs', 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
-      path.join(pf, 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
-      path.join(pf86, 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
-    );
-  } else {
-    candidates.push(
-      path.join(home, '.cursor-bin', 'cursor'),
-      '/usr/local/bin/cursor',
-      '/usr/bin/cursor',
-    );
-  }
-  return candidates.find((p) => existsSync(p)) || '';
+  return '';
 }
 
 function tryAcquireUpdateLock() {
