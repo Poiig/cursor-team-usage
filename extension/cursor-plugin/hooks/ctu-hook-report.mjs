@@ -2,7 +2,8 @@
 /**
  * Cursor Hook：读本机登录态 → POST 看板 /api/agent/report。
  * 打开即报（sessionStart / workspaceOpen）；不节流，每次触发都 POST。
- * 上报成功后可后台检查看板插件版本，经 cursor CLI 安装（Win/mac/Linux）。
+ * 上报成功后可后台检查看板插件版本，经 cursor CLI 安装（Win/mac/Linux），
+ * 装完把新扩展里的 hook 脚本覆盖到 ~/.cursor/ctu-presence，下次打开用新脚本。
  * 与扩展共用 ~/.cursor/ctu-presence/report.state.json，供 IDE 备份上报让路。
  * Win/mac/Linux：入口分别走 run-report.cmd / .sh；密文解密与扩展同口径。
  */
@@ -22,23 +23,37 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import {
-  CTU_DATA_DIR,
-  CTU_LOG_RETENTION_DAYS,
-  ctuLog,
-  pruneCtuLogs,
-} from '../../ctu-file-log.mjs';
-import {
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+/**
+ * 扩展包里依赖在上两级；落到用户插件目录后在上一级。先找近的，避免扫到别的副本。
+ * @param {string} name
+ */
+async function loadHookDep(name) {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  for (const rel of ['..', '../..']) {
+    const candidate = path.join(here, rel, name);
+    if (existsSync(candidate)) return import(pathToFileURL(candidate).href);
+  }
+  throw new Error(`找不到依赖 ${name}`);
+}
+
+const fileLog = await loadHookDep('ctu-file-log.mjs');
+const skip = await loadHookDep('presence-skip.mjs');
+const userHooks = await loadHookDep('presence-user-hooks.mjs');
+const { CTU_DATA_DIR, CTU_LOG_RETENTION_DAYS, ctuLog, pruneCtuLogs } = fileLog;
+const {
   HOOK_UPDATE_CHECK_MIN_INTERVAL_MS,
   cursorCliFromNodeExecPath,
   cursorCliSpawnSpec,
   cursorCliWellKnownPaths,
   isNewerVersion,
   pickCursorCliFromLookup,
+  reporterInstallFolderName,
   resolveWindowsCursorCli,
   shouldSkipByLastOk,
-} from '../../presence-skip.mjs';
+} = skip;
+const { syncPresenceUserHooks, syncPresenceUserHooksIfNewer } = userHooks;
 
 const HOOK_DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = fileURLToPath(import.meta.url);
@@ -749,7 +764,8 @@ async function runExtensionUpdate() {
       fromVersion: localVer,
       toVersion: remoteVer,
     });
-    log(`update: 已安装 ${remoteVer}（CLI=${cli}）；重载窗口或重启 Cursor 后生效`);
+    log(`update: 已安装 ${remoteVer}（CLI=${cli}）`);
+    refreshInstalledHookScripts(remoteVer);
   } finally {
     releaseUpdateLock();
   }
@@ -792,6 +808,39 @@ async function reportUpgradeToBoard(build, input) {
   }
 }
 
+/**
+ * 扩展目录里已经有更新的 hook 时先换上。失败只记日志，不挡这次上报。
+ * @param {string} [extensionRoot]
+ */
+function refreshLocalHookScripts(extensionRoot) {
+  try {
+    const dest = extensionRoot
+      ? syncPresenceUserHooks(extensionRoot)
+      : syncPresenceUserHooksIfNewer();
+    if (dest) log(`update: 已更新本机 hook 脚本 ${dest}`);
+  } catch (e) {
+    log(`update: hook 脚本更新失败 ${e?.message || e}`);
+  }
+}
+
+/**
+ * CLI 装完后脚本在新版本目录里，覆盖固定 hook 目录，下次打开不再跑旧脚本。
+ * @param {string} remoteVer
+ */
+function refreshInstalledHookScripts(remoteVer) {
+  const installedRoot = path.join(
+    os.homedir(),
+    '.cursor',
+    'extensions',
+    reporterInstallFolderName(remoteVer),
+  );
+  if (!existsSync(path.join(installedRoot, 'cursor-plugin', 'hooks', 'ctu-hook-report.mjs'))) {
+    log(`update: 扩展目录尚未就绪 ${installedRoot}，下次打开再更新 hook 脚本`);
+    return;
+  }
+  refreshLocalHookScripts(installedRoot);
+}
+
 async function main() {
   if (nodeMajor() < MIN_NODE_MAJOR) {
     log(`skip: Node ${process.versions.node} < ${MIN_NODE_MAJOR}（${process.execPath}）`);
@@ -808,6 +857,7 @@ async function main() {
   const hook = await readStdin();
   const event = hook?.hook_event_name || process.env.CTU_HOOK_EVENT || 'manual';
   log(`start event=${event} email=${hook?.user_email || ''} node=${process.versions.node} platform=${process.platform}`);
+  refreshLocalHookScripts();
 
   const build = findBuildInfo();
   if (!build) {

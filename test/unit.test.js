@@ -3880,22 +3880,145 @@ test('presence Hook 与扩展同口径：Windows v10 / 明文 / Linux peanuts', 
   assert.equal(decryptLinuxPeanutsV10(linuxPayload), linuxPlain);
 });
 
-test('presence Hook 按平台自动选入口', async () => {
+test('presence Hook 按平台写绝对路径', async () => {
+  const { presenceUserHookCommand } = await import('../extension/presence-hooks-config.mjs');
+  const dir = '/tmp/ctu-presence/hooks';
+  assert.match(presenceUserHookCommand(dir, 'win32'), /run-report\.cmd/);
+  assert.match(presenceUserHookCommand(dir, 'win32'), /^cmd \/c /);
+  assert.match(presenceUserHookCommand(dir, 'darwin'), /run-report\.sh/);
+  assert.match(presenceUserHookCommand(dir, 'darwin'), /^bash /);
+  assert.match(presenceUserHookCommand(dir, 'linux'), /run-report\.sh/);
+  assert.doesNotMatch(presenceUserHookCommand(dir, 'darwin'), /CURSOR_PLUGIN_ROOT/);
+});
+
+test('安装插件时把 hook 合并进用户 hooks.json，升级换脚本且不回退', async () => {
+  const { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
   const {
-    buildPresenceHooksJson,
-    presenceHookCommand,
-  } = await import('../extension/presence-hooks-config.mjs');
-  assert.match(presenceHookCommand('win32'), /run-report\.cmd/);
-  assert.match(presenceHookCommand('darwin'), /run-report\.sh/);
-  assert.match(presenceHookCommand('linux'), /run-report\.sh/);
-  const win = buildPresenceHooksJson('win32');
-  const mac = buildPresenceHooksJson('darwin');
-  for (const event of ['sessionStart', 'workspaceOpen']) {
-    assert.equal(win.hooks[event].length, 1);
-    assert.match(win.hooks[event][0].command, /run-report\.cmd/);
-    assert.equal(mac.hooks[event].length, 1);
-    assert.match(mac.hooks[event][0].command, /run-report\.sh/);
-    assert.ok(win.hooks[event][0].command.includes('${CURSOR_PLUGIN_ROOT}'));
+    findNewestReporterExtensionRoot,
+    presenceHookDir,
+    syncPresenceUserHooksFromExtension,
+    syncPresenceUserHooksIfNewer,
+    userHooksFile,
+  } = await import('../extension/presence-user-hooks.mjs');
+
+  const home = mkdtempSync(path.join(tmpdir(), 'ctu-hook-home-'));
+  const writeExt = (version, marker) => {
+    const root = path.join(
+      home,
+      '.cursor',
+      'extensions',
+      `poiig.cursor-team-usage-reporter-${version}`,
+    );
+    mkdirSync(path.join(root, 'cursor-plugin', 'hooks'), { recursive: true });
+    writeFileSync(path.join(root, 'cursor-plugin', 'hooks', 'ctu-hook-report.mjs'), marker);
+    writeFileSync(path.join(root, 'cursor-plugin', 'hooks', 'run-report.sh'), '#!/bin/sh\n');
+    writeFileSync(path.join(root, 'cursor-plugin', 'hooks', 'run-report.cmd'), '@echo off\n');
+    writeFileSync(path.join(root, 'build-info.json'), JSON.stringify({ version }));
+    writeFileSync(path.join(root, 'presence-skip.mjs'), `export const marker = ${JSON.stringify(version)};\n`);
+    return root;
+  };
+
+  try {
+    writeExt('0.2.9', 'script-0.2.9');
+    const newer = writeExt('0.2.45', 'script-0.2.45');
+    assert.equal(findNewestReporterExtensionRoot(home), newer);
+
+    const legacy = path.join(home, '.cursor', 'plugins', 'local', 'cursor-team-usage-presence');
+    mkdirSync(legacy, { recursive: true });
+    mkdirSync(path.dirname(userHooksFile(home)), { recursive: true });
+    writeFileSync(
+      userHooksFile(home),
+      `${JSON.stringify({
+        version: 1,
+        hooks: {
+          sessionStart: [{ command: '/opt/homebrew/bin/node "/keep/me.js"', timeout: 15 }],
+          workspaceOpen: [],
+        },
+      }, null, 2)}\n`,
+    );
+
+    const dest = syncPresenceUserHooksIfNewer({ home, platform: 'darwin' });
+    assert.equal(dest, presenceHookDir(home));
+    assert.equal(existsSync(legacy), false);
+    const hooks = JSON.parse(readFileSync(userHooksFile(home), 'utf8'));
+    assert.equal(hooks.hooks.sessionStart.length, 2);
+    assert.match(hooks.hooks.sessionStart[0].command, /\/keep\/me\.js/);
+    assert.match(hooks.hooks.sessionStart[1].command, /run-report\.sh/);
+    assert.match(hooks.hooks.sessionStart[1].command, /^bash /);
+    assert.equal(hooks.hooks.workspaceOpen.length, 1);
+    assert.doesNotMatch(hooks.hooks.sessionStart[1].command, /run-report\.cmd/);
+    assert.doesNotMatch(hooks.hooks.sessionStart[1].command, /CURSOR_PLUGIN_ROOT/);
+    assert.equal(readFileSync(path.join(dest, 'ctu-hook-report.mjs'), 'utf8'), 'script-0.2.45');
+    assert.equal(
+      JSON.parse(readFileSync(path.join(home, '.cursor', 'ctu-presence', 'build-info.json'), 'utf8')).version,
+      '0.2.45',
+    );
+    assert.match(readFileSync(path.join(home, '.cursor', 'ctu-presence', 'presence-skip.mjs'), 'utf8'), /0\.2\.45/);
+
+    const before = readFileSync(userHooksFile(home), 'utf8');
+    assert.equal(syncPresenceUserHooksIfNewer({ home, platform: 'darwin' }), null);
+    assert.equal(readFileSync(userHooksFile(home), 'utf8'), before);
+    assert.equal(JSON.parse(before).hooks.sessionStart.length, 2);
+
+    mkdirSync(legacy, { recursive: true });
+    const withLegacy = JSON.parse(before);
+    withLegacy.hooks.sessionStart.push({
+      command: 'bash "/Users/x/.cursor/plugins/local/cursor-team-usage-presence/hooks/run-report.sh"',
+      timeout: 35,
+    });
+    writeFileSync(userHooksFile(home), `${JSON.stringify(withLegacy, null, 2)}\n`);
+    assert.equal(syncPresenceUserHooksIfNewer({ home, platform: 'darwin' }), null);
+    assert.equal(existsSync(legacy), false);
+    const cleaned = JSON.parse(readFileSync(userHooksFile(home), 'utf8'));
+    assert.equal(cleaned.hooks.sessionStart.length, 2);
+    assert.match(cleaned.hooks.sessionStart[0].command, /\/keep\/me\.js/);
+    assert.doesNotMatch(JSON.stringify(cleaned), /cursor-team-usage-presence/);
+
+    const brokenHome = mkdtempSync(path.join(tmpdir(), 'ctu-hook-broken-'));
+    try {
+      const brokenExt = writeExt('0.2.45', 'script-0.2.45');
+      const brokenHooks = path.join(brokenHome, '.cursor', 'hooks.json');
+      mkdirSync(path.dirname(brokenHooks), { recursive: true });
+      writeFileSync(brokenHooks, '{');
+      assert.throws(
+        () => syncPresenceUserHooksFromExtension(brokenExt, { home: brokenHome, platform: 'darwin' }),
+        /未改写/,
+      );
+      assert.equal(readFileSync(brokenHooks, 'utf8'), '{');
+    } finally {
+      rmSync(brokenHome, { recursive: true, force: true });
+    }
+
+    const winHome = mkdtempSync(path.join(tmpdir(), 'ctu-hook-win-'));
+    try {
+      const winExt = path.join(winHome, '.cursor', 'extensions', 'poiig.cursor-team-usage-reporter-0.2.47');
+      mkdirSync(path.join(winExt, 'cursor-plugin', 'hooks'), { recursive: true });
+      writeFileSync(path.join(winExt, 'cursor-plugin', 'hooks', 'ctu-hook-report.mjs'), 'script-win');
+      writeFileSync(path.join(winExt, 'cursor-plugin', 'hooks', 'run-report.cmd'), '@echo off\n');
+      writeFileSync(path.join(winExt, 'build-info.json'), JSON.stringify({ version: '0.2.47' }));
+      syncPresenceUserHooksFromExtension(winExt, { home: winHome, platform: 'win32' });
+      const winHooks = JSON.parse(readFileSync(userHooksFile(winHome), 'utf8'));
+      assert.match(winHooks.hooks.sessionStart[0].command, /run-report\.cmd/);
+      assert.match(winHooks.hooks.sessionStart[0].command, /^cmd \/c /);
+      assert.doesNotMatch(winHooks.hooks.sessionStart[0].command, /run-report\.sh/);
+    } finally {
+      rmSync(winHome, { recursive: true, force: true });
+    }
+
+    writeExt('0.2.47', 'script-0.2.47');
+    const refreshed = syncPresenceUserHooksIfNewer({ home, platform: 'darwin' });
+    assert.equal(refreshed, dest);
+    assert.equal(readFileSync(path.join(dest, 'ctu-hook-report.mjs'), 'utf8'), 'script-0.2.47');
+
+    syncPresenceUserHooksFromExtension(newer, { home, platform: 'darwin' });
+    assert.equal(readFileSync(path.join(dest, 'ctu-hook-report.mjs'), 'utf8'), 'script-0.2.47');
+    const kept = JSON.parse(readFileSync(userHooksFile(home), 'utf8'));
+    assert.equal(kept.hooks.sessionStart.length, 2);
+    assert.match(kept.hooks.sessionStart[0].command, /\/keep\/me\.js/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

@@ -1,28 +1,17 @@
 /**
- * 按宿主平台生成 presence Hook 的 hooks.json。
- * Windows 只挂 cmd；macOS/Linux 只挂 bash，避免双端互相踩。
+ * 生成写进 ~/.cursor/hooks.json 的命令。
+ * 用户 hook 不会设置 CURSOR_PLUGIN_ROOT，相对路径在 Agents 窗口里也不稳。
  */
-
-/** @param {string} [platform] */
-export function presenceHookCommand(platform = process.platform) {
-  if (platform === 'win32') {
-    return 'cmd /c "${CURSOR_PLUGIN_ROOT}/hooks/run-report.cmd"';
-  }
-  return 'bash "${CURSOR_PLUGIN_ROOT}/hooks/run-report.sh"';
-}
+import path from 'node:path';
 
 /**
+ * @param {string} hookDir 固定脚本目录
  * @param {string} [platform]
- * @returns {{ version: number, hooks: Record<string, Array<{ command: string, timeout: number }>> }}
  */
-export function buildPresenceHooksJson(platform = process.platform) {
-  const command = presenceHookCommand(platform);
-  const entry = [{ command, timeout: 35 }];
-  return {
-    version: 1,
-    hooks: {
-      sessionStart: entry,
-      workspaceOpen: entry,
-    },
-  };
+export function presenceUserHookCommand(hookDir, platform = process.platform) {
+  const file = platform === 'win32' ? 'run-report.cmd' : 'run-report.sh';
+  const script = path.join(hookDir, file);
+  const quoted = `"${String(script).replace(/"/g, '\\"')}"`;
+  if (platform === 'win32') return `cmd /c ${quoted}`;
+  return `bash ${quoted}`;
 }
