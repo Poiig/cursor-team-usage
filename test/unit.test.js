@@ -2361,6 +2361,8 @@ test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过',
     cursorCliSpawnSpec,
     cursorCliFromNodeExecPath,
     cursorCliWellKnownPaths,
+    resolveWindowsCursorCli,
+    pickCursorCliFromLookup,
   } = await import('../extension/presence-skip.mjs');
   assert.equal(HOOK_PRESENCE_BURST_MS, 0);
   assert.equal(IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, 10 * 60_000);
@@ -2445,11 +2447,48 @@ test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过',
   assert.ok(macKnown.includes('/opt/homebrew/bin/cursor'));
   const winKnown = cursorCliWellKnownPaths('win32', 'C:\\Users\\a', {
     LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local',
+    ProgramW6432: 'C:\\Program Files',
   });
   assert.ok(
     winKnown.includes(
       'C:\\Users\\a\\AppData\\Local\\Programs\\cursor\\resources\\app\\bin\\cursor.cmd',
     ),
+  );
+  assert.ok(
+    winKnown.includes('C:\\Program Files\\cursor\\resources\\app\\bin\\cursor.cmd'),
+  );
+  // Windows：where 第一条常是无后缀 Unix 脚本，必须改用同目录 cursor.cmd
+  const winFiles = new Set([
+    'C:\\Program Files\\cursor\\resources\\app\\bin\\cursor',
+    'C:\\Program Files\\cursor\\resources\\app\\bin\\cursor.cmd',
+  ]);
+  const existsWin = (p) => winFiles.has(p);
+  assert.equal(
+    resolveWindowsCursorCli('C:\\Program Files\\cursor\\resources\\app\\bin\\cursor', existsWin),
+    'C:\\Program Files\\cursor\\resources\\app\\bin\\cursor.cmd',
+  );
+  assert.equal(
+    resolveWindowsCursorCli('C:\\Program Files\\cursor\\resources\\app\\bin\\cursor.cmd', existsWin),
+    'C:\\Program Files\\cursor\\resources\\app\\bin\\cursor.cmd',
+  );
+  assert.equal(
+    pickCursorCliFromLookup(
+      [
+        'C:\\Program Files\\cursor\\resources\\app\\bin\\cursor',
+        'C:\\Program Files\\cursor\\resources\\app\\bin\\cursor.cmd',
+      ].join('\r\n'),
+      'win32',
+      existsWin,
+    ),
+    'C:\\Program Files\\cursor\\resources\\app\\bin\\cursor.cmd',
+  );
+  assert.equal(
+    pickCursorCliFromLookup(
+      '/usr/local/bin/cursor\n/usr/bin/cursor\n',
+      'linux',
+      (p) => p === '/usr/bin/cursor',
+    ),
+    '/usr/bin/cursor',
   );
 });
 

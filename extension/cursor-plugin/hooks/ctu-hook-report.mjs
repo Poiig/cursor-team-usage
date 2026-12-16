@@ -35,6 +35,8 @@ import {
   cursorCliSpawnSpec,
   cursorCliWellKnownPaths,
   isNewerVersion,
+  pickCursorCliFromLookup,
+  resolveWindowsCursorCli,
   shouldSkipByLastOk,
 } from '../../presence-skip.mjs';
 
@@ -543,7 +545,14 @@ function getBuffer(url, headers, timeoutMs) {
 /** 解析本机 cursor CLI（Win/mac/Linux），供 Hook 后台装插件。官网安装与 Homebrew 都要能找到。 */
 function findCursorCli() {
   const fromEnv = String(process.env.CURSOR_CLI || '').trim();
-  if (fromEnv && existsSync(fromEnv)) return fromEnv;
+  if (fromEnv) {
+    if (process.platform === 'win32') {
+      const resolved = resolveWindowsCursorCli(fromEnv, existsSync);
+      if (resolved) return resolved;
+    } else if (existsSync(fromEnv)) {
+      return fromEnv;
+    }
+  }
 
   const fromNode = cursorCliFromNodeExecPath(process.execPath);
   if (fromNode && existsSync(fromNode)) return fromNode;
@@ -554,23 +563,19 @@ function findCursorCli() {
 
   // Hook 进程 PATH 经常没有 brew，先查官网/常见安装位置
   for (const p of cursorCliWellKnownPaths(process.platform, os.homedir(), process.env)) {
-    if (existsSync(p)) return p;
+    if (process.platform === 'win32') {
+      const resolved = resolveWindowsCursorCli(p, existsSync);
+      if (resolved) return resolved;
+    } else if (existsSync(p)) {
+      return p;
+    }
   }
 
   const whichCmd = process.platform === 'win32' ? 'where' : 'which';
   const looked = spawnSync(whichCmd, ['cursor'], { encoding: 'utf8', windowsHide: true });
   if (looked.status === 0) {
-    const first = String(looked.stdout || '')
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .find(Boolean);
-    if (first && existsSync(first)) return first;
-    // where 有时只给出无后缀路径，实际文件是 cursor.cmd
-    if (process.platform === 'win32' && first) {
-      for (const ext of ['.cmd', '.exe', '.bat']) {
-        if (existsSync(first + ext)) return first + ext;
-      }
-    }
+    const picked = pickCursorCliFromLookup(looked.stdout, process.platform, existsSync);
+    if (picked) return picked;
   }
   return '';
 }

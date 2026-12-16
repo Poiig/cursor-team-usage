@@ -1,0 +1,2 @@
+# shell 脚本必须 LF，否则 Windows 检出成 CRLF 后 bash/WSL 无法执行
+*.sh text eol=lf

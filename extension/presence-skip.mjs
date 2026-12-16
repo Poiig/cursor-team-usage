@@ -27,6 +27,49 @@ export function shouldSkipByLastOk(lastOkAt, intervalMs, opts = {}) {
   return now - lastAt < intervalMs;
 }
 
+const WIN_CLI_EXT = /\.(cmd|exe|bat)$/i;
+
+/**
+ * Windows 上 Node 只能拉起 .cmd/.exe/.bat。`where cursor` 常先给出无后缀 Unix 脚本，
+ * 该文件 exists 但 spawn 会 ENOENT，须改用同目录的 cursor.cmd。
+ * @param {string} hit
+ * @param {(p: string) => boolean} exists
+ * @returns {string}
+ */
+export function resolveWindowsCursorCli(hit, exists) {
+  const raw = String(hit || '').trim();
+  if (!raw) return '';
+  if (WIN_CLI_EXT.test(raw) && exists(raw)) return raw;
+  const base = raw.replace(WIN_CLI_EXT, '');
+  for (const ext of ['.cmd', '.exe', '.bat']) {
+    const cand = base + ext;
+    if (exists(cand)) return cand;
+  }
+  return '';
+}
+
+/**
+ * 从 where/which 输出里挑出可 spawn 的 cursor CLI。Windows 会扫完全部命中，避免第一条是 Unix 脚本。
+ * @param {unknown} lookupStdout
+ * @param {string} [platform]
+ * @param {(p: string) => boolean} exists
+ * @returns {string}
+ */
+export function pickCursorCliFromLookup(lookupStdout, platform, exists) {
+  const hits = String(lookupStdout || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (platform === 'win32') {
+    for (const hit of hits) {
+      const resolved = resolveWindowsCursorCli(hit, exists);
+      if (resolved) return resolved;
+    }
+    return '';
+  }
+  return hits.find((p) => exists(p)) || '';
+}
+
 /**
  * Windows 上 Node 不能直接 spawn .cmd/.bat，须经 cmd.exe。路径含空格时由 spawn 自行加引号。
  * @param {string} cli
@@ -87,7 +130,7 @@ export function cursorCliWellKnownPaths(platform, home, env = {}) {
   }
   if (platform === 'win32') {
     const local = env.LOCALAPPDATA || path.win32.join(home, 'AppData', 'Local');
-    const pf = env.ProgramFiles || 'C:\\Program Files';
+    const pf = env.ProgramW6432 || env.ProgramFiles || 'C:\\Program Files';
     const pf86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
     return [
       path.win32.join(local, 'Programs', 'cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
@@ -97,6 +140,8 @@ export function cursorCliWellKnownPaths(platform, home, env = {}) {
       path.win32.join(pf, 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
       path.win32.join(pf, 'cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
       path.win32.join(pf86, 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+      path.win32.join(pf, 'Cursor', 'resources', 'app', 'bin', 'cursor.exe'),
+      path.win32.join(pf, 'cursor', 'resources', 'app', 'bin', 'cursor.exe'),
     ];
   }
   return [

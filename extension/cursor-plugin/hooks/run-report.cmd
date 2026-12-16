@@ -9,6 +9,7 @@ if defined CTU_HOOK_NODE if exist "%CTU_HOOK_NODE%" set "NODE=%CTU_HOOK_NODE%"
 
 if not defined NODE if exist "%LOCALAPPDATA%\Programs\cursor\resources\app\resources\helpers\node.exe" set "NODE=%LOCALAPPDATA%\Programs\cursor\resources\app\resources\helpers\node.exe"
 if not defined NODE if exist "%LOCALAPPDATA%\Programs\Cursor\resources\app\resources\helpers\node.exe" set "NODE=%LOCALAPPDATA%\Programs\Cursor\resources\app\resources\helpers\node.exe"
+if not defined NODE if exist "%ProgramW6432%\Cursor\resources\app\resources\helpers\node.exe" set "NODE=%ProgramW6432%\Cursor\resources\app\resources\helpers\node.exe"
 if not defined NODE if exist "%ProgramFiles%\Cursor\resources\app\resources\helpers\node.exe" set "NODE=%ProgramFiles%\Cursor\resources\app\resources\helpers\node.exe"
 if not defined NODE if exist "%ProgramFiles(x86)%\Cursor\resources\app\resources\helpers\node.exe" set "NODE=%ProgramFiles(x86)%\Cursor\resources\app\resources\helpers\node.exe"
 
