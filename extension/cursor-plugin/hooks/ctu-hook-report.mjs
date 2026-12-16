@@ -31,6 +31,7 @@ import {
 } from '../../ctu-file-log.mjs';
 import {
   HOOK_UPDATE_CHECK_MIN_INTERVAL_MS,
+  cursorCliSpawnSpec,
   isNewerVersion,
   shouldSkipByLastOk,
 } from '../../presence-skip.mjs';
@@ -543,13 +544,19 @@ function findCursorCli() {
   if (fromEnv && existsSync(fromEnv)) return fromEnv;
 
   const whichCmd = process.platform === 'win32' ? 'where' : 'which';
-  const looked = spawnSync(whichCmd, ['cursor'], { encoding: 'utf8' });
+  const looked = spawnSync(whichCmd, ['cursor'], { encoding: 'utf8', windowsHide: true });
   if (looked.status === 0) {
     const first = String(looked.stdout || '')
       .split(/\r?\n/)
       .map((s) => s.trim())
       .find(Boolean);
     if (first && existsSync(first)) return first;
+    // where 有时只给出无后缀路径，实际文件是 cursor.cmd
+    if (process.platform === 'win32' && first) {
+      for (const ext of ['.cmd', '.exe', '.bat']) {
+        if (existsSync(first + ext)) return first + ext;
+      }
+    }
   }
 
   const home = os.homedir();
@@ -562,10 +569,14 @@ function findCursorCli() {
     );
   } else if (process.platform === 'win32') {
     const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    const pf = process.env.ProgramFiles || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
     candidates.push(
       path.join(local, 'Programs', 'cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
       path.join(local, 'Programs', 'cursor', 'resources', 'app', 'bin', 'cursor.exe'),
       path.join(local, 'Programs', 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+      path.join(pf, 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+      path.join(pf86, 'Cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
     );
   } else {
     candidates.push(
@@ -705,7 +716,13 @@ async function runExtensionUpdate() {
     const vsixPath = path.join(dir, `reporter-${remoteVer}-${Date.now()}.vsix`);
     writeFileSync(vsixPath, vsixRes.buffer);
 
-    const installed = spawnSync(cli, ['--install-extension', vsixPath, '--force'], {
+    const spec = cursorCliSpawnSpec(
+      cli,
+      ['--install-extension', vsixPath, '--force'],
+      process.platform,
+      process.env.ComSpec,
+    );
+    const installed = spawnSync(spec.command, spec.args, {
       encoding: 'utf8',
       timeout: 180_000,
       windowsHide: true,
@@ -716,7 +733,9 @@ async function runExtensionUpdate() {
       /* ignore */
     }
     if (installed.status !== 0) {
-      const err = String(installed.stderr || installed.stdout || '').slice(0, 300);
+      const err = String(
+        installed.error?.message || installed.stderr || installed.stdout || '',
+      ).slice(0, 300);
       log(`update: 安装失败 code=${installed.status} ${err}`);
       await reportUpgradeToBoard(build, {
         ok: false,

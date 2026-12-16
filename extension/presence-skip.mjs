@@ -9,8 +9,8 @@ export const IDE_PRESENCE_REPORT_MIN_INTERVAL_MS = 10 * 60 * 1000;
 /** Hook 上报间隔：0 = 不节流，每次 sessionStart/workspaceOpen 都打。 */
 export const HOOK_PRESENCE_BURST_MS = 0;
 
-/** Hook 检查插件更新的最短间隔（避免每次打开都打 meta/下包）。 */
-export const HOOK_UPDATE_CHECK_MIN_INTERVAL_MS = 60 * 60 * 1000;
+/** Hook 检查插件更新的最短间隔；发版后尽快跟上，仍避免每次打开都打 meta。 */
+export const HOOK_UPDATE_CHECK_MIN_INTERVAL_MS = 5 * 60 * 1000;
 
 /**
  * @param {unknown} lastOkAt ISO 时间或空
@@ -23,6 +23,23 @@ export function shouldSkipByLastOk(lastOkAt, intervalMs, opts = {}) {
   if (!Number.isFinite(lastAt)) return false;
   const now = opts.nowMs ?? Date.now();
   return now - lastAt < intervalMs;
+}
+
+/**
+ * Windows 上 Node 不能直接 spawn .cmd/.bat，须经 cmd.exe。路径含空格时由 spawn 自行加引号。
+ * @param {string} cli
+ * @param {string[]} args
+ * @param {string} [platform]
+ * @param {string} [comspec]
+ * @returns {{ command: string, args: string[] }}
+ */
+export function cursorCliSpawnSpec(cli, args, platform = process.platform, comspec) {
+  const winCmd = platform === 'win32' && /\.(cmd|bat)$/i.test(String(cli || ''));
+  if (!winCmd) return { command: cli, args };
+  return {
+    command: String(comspec || 'cmd.exe'),
+    args: ['/d', '/c', cli, ...args],
+  };
 }
 
 /**

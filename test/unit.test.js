@@ -2358,10 +2358,11 @@ test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过',
     IDE_PRESENCE_REPORT_MIN_INTERVAL_MS,
     HOOK_UPDATE_CHECK_MIN_INTERVAL_MS,
     isNewerVersion,
+    cursorCliSpawnSpec,
   } = await import('../extension/presence-skip.mjs');
   assert.equal(HOOK_PRESENCE_BURST_MS, 0);
   assert.equal(IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, 10 * 60_000);
-  assert.equal(HOOK_UPDATE_CHECK_MIN_INTERVAL_MS, 60 * 60_000);
+  assert.equal(HOOK_UPDATE_CHECK_MIN_INTERVAL_MS, 5 * 60_000);
   const now = Date.parse('2026-12-15T01:00:00.000Z');
   const justNow = new Date(now - 5_000).toISOString();
   const minuteAgo = new Date(now - 60_000).toISOString();
@@ -2386,14 +2387,41 @@ test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过',
     false,
   );
   assert.equal(shouldSkipByLastOk(null, IDE_PRESENCE_REPORT_MIN_INTERVAL_MS, { nowMs: now }), false);
-  // Hook 更新检查：1 小时内跳过
+  // Hook 更新检查：5 分钟内跳过，超时后再查
+  const sixMinAgo = new Date(now - 6 * 60_000).toISOString();
   assert.equal(
     shouldSkipByLastOk(minuteAgo, HOOK_UPDATE_CHECK_MIN_INTERVAL_MS, { nowMs: now }),
     true,
   );
+  assert.equal(
+    shouldSkipByLastOk(sixMinAgo, HOOK_UPDATE_CHECK_MIN_INTERVAL_MS, { nowMs: now }),
+    false,
+  );
   assert.equal(isNewerVersion('0.2.38', '0.2.37'), true);
   assert.equal(isNewerVersion('0.2.37', '0.2.38'), false);
   assert.equal(isNewerVersion('0.2.38', '0.2.38'), false);
+  // Windows 上 .cmd 必须经 cmd.exe，否则 spawn 直接 EINVAL
+  const winSpec = cursorCliSpawnSpec(
+    'C:\\Users\\a\\cursor.cmd',
+    ['--install-extension', 'C:\\Temp\\a.vsix', '--force'],
+    'win32',
+    'C:\\Windows\\System32\\cmd.exe',
+  );
+  assert.equal(winSpec.command, 'C:\\Windows\\System32\\cmd.exe');
+  assert.deepEqual(winSpec.args, [
+    '/d',
+    '/c',
+    'C:\\Users\\a\\cursor.cmd',
+    '--install-extension',
+    'C:\\Temp\\a.vsix',
+    '--force',
+  ]);
+  const macSpec = cursorCliSpawnSpec(
+    '/Applications/Cursor.app/Contents/Resources/app/bin/cursor',
+    ['--install-extension', '/tmp/a.vsix', '--force'],
+    'darwin',
+  );
+  assert.equal(macSpec.command, '/Applications/Cursor.app/Contents/Resources/app/bin/cursor');
 });
 
 test('本机按日日志：日期键与过期清理', async () => {
