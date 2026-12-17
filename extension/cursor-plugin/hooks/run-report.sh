@@ -70,6 +70,7 @@ pick_node() {
   if [ -n "$cursor_bin" ]; then
     helper="$(helper_from_cursor "$cursor_bin" || true)"
     if [ -n "$helper" ] && [ -x "$helper" ]; then
+      helper="$(cd "$(dirname "$helper")" && pwd)/$(basename "$helper")"
       printf '%s\n' "$helper"
       return 0
     fi

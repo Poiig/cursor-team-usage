@@ -17,6 +17,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
   unlinkSync,
   statSync,
@@ -639,6 +640,16 @@ function runningCursorExePaths() {
   return [];
 }
 
+/** 候选 Node 能否加载 node:sqlite；Node 20 会失败。 */
+function nodeBinaryHasSqlite(bin) {
+  const r = spawnSync(bin, ['-e', "require('node:sqlite')"], {
+    encoding: 'utf8',
+    timeout: 5000,
+    windowsHide: true,
+  });
+  return r.status === 0;
+}
+
 /**
  * 找出能读 state.vscdb 的 Node：先 helper，本机 Node 仅在带 node:sqlite 时才算。
  * @returns {string}
@@ -653,14 +664,8 @@ function findSqliteNode() {
   };
 
   const envNode = consider(process.env.CTU_HOOK_NODE);
-  if (envNode) {
-    if (/[/\\]helpers[/\\]node(\.exe)?$/i.test(envNode)) return envNode;
-    const probe = spawnSync(envNode, ['-e', "require('node:sqlite')"], {
-      encoding: 'utf8',
-      timeout: 5000,
-      windowsHide: true,
-    });
-    if (probe.status === 0) return envNode;
+  if (envNode && (/[/\\]helpers[/\\]node(\.exe)?$/i.test(envNode) || nodeBinaryHasSqlite(envNode))) {
+    return envNode;
   }
 
   for (const p of cursorHelperNodeWellKnownPaths(process.platform, os.homedir(), process.env)) {
@@ -673,8 +678,25 @@ function findSqliteNode() {
   }
   const cli = findCursorCli();
   if (cli) {
-    const hit = consider(cursorHelperNodeFromCliPath(cli));
+    let resolved = cli;
+    try {
+      resolved = realpathSync(cli);
+    } catch {
+      /* 软链断了就用原路径 */
+    }
+    const hit = consider(cursorHelperNodeFromCliPath(resolved)) || consider(cursorHelperNodeFromCliPath(cli));
     if (hit) return hit;
+  }
+
+  const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+  const looked = spawnSync(whichCmd, ['node'], { encoding: 'utf8', windowsHide: true });
+  if (looked.status === 0) {
+    for (const line of String(looked.stdout || '').split(/\r?\n/)) {
+      const hit = consider(line);
+      if (!hit) continue;
+      if (path.resolve(hit) === path.resolve(process.execPath)) continue;
+      if (nodeBinaryHasSqlite(hit)) return hit;
+    }
   }
   return '';
 }
