@@ -13,7 +13,9 @@ export type RestoreHandler = () => void | Promise<void>;
 export type BackupInfoHandler = () =>
   | Promise<Record<string, unknown>>
   | Record<string, unknown>;
-export type InstallExtensionHandler = () => void | Promise<{ ok: boolean; message?: string }>;
+export type InstallExtensionHandler = (
+  vsixUrl?: string,
+) => void | Promise<{ ok: boolean; message?: string }>;
 export type CurrentAccountHandler = () =>
   | Promise<Record<string, unknown>>
   | Record<string, unknown>;
@@ -180,7 +182,11 @@ export function startLocalBridge(
         return;
       }
       try {
-        const result = await onInstallExtension();
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk as Buffer);
+        const raw = Buffer.concat(chunks).toString('utf8') || '{}';
+        const body = JSON.parse(raw) as { vsixUrl?: string };
+        const result = await onInstallExtension(String(body.vsixUrl || '').trim() || undefined);
         writeCorsJson(res, cors, 200, result);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);

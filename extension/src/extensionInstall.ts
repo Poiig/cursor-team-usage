@@ -168,6 +168,36 @@ async function reportUpgradeBestEffort(
 }
 
 /**
+ * 看板安装令牌下载的包不依赖旧插件签名。地址必须是当前看板的一次性 VSIX，避免本机桥去拉任意地址。
+ * @param vsixUrl 看板签发的下载地址
+ */
+export async function installFromBoardVsixUrl(vsixUrl: string): Promise<void> {
+  const config = readReporterConfig();
+  let parsed: URL;
+  try {
+    parsed = new URL(String(vsixUrl || ''));
+  } catch {
+    throw new Error('安装地址无效');
+  }
+  const board = new URL(config.apiBaseUrl);
+  if (
+    parsed.origin !== board.origin ||
+    parsed.pathname !== '/api/extension/reporter.vsix' ||
+    !parsed.searchParams.get('token')
+  ) {
+    throw new Error('安装地址不是当前看板签发的插件包');
+  }
+  if (!(await waitAcquireUpdateLock('manual'))) {
+    throw new Error('另一处正在升级插件，请稍后重试');
+  }
+  try {
+    await downloadAndInstallVsix(parsed.toString());
+  } finally {
+    releaseUpdateLock();
+  }
+}
+
+/**
  * 用已配置的 Access Key 从看板拉取并安装最新插件。
  * @param opts.source 有值时安装后上报升级日志
  */

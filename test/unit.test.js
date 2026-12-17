@@ -130,9 +130,21 @@ test('macOS 安装命令下载 VSIX 后自动寻找 Cursor CLI 并启动', () =>
   assert.match(command, /curl -fL 'https:\/\/usage\.example\.com\/api\/extension\/reporter\.vsix\?token=abc'/);
   assert.match(command, /command -v cursor/);
   assert.match(command, /\/Applications\/Cursor\.app\/Contents\/Resources\/app\/bin\/cursor/);
+  assert.match(command, /"\$cli" --uninstall-extension poiig\.cursor-team-usage-reporter/);
   assert.match(command, /"\$cli" --install-extension "\$vsix" --force/);
   assert.match(command, /open -a Cursor/);
   assert.match(command, /Reload the Cursor window/);
+});
+
+test('Windows 安装脚本先卸载本地插件再强制安装', async () => {
+  const { renderInstallPs1 } = await import('../src/extension-asset.js');
+  const script = renderInstallPs1({
+    downloadUrl: 'https://usage.example.com/api/extension/reporter.vsix?token=abc',
+    version: '0.2.51',
+    build: '0.2.51',
+  });
+  assert.match(script, /--uninstall-extension poiig\.cursor-team-usage-reporter/);
+  assert.match(script, /--install-extension \$vsix --force/);
 });
 
 test('未配置数据库时默认 sqlite 存储', async () => {

@@ -16,6 +16,7 @@ import {
   autoUpdateAndReload,
   installAndOfferReload,
   installFromBoardWithAccessKey,
+  installFromBoardVsixUrl,
   isNewerVersion,
   promptReinstallFromBoard,
   readLocalBuildInfo,
@@ -480,13 +481,17 @@ async function setupLocalBridge(context: vscode.ExtensionContext) {
         const home = await loadHomeAuthBackup(storageRoot(context));
         return summarizeBackup(home);
       },
-      async () => {
-        // 仅从已配置看板拉包，不能让网页指定任意 VSIX 来源。
-        const local = await readLocalBuildInfo(context.extensionPath);
-        await installFromBoardWithAccessKey({
-          source: 'manual',
-          fromVersion: local.version,
-        });
+      async (vsixUrl) => {
+        // 有安装令牌时按看板新签发的包覆盖本地；旧签名失效时不能再走插件自己的下载。
+        if (vsixUrl) {
+          await installFromBoardVsixUrl(vsixUrl);
+        } else {
+          const local = await readLocalBuildInfo(context.extensionPath);
+          await installFromBoardWithAccessKey({
+            source: 'manual',
+            fromVersion: local.version,
+          });
+        }
         // 让 HTTP 响应先返回给页面，再自动重载；否则运行中的旧扩展仍会报告旧版本。
         setTimeout(() => {
           void vscode.commands.executeCommand('workbench.action.reloadWindow');

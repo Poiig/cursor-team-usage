@@ -1556,42 +1556,79 @@ function startPluginGatePoll() {
 }
 
 /**
- * 旧插件签名对不上时，自动下载会一直 401。安装令牌按当前登录用户重新签发安装包。
+ * 向本机桥提交看板刚签发的安装包。旧插件不认这个地址时返回 false，改走终端命令。
+ * @param {number} port
+ * @param {string} vsixUrl
+ */
+async function installVsixViaLocalBridge(port, vsixUrl) {
+  const res = await fetch(`http://127.0.0.1:${port}/install-extension`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ vsixUrl }),
+    signal: AbortSignal.timeout(120_000),
+  });
+  const body = await res.json().catch(() => ({}));
+  return Boolean(res.ok && body.ok !== false);
+}
+
+/**
+ * 门禁里直接重装：安装令牌不依赖旧插件签名，装上后覆盖本地旧包。
+ * 本机桥不可用或旧插件装不上时，给出可替换本地插件的安装命令。
  * @param {string} reason
  */
 async function promptManualPluginInstall(reason) {
   pluginGateManualPrompted = true;
   const detail = String(reason || '').trim();
-  const autoFailed = Boolean(detail) && detail !== '请改用手动安装';
+  const autoFailed = Boolean(detail) && detail !== '请改用手动安装' && detail !== '安装插件';
   if (els.forcePluginGateError) {
     els.forcePluginGateError.textContent = autoFailed
-      ? `自动更新失败（${detail}）。请手动安装插件，完成后保持 Cursor 打开。`
-      : '请手动安装插件，完成后保持 Cursor 打开。';
+      ? `自动更新失败（${detail}）。请点“安装插件”重装，完成后保持 Cursor 打开。`
+      : '请安装插件。安装命令会先卸掉本地旧插件，再装上当前账号的新包。';
     els.forcePluginGateError.classList.remove('hidden');
   }
   if (els.forcePluginGateStatus) {
-    els.forcePluginGateStatus.textContent =
-      '请复制安装命令，在本机终端执行，然后重载 Cursor 窗口。上报成功后本窗会自动关闭。';
+    els.forcePluginGateStatus.textContent = '正在准备安装包…';
   }
   try {
-    const link = await api('/api/extension/install-link', {
+    let link = await api('/api/extension/install-link', {
       method: 'POST',
       body: JSON.stringify({}),
     });
+    const port = await findLocalBridgePort();
+    if (port != null && link.vsixUrl) {
+      try {
+        if (await installVsixViaLocalBridge(port, link.vsixUrl)) {
+          if (els.forcePluginGateStatus) {
+            els.forcePluginGateStatus.textContent =
+              '插件已提交安装，Cursor 将重载。上报成功后本窗会自动关闭。';
+          }
+          startPluginGatePoll();
+          return;
+        }
+      } catch {
+        /* 旧插件或桥失败时改用终端命令 */
+      }
+      link = await api('/api/extension/install-link', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+    }
     const isMac = /Macintosh|Mac OS X/i.test(navigator.userAgent);
     const command = isMac ? link.macOneLiner : link.windowsOneLiner;
+    if (els.forcePluginGateStatus) {
+      els.forcePluginGateStatus.textContent =
+        '请复制安装命令，在本机终端执行。命令会替换本地插件，然后请重载 Cursor 窗口。';
+    }
     openInstallCommandDialog(
       command,
       isMac,
-      '手动安装',
-      autoFailed
-        ? '自动更新没有成功。请点击“复制命令”，在本机终端执行，然后重载 Cursor 窗口。'
-        : '请点击“复制命令”，在本机终端执行，然后重载 Cursor 窗口。',
+      '安装',
+      '请点击“复制命令”，在本机终端执行。命令会先卸掉本地旧插件再安装，完成后重载 Cursor 窗口。',
     );
   } catch (e) {
     if (els.forcePluginGateError) {
       const prefix = autoFailed ? `自动更新失败（${detail}）。` : '';
-      els.forcePluginGateError.textContent = `${prefix}手动安装命令也没拿到：${e.message || e}`;
+      els.forcePluginGateError.textContent = `${prefix}安装命令没拿到：${e.message || e}`;
       els.forcePluginGateError.classList.remove('hidden');
     }
   }
@@ -1644,19 +1681,12 @@ async function runPluginGateEnsure() {
     let usedBridge = false;
     if (port != null) {
       if (needsInstall) {
-        await api('/api/extension/install-link', {
+        const link = await api('/api/extension/install-link', {
           method: 'POST',
           body: JSON.stringify({}),
         });
-        const res = await fetch(`http://127.0.0.1:${port}/install-extension`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
-          signal: AbortSignal.timeout(120_000),
-        });
-        const body = await res.json().catch(() => ({}));
-        if (!(res.ok && body.ok !== false)) {
-          throw new Error(body.error || '本机安装插件失败');
+        if (!(await installVsixViaLocalBridge(port, link.vsixUrl))) {
+          throw new Error('本机安装插件失败');
         }
         usedBridge = true;
         if (els.forcePluginGateStatus) {
@@ -2747,28 +2777,34 @@ async function oneClickInstallExtension() {
         : `${action} Reporter，并绑定看板用户「${username}」。继续？`;
     if (!confirm(prompt)) return;
 
-    const link = await api('/api/extension/install-link', {
+    let link = await api('/api/extension/install-link', {
       method: 'POST',
       body: JSON.stringify({}),
     });
     const isMac = /Macintosh|Mac OS X/i.test(navigator.userAgent);
     const port = await findLocalBridgePort();
-    if (port != null) {
-      const res = await fetch(`http://127.0.0.1:${port}/install-extension`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-        signal: AbortSignal.timeout(120_000),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (res.ok && body.ok !== false) {
-        toast(`已为「${username}」${action}插件，Cursor 正在自动重载`);
-        return;
+    if (port != null && link.vsixUrl) {
+      try {
+        if (await installVsixViaLocalBridge(port, link.vsixUrl)) {
+          toast(`已为「${username}」${action}插件，Cursor 正在自动重载`);
+          return;
+        }
+      } catch {
+        /* 旧插件装不上时改用会替换本地包的命令 */
       }
-      toast(body.error || `${action}失败，请使用备用命令`);
+      toast(`${action}失败，请使用备用命令`);
+      link = await api('/api/extension/install-link', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
     }
     const command = isMac ? link.macOneLiner : link.windowsOneLiner;
-    openInstallCommandDialog(command, isMac, action);
+    openInstallCommandDialog(
+      command,
+      isMac,
+      action,
+      '请点击“复制命令”，在本机终端执行。命令会先卸掉本地旧插件再安装，完成后重载 Cursor 窗口。',
+    );
   } catch (e) {
     toast(e.message || String(e));
   } finally {
@@ -3551,7 +3587,7 @@ els.forcePasswordDialog?.addEventListener('cancel', (e) => {
 
 els.btnForcePluginGate?.addEventListener('click', () => void runPluginGateEnsure());
 els.btnForcePluginGateManual?.addEventListener('click', () => {
-  void promptManualPluginInstall('请改用手动安装');
+  void promptManualPluginInstall('安装插件');
 });
 
 els.forcePluginGateDialog?.addEventListener('cancel', (e) => {
