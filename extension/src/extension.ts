@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import type { Server } from 'node:http';
 import {
   ensureHomeAuthBackup,
@@ -73,6 +75,53 @@ function warnOperatorProof(reason: string) {
   if (operatorWarned) return;
   operatorWarned = true;
   void promptReinstallFromBoard(reason);
+}
+
+/**
+ * 命令安装会把新包装进另一个版本目录，当前窗口仍读旧目录里的签名。
+ * 磁盘上已有另一份签名时，应重载窗口，而不是再装一次。
+ */
+function reporterInstallAwaitingReload(extensionPath: string): boolean {
+  let currentProof = '';
+  try {
+    const current = JSON.parse(readFileSync(path.join(extensionPath, 'build-info.json'), 'utf8')) as {
+      operatorProof?: string;
+    };
+    currentProof = String(current.operatorProof || '').trim();
+  } catch {
+    return false;
+  }
+  const root = path.dirname(extensionPath);
+  if (!existsSync(root)) return false;
+  for (const name of readdirSync(root)) {
+    if (!name.startsWith('poiig.cursor-team-usage-reporter-')) continue;
+    const dir = path.join(root, name);
+    if (dir === extensionPath) continue;
+    try {
+      const info = JSON.parse(readFileSync(path.join(dir, 'build-info.json'), 'utf8')) as {
+        operatorProof?: string;
+      };
+      const proof = String(info.operatorProof || '').trim();
+      if (proof && proof !== currentProof) return true;
+    } catch {
+      /* 半截目录忽略 */
+    }
+  }
+  return false;
+}
+
+/** 新签名已在磁盘上，重载后当前窗口才会带上它。 */
+async function promptReloadForNewSignature(): Promise<void> {
+  if (statusBar) statusBar.text = '$(warning) CTU';
+  if (operatorWarned) return;
+  operatorWarned = true;
+  const choice = await vscode.window.showWarningMessage(
+    'Cursor Team Usage：新插件已安装，当前窗口仍在用旧签名。请重载窗口。',
+    '重载窗口',
+  );
+  if (choice === '重载窗口') {
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  }
 }
 
 /**
@@ -338,7 +387,11 @@ function setupHeartbeat(context: vscode.ExtensionContext) {
         // 网络抖动静默；签名无效会导致看板一直离线，必须让用户知道
         if (e instanceof OperatorProofError) {
           updateStatus(`心跳被拒：${e.message}`);
-          warnOperatorProof(e.message);
+          if (reporterInstallAwaitingReload(context.extensionPath)) {
+            void promptReloadForNewSignature();
+          } else {
+            warnOperatorProof(e.message);
+          }
         }
       });
   };

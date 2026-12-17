@@ -47,6 +47,9 @@ const {
   cursorCliFromNodeExecPath,
   cursorCliSpawnSpec,
   cursorCliWellKnownPaths,
+  cursorHelperNodeFromCliPath,
+  cursorHelperNodeFromCursorExe,
+  cursorHelperNodeWellKnownPaths,
   isNewerVersion,
   pickCursorCliFromLookup,
   reporterInstallFolderName,
@@ -595,6 +598,112 @@ function findCursorCli() {
   return '';
 }
 
+/** 当前进程能否直接 import node:sqlite；Node 20 读不了 state.vscdb。 */
+function currentNodeHasSqlite() {
+  try {
+    createRequire(import.meta.url)('node:sqlite');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Hook 触发时 Cursor 正在跑，用进程路径反推自定义安装目录里的 helper Node。
+ * @returns {string[]}
+ */
+function runningCursorExePaths() {
+  if (process.platform === 'win32') {
+    const r = spawnSync(
+      winPowerShellExe(),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        'Get-Process -Name Cursor -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }',
+      ],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 },
+    );
+    return String(r.stdout || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (process.platform === 'darwin') {
+    const r = spawnSync('ps', ['-axo', 'comm='], { encoding: 'utf8', timeout: 5000 });
+    return String(r.stdout || '')
+      .split(/\n/)
+      .map((s) => s.trim())
+      .filter((s) => /\/Cursor\.app\/Contents\/MacOS\/Cursor$/i.test(s));
+  }
+  return [];
+}
+
+/**
+ * 找出能读 state.vscdb 的 Node：先 helper，本机 Node 仅在带 node:sqlite 时才算。
+ * @returns {string}
+ */
+function findSqliteNode() {
+  const seen = new Set();
+  const consider = (p) => {
+    const raw = String(p || '').trim();
+    if (!raw || seen.has(raw) || !existsSync(raw)) return '';
+    seen.add(raw);
+    return raw;
+  };
+
+  const envNode = consider(process.env.CTU_HOOK_NODE);
+  if (envNode) {
+    if (/[/\\]helpers[/\\]node(\.exe)?$/i.test(envNode)) return envNode;
+    const probe = spawnSync(envNode, ['-e', "require('node:sqlite')"], {
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+    });
+    if (probe.status === 0) return envNode;
+  }
+
+  for (const p of cursorHelperNodeWellKnownPaths(process.platform, os.homedir(), process.env)) {
+    const hit = consider(p);
+    if (hit) return hit;
+  }
+  for (const exe of runningCursorExePaths()) {
+    const hit = consider(cursorHelperNodeFromCursorExe(exe));
+    if (hit) return hit;
+  }
+  const cli = findCursorCli();
+  if (cli) {
+    const hit = consider(cursorHelperNodeFromCliPath(cli));
+    if (hit) return hit;
+  }
+  return '';
+}
+
+/**
+ * 启动脚本若落到 Node 20，在读 stdin 之前换到带 node:sqlite 的 Node，否则 hook JSON 会被父进程吃掉。
+ */
+function reexecIfNoSqlite() {
+  if (process.env.CTU_HOOK_REEXEC === '1') return;
+  if (currentNodeHasSqlite()) return;
+  const helper = findSqliteNode();
+  if (!helper) {
+    log(`warn: 当前 Node ${process.versions.node} 无 node:sqlite，且未找到 Cursor helper（${process.execPath}）`);
+    return;
+  }
+  if (path.resolve(helper) === path.resolve(process.execPath)) return;
+  log(`reexec: ${process.execPath} -> ${helper}`);
+  const r = spawnSync(helper, [HOOK_SCRIPT, ...process.argv.slice(2)], {
+    stdio: 'inherit',
+    env: { ...process.env, CTU_HOOK_REEXEC: '1' },
+    windowsHide: true,
+  });
+  if (r.error) {
+    log(`reexec 失败 ${r.error.message}`);
+    return;
+  }
+  process.exit(typeof r.status === 'number' ? r.status : 0);
+}
+
 function tryAcquireUpdateLock() {
   ensureDataDir();
   try {
@@ -874,6 +983,11 @@ async function main() {
   const rawRefresh = await readAuthValue(dbPath, 'cursorAuth/refreshToken');
   const email = (await readAuthValue(dbPath, 'cursorAuth/cachedEmail')) || hook?.user_email || '';
   const membershipId = (await readAuthValue(dbPath, 'cursorAuth/stripeMembershipAuthId')) || '';
+  if (!rawToken) {
+    const sqlite = currentNodeHasSqlite() ? 'yes' : 'no';
+    log(`skip: 读不到 accessToken node=${process.versions.node} sqlite=${sqlite}`);
+    return;
+  }
   const token = unwrapCursorAuthToken(rawToken);
   if (!token || token.startsWith(SAFE_PREFIX)) {
     log('skip: Token 解不开');
@@ -948,6 +1062,7 @@ function isExecutedDirectly() {
 }
 
 if (isExecutedDirectly()) {
+  reexecIfNoSqlite();
   const run =
     process.env.CTU_HOOK_UPDATE === '1'
       ? runExtensionUpdate().catch((e) => log(`update error ${e?.message || e}`))

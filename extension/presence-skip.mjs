@@ -131,6 +131,67 @@ export function cursorCliFromNodeExecPath(execPath, platform = process.platform)
 }
 
 /**
+ * CLI 在 resources/app/bin 下，helper Node 在同级 resources/helpers。自定义安装目录也能反推。
+ * @param {string} cliPath
+ * @param {string} [platform]
+ * @returns {string}
+ */
+export function cursorHelperNodeFromCliPath(cliPath, platform = process.platform) {
+  const raw = String(cliPath || '').trim();
+  if (!raw) return '';
+  const pth = platform === 'win32' ? path.win32 : path.posix;
+  const bin = pth.dirname(raw);
+  if (pth.basename(bin).toLowerCase() !== 'bin') return '';
+  const app = pth.dirname(bin);
+  if (pth.basename(app).toLowerCase() !== 'app') return '';
+  return pth.join(app, 'resources', 'helpers', platform === 'win32' ? 'node.exe' : 'node');
+}
+
+/**
+ * 从正在跑的 Cursor 可执行文件反推 helper Node。Windows 自定义目录如 D:\cursor 靠这个。
+ * @param {string} exePath
+ * @param {string} [platform]
+ * @returns {string}
+ */
+export function cursorHelperNodeFromCursorExe(exePath, platform = process.platform) {
+  const raw = String(exePath || '').trim();
+  if (!raw) return '';
+  const pth = platform === 'win32' ? path.win32 : path.posix;
+  const base = pth.basename(raw).toLowerCase();
+  if (platform === 'darwin') {
+    if (base !== 'cursor') return '';
+    const macos = pth.dirname(raw);
+    if (pth.basename(macos) !== 'MacOS') return '';
+    return pth.join(pth.dirname(macos), 'Resources', 'app', 'resources', 'helpers', 'node');
+  }
+  if (platform === 'win32') {
+    if (base !== 'cursor.exe') return '';
+    return pth.join(pth.dirname(raw), 'resources', 'app', 'resources', 'helpers', 'node.exe');
+  }
+  if (base !== 'cursor') return '';
+  return pth.join(pth.dirname(raw), 'resources', 'app', 'resources', 'helpers', 'node');
+}
+
+/**
+ * 常见安装位置上的 helper Node。读 state.vscdb 要靠它自带的 node:sqlite。
+ * @param {string} platform
+ * @param {string} home
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {string[]}
+ */
+export function cursorHelperNodeWellKnownPaths(platform, home, env = {}) {
+  const seen = new Set();
+  const out = [];
+  for (const cli of cursorCliWellKnownPaths(platform, home, env)) {
+    const nodePath = cursorHelperNodeFromCliPath(cli, platform);
+    if (!nodePath || seen.has(nodePath)) continue;
+    seen.add(nodePath);
+    out.push(nodePath);
+  }
+  return out;
+}
+
+/**
  * 官网安装与包管理器的常见 CLI 位置。Hook 的 PATH 经常没有 brew，所以不能只靠 which。
  * @param {string} platform
  * @param {string} home

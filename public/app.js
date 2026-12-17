@@ -52,6 +52,7 @@ const els = {
   forcePluginGateError: document.getElementById('forcePluginGateError'),
   forcePluginGateStatus: document.getElementById('forcePluginGateStatus'),
   btnForcePluginGate: document.getElementById('btnForcePluginGate'),
+  btnForcePluginGateManual: document.getElementById('btnForcePluginGateManual'),
   onboardingDialog: document.getElementById('onboardingDialog'),
   onboardingKicker: document.getElementById('onboardingKicker'),
   onboardingTitle: document.getElementById('onboardingTitle'),
@@ -192,6 +193,8 @@ let pluginGateState = null;
 /** @type {{ email?: string|null, userId?: string|null, available?: boolean } | null} */
 let currentCursorBridgeInfo = null;
 let pluginGatePollTimer = null;
+/** 自动更新已失败并提示过手动安装，避免轮询把提示冲掉。 */
+let pluginGateManualPrompted = false;
 /** @type {{ username: string, role: string, guideCompleted: boolean } | null} */
 let currentUser = null;
 /** @type {object[]} */
@@ -1495,18 +1498,104 @@ function openForcePluginGateDialog() {
         '本机桥未连通时无法预览当前账号；点确认后会拉起 Cursor 并尝试上报。';
     }
   }
-  els.forcePluginGateError?.classList.add('hidden');
-  if (els.forcePluginGateStatus) els.forcePluginGateStatus.textContent = '';
-  if (!els.forcePluginGateDialog.open) els.forcePluginGateDialog.showModal();
+  // 轮询会反复进来；已打开时保留自动失败后的手动安装提示。
+  if (!els.forcePluginGateDialog.open) {
+    pluginGateManualPrompted = false;
+    els.forcePluginGateError?.classList.add('hidden');
+    if (els.forcePluginGateStatus) els.forcePluginGateStatus.textContent = '';
+    els.forcePluginGateDialog.showModal();
+  }
 }
 
 function closeForcePluginGateDialog() {
   pluginGateRequired = false;
+  pluginGateManualPrompted = false;
   if (pluginGatePollTimer) {
     clearInterval(pluginGatePollTimer);
     pluginGatePollTimer = null;
   }
+  closeInstallCommandDialog();
   if (els.forcePluginGateDialog?.open) els.forcePluginGateDialog.close();
+}
+
+/**
+ * 门禁轮询到上报成功为止。手动安装提示出现后不再改写状态文案。
+ */
+function startPluginGatePoll() {
+  if (pluginGatePollTimer) clearInterval(pluginGatePollTimer);
+  let tries = 0;
+  pluginGatePollTimer = setInterval(() => {
+    tries += 1;
+    void refreshPluginGateFromMe()
+      .then((blocked) => {
+        if (!blocked) {
+          toast('插件已就绪，上报正常');
+          maybeStartOnboarding();
+          return;
+        }
+        if (
+          !pluginGateManualPrompted &&
+          els.forcePluginGateStatus &&
+          tries % 2 === 0
+        ) {
+          els.forcePluginGateStatus.textContent = `仍在等待有效上报…（已检查 ${tries} 次）请保持 Cursor IDE 打开`;
+        }
+        if (tries >= 40) {
+          clearInterval(pluginGatePollTimer);
+          pluginGatePollTimer = null;
+          void promptManualPluginInstall('等待上报超时');
+        }
+      })
+      .catch((e) => {
+        if (els.forcePluginGateError) {
+          els.forcePluginGateError.textContent = e.message || String(e);
+          els.forcePluginGateError.classList.remove('hidden');
+        }
+      });
+  }, 3000);
+}
+
+/**
+ * 旧插件签名对不上时，自动下载会一直 401。安装令牌按当前登录用户重新签发安装包。
+ * @param {string} reason
+ */
+async function promptManualPluginInstall(reason) {
+  pluginGateManualPrompted = true;
+  const detail = String(reason || '').trim();
+  const autoFailed = Boolean(detail) && detail !== '请改用手动安装';
+  if (els.forcePluginGateError) {
+    els.forcePluginGateError.textContent = autoFailed
+      ? `自动更新失败（${detail}）。请手动安装插件，完成后保持 Cursor 打开。`
+      : '请手动安装插件，完成后保持 Cursor 打开。';
+    els.forcePluginGateError.classList.remove('hidden');
+  }
+  if (els.forcePluginGateStatus) {
+    els.forcePluginGateStatus.textContent =
+      '请复制安装命令，在本机终端执行，然后重载 Cursor 窗口。上报成功后本窗会自动关闭。';
+  }
+  try {
+    const link = await api('/api/extension/install-link', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const isMac = /Macintosh|Mac OS X/i.test(navigator.userAgent);
+    const command = isMac ? link.macOneLiner : link.windowsOneLiner;
+    openInstallCommandDialog(
+      command,
+      isMac,
+      '手动安装',
+      autoFailed
+        ? '自动更新没有成功。请点击“复制命令”，在本机终端执行，然后重载 Cursor 窗口。'
+        : '请点击“复制命令”，在本机终端执行，然后重载 Cursor 窗口。',
+    );
+  } catch (e) {
+    if (els.forcePluginGateError) {
+      const prefix = autoFailed ? `自动更新失败（${detail}）。` : '';
+      els.forcePluginGateError.textContent = `${prefix}手动安装命令也没拿到：${e.message || e}`;
+      els.forcePluginGateError.classList.remove('hidden');
+    }
+  }
+  startPluginGatePoll();
 }
 
 /**
@@ -1538,6 +1627,7 @@ async function refreshPluginGateFromMe() {
  */
 async function runPluginGateEnsure() {
   if (!els.btnForcePluginGate) return;
+  pluginGateManualPrompted = false;
   els.forcePluginGateError?.classList.add('hidden');
   if (els.forcePluginGateStatus) {
     els.forcePluginGateStatus.textContent = '正在拉起 Cursor / 更新插件…';
@@ -1595,45 +1685,9 @@ async function runPluginGateEnsure() {
           '已用协议拉起 Cursor。请确认切到 IDE 模式；更新/上报完成后本窗会自动关闭。';
       }
     }
-    if (pluginGatePollTimer) clearInterval(pluginGatePollTimer);
-    let tries = 0;
-    pluginGatePollTimer = setInterval(() => {
-      tries += 1;
-      void refreshPluginGateFromMe()
-        .then((blocked) => {
-          if (!blocked) {
-            toast('插件已就绪，上报正常');
-            maybeStartOnboarding();
-            return;
-          }
-          if (els.forcePluginGateStatus && tries % 2 === 0) {
-            els.forcePluginGateStatus.textContent = `仍在等待有效上报…（已检查 ${tries} 次）请保持 Cursor IDE 打开`;
-          }
-          if (tries >= 40) {
-            clearInterval(pluginGatePollTimer);
-            pluginGatePollTimer = null;
-            if (els.forcePluginGateError) {
-              els.forcePluginGateError.textContent =
-                '等待超时。请确认已切到 IDE 模式、插件已更新，再点按钮重试。';
-              els.forcePluginGateError.classList.remove('hidden');
-            }
-          }
-        })
-        .catch((e) => {
-          if (els.forcePluginGateError) {
-            els.forcePluginGateError.textContent = e.message || String(e);
-            els.forcePluginGateError.classList.remove('hidden');
-          }
-        });
-    }, 3000);
+    startPluginGatePoll();
   } catch (e) {
-    if (els.forcePluginGateError) {
-      els.forcePluginGateError.textContent = e.message || String(e);
-      els.forcePluginGateError.classList.remove('hidden');
-    }
-    openCursorProtocol(
-      'cursor://poiig.cursor-team-usage-reporter/switch?action=ensure',
-    );
+    await promptManualPluginInstall(e.message || String(e));
   } finally {
     setBusy(els.btnForcePluginGate, false);
   }
@@ -2521,15 +2575,17 @@ function closeUserDialog() {
  * @param {string} command
  * @param {boolean} isMac
  * @param {string} action
+ * @param {string} [hint]
  */
-function openInstallCommandDialog(command, isMac, action) {
+function openInstallCommandDialog(command, isMac, action, hint) {
   const terminal = isMac ? '终端' : 'PowerShell';
   if (!els.installCommandDialog || !els.installCommandText) {
     window.prompt(`在本机${terminal}执行${action}命令：`, command);
     return;
   }
   els.installCommandTitle.textContent = `${action} Reporter 插件`;
-  els.installCommandHint.textContent = `未能直接连接已打开的 Cursor。请点击“复制命令”，再在本机${terminal}粘贴执行。`;
+  els.installCommandHint.textContent =
+    hint || `未能直接连接已打开的 Cursor。请点击“复制命令”，再在本机${terminal}粘贴执行。`;
   els.installCommandText.value = command;
   if (!els.installCommandDialog.open) els.installCommandDialog.showModal();
   els.installCommandText.focus();
@@ -3494,6 +3550,9 @@ els.forcePasswordDialog?.addEventListener('cancel', (e) => {
 });
 
 els.btnForcePluginGate?.addEventListener('click', () => void runPluginGateEnsure());
+els.btnForcePluginGateManual?.addEventListener('click', () => {
+  void promptManualPluginInstall('请改用手动安装');
+});
 
 els.forcePluginGateDialog?.addEventListener('cancel', (e) => {
   if (pluginGateRequired) e.preventDefault();

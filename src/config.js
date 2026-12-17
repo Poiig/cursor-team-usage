@@ -3,7 +3,7 @@
  * 模板见 .env.example；改完需重启进程。
  */
 
-import { access, appendFile, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.join(__dirname, '..');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const ENV_PATH = path.join(ROOT_DIR, '.env');
+/** 容器重建后 .env 可能不在，签名密钥跟 data 卷走，避免已装插件全部失效。 */
+const SESSION_SECRET_FILE = path.join(DATA_DIR, 'session-secret');
 const ENV_EXAMPLE_PATH = path.join(ROOT_DIR, '.env.example');
 const DEFAULT_SQLITE = path.join(DATA_DIR, 'app.sqlite');
 
@@ -300,12 +302,34 @@ async function ensureEnvFile() {
 }
 
 /**
- * 首次无 SESSION_SECRET 时生成并追加到 .env，避免每次重启登录态失效。
+ * 把空的 SESSION_SECRET 写成给定值。已有非空密钥时原样返回，避免覆盖正在用的签名。
+ * @param {string} text
+ * @param {string} secret
+ */
+export function withSessionSecret(text, secret) {
+  const value = String(secret || '').trim();
+  const raw = String(text || '');
+  if (!value || parseEnvFile(raw).SESSION_SECRET) return raw;
+  const line = `SESSION_SECRET=${value}`;
+  if (/^SESSION_SECRET=/m.test(raw)) return raw.replace(/^SESSION_SECRET=.*$/gm, line);
+  const prefix = raw && !raw.endsWith('\n') ? `${raw}\n` : raw;
+  return `${prefix}${line}\n`;
+}
+
+/**
+ * 首次无 SESSION_SECRET 时写回 .env，避免每次重启登录态和插件签名失效。
  * @param {string} secret
  */
 async function persistSessionSecret(secret) {
-  const line = `\n# 首次启动自动生成\nSESSION_SECRET=${secret}\n`;
-  await appendFile(ENV_PATH, line, 'utf8');
+  let text = '';
+  try {
+    text = await readFile(ENV_PATH, 'utf8');
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') throw e;
+  }
+  const next = withSessionSecret(text, secret);
+  if (next === text) return;
+  await writeFile(ENV_PATH, next, 'utf8');
   if (process.env.npm_lifecycle_event !== 'test') {
     console.log('已写入 SESSION_SECRET 到 .env');
   }
@@ -326,15 +350,41 @@ export async function loadAppConfig() {
 
   runtime = configFromProcessEnv();
   runtime.sqlitePath = resolveDataPath(runtime.sqlitePath);
+  await ensureSessionSecret();
+  return getAppConfig();
+}
 
+/** 读 data 卷里上次留下的会话密钥。 */
+async function readPersistedSessionSecret() {
+  try {
+    return String(await readFile(SESSION_SECRET_FILE, 'utf8')).trim();
+  } catch {
+    return '';
+  }
+}
+
+/** 把当前密钥同步到 data 卷，重建容器后还能验旧安装包。 */
+async function writePersistedSessionSecret(secret) {
+  const value = String(secret || '').trim();
+  if (!value) return;
+  await mkdir(DATA_DIR, { recursive: true });
+  await writeFile(SESSION_SECRET_FILE, `${value}\n`, { encoding: 'utf8', mode: 0o600 });
+}
+
+/**
+ * 优先用环境里的密钥；没有则从 data 卷恢复。都没有才新生成。
+ * 生成或读到后都写回 data 卷。
+ */
+async function ensureSessionSecret(fallback = '') {
   if (!runtime.sessionSecret) {
-    const secret = randomBytes(24).toString('hex');
+    const saved = (await readPersistedSessionSecret()) || String(fallback || '').trim();
+    const secret = saved || randomBytes(24).toString('hex');
     runtime.sessionSecret = secret;
     process.env.SESSION_SECRET = secret;
-    await persistSessionSecret(secret);
   }
-
-  return getAppConfig();
+  // 容器没挂 .env 时，至少 data 卷还能保住密钥；.env 可写时把空行补上。
+  await persistSessionSecret(runtime.sessionSecret);
+  await writePersistedSessionSecret(runtime.sessionSecret);
 }
 
 /**
@@ -365,13 +415,7 @@ export async function reloadAppConfig() {
   const prevSecret = runtime.sessionSecret;
   runtime = configFromProcessEnv();
   runtime.sqlitePath = resolveDataPath(runtime.sqlitePath);
-
-  if (!runtime.sessionSecret) {
-    const secret = prevSecret || randomBytes(24).toString('hex');
-    runtime.sessionSecret = secret;
-    process.env.SESSION_SECRET = secret;
-    await persistSessionSecret(secret);
-  }
+  await ensureSessionSecret(prevSecret);
 
   return getAppConfig();
 }

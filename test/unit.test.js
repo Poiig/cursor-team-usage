@@ -131,7 +131,8 @@ test('macOS 安装命令下载 VSIX 后自动寻找 Cursor CLI 并启动', () =>
   assert.match(command, /command -v cursor/);
   assert.match(command, /\/Applications\/Cursor\.app\/Contents\/Resources\/app\/bin\/cursor/);
   assert.match(command, /"\$cli" --install-extension "\$vsix" --force/);
-  assert.match(command, /open -a Cursor$/);
+  assert.match(command, /open -a Cursor/);
+  assert.match(command, /Reload the Cursor window/);
 });
 
 test('未配置数据库时默认 sqlite 存储', async () => {
@@ -152,6 +153,17 @@ test('未配置数据库时默认 sqlite 存储', async () => {
       else process.env[k] = v;
     }
   }
+});
+
+test('withSessionSecret 只补空密钥，不改已有值', async () => {
+  const { withSessionSecret, parseEnvFile } = await import('../src/config.js');
+  const filled = withSessionSecret('SESSION_SECRET=\nPUBLIC_BASE_URL=http://example\n', 'abc123');
+  assert.equal(parseEnvFile(filled).SESSION_SECRET, 'abc123');
+  assert.match(filled, /^SESSION_SECRET=abc123$/m);
+  const kept = withSessionSecret('SESSION_SECRET=keep-me\n', 'abc123');
+  assert.equal(kept, 'SESSION_SECRET=keep-me\n');
+  const appended = withSessionSecret('PUBLIC_BASE_URL=http://example\n', 'abc123');
+  assert.equal(parseEnvFile(appended).SESSION_SECRET, 'abc123');
 });
 
 test('parseEnvFile 支持 # 注释与引号值', async () => {
@@ -2378,6 +2390,9 @@ test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过',
     cursorCliSpawnSpec,
     cursorCliFromNodeExecPath,
     cursorCliWellKnownPaths,
+    cursorHelperNodeFromCliPath,
+    cursorHelperNodeFromCursorExe,
+    cursorHelperNodeWellKnownPaths,
     resolveWindowsCursorCli,
     pickCursorCliFromLookup,
     reporterInstallFolderName,
@@ -2475,6 +2490,34 @@ test('席位上报节流：Hook 不节流，IDE 10min 备份，force 不跳过',
   );
   assert.ok(
     winKnown.includes('C:\\Program Files\\cursor\\resources\\app\\bin\\cursor.cmd'),
+  );
+  assert.equal(
+    cursorHelperNodeFromCliPath(
+      'D:\\cursor\\resources\\app\\bin\\cursor.cmd',
+      'win32',
+    ),
+    'D:\\cursor\\resources\\app\\resources\\helpers\\node.exe',
+  );
+  assert.equal(
+    cursorHelperNodeFromCursorExe('D:\\cursor\\Cursor.exe', 'win32'),
+    'D:\\cursor\\resources\\app\\resources\\helpers\\node.exe',
+  );
+  assert.equal(
+    cursorHelperNodeFromCursorExe(
+      '/Applications/Cursor.app/Contents/MacOS/Cursor',
+      'darwin',
+    ),
+    '/Applications/Cursor.app/Contents/Resources/app/resources/helpers/node',
+  );
+  assert.equal(cursorHelperNodeFromCliPath('/opt/homebrew/bin/cursor', 'darwin'), '');
+  const winHelpers = cursorHelperNodeWellKnownPaths('win32', 'C:\\Users\\a', {
+    LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local',
+    ProgramW6432: 'C:\\Program Files',
+  });
+  assert.ok(
+    winHelpers.includes(
+      'C:\\Users\\a\\AppData\\Local\\Programs\\cursor\\resources\\app\\resources\\helpers\\node.exe',
+    ),
   );
   // Windows：where 第一条常是无后缀 Unix 脚本，必须改用同目录 cursor.cmd
   const winFiles = new Set([
@@ -4077,6 +4120,32 @@ test('Windows 上 bash 入口让路，避免双挂连报', async () => {
   assert.equal(r.status, 0);
   assert.equal(String(r.stderr || ''), '');
   assert.equal(String(r.stdout || ''), '');
+});
+
+test('Hook 启动脚本优先 helper Node，PATH Node 要能读库', async () => {
+  const { readFileSync } = await import('node:fs');
+  const cmd = readFileSync(
+    new URL('../extension/cursor-plugin/hooks/run-report.cmd', import.meta.url),
+    'utf8',
+  );
+  const sh = readFileSync(
+    new URL('../extension/cursor-plugin/hooks/run-report.sh', import.meta.url),
+    'utf8',
+  );
+  const mjs = readFileSync(
+    new URL('../extension/cursor-plugin/hooks/ctu-hook-report.mjs', import.meta.url),
+    'utf8',
+  );
+  assert.match(cmd, /Get-Process -Name Cursor/);
+  assert.match(cmd, /require\('node:sqlite'\)/);
+  assert.match(cmd, /resources\\app\\resources\\helpers\\node\.exe/);
+  assert.match(sh, /helpers\/node/);
+  assert.match(sh, /has_sqlite/);
+  assert.match(sh, /helpers\/node[\s\S]*command -v node/);
+  assert.match(mjs, /skip: 读不到 accessToken/);
+  assert.match(mjs, /skip: Token 解不开/);
+  assert.match(mjs, /reexecIfNoSqlite/);
+  assert.match(mjs, /stdio: 'inherit'/);
 });
 
 test('normalizePluginVersion 去掉 hook- 前缀供门禁比较', async () => {
