@@ -39,6 +39,7 @@ export const PENDING_STALE_MS = 10 * 60 * 1000;
  *   memberId: string,
  *   operatorUsername: string,
  *   cookieValue: string,
+ *   refreshToken?: string | null,
  *   email?: string | null,
  *   displayName?: string | null,
  *   createdAt: number,
@@ -110,7 +111,7 @@ async function sweepExpiredTickets() {
 /**
  * 从成员 cookie 抽出扩展写入本机 state.vscdb 所需字段。
  * @param {string} cookieValue
- * @param {{ email?: string | null }} [extra]
+ * @param {{ email?: string | null, refreshToken?: string | null }} [extra]
  */
 export function buildLocalAuthPayload(cookieValue, extra = {}) {
   const session = sessionFromCookie(cookieValue);
@@ -122,9 +123,11 @@ export function buildLocalAuthPayload(cookieValue, extra = {}) {
   const email = String(extra.email || '').trim() || null;
   const sub = String(payload.sub);
   const provider = sub.includes('|') ? sub.split('|')[0] : '';
+  const storedRefresh = String(extra.refreshToken || '').trim();
   return {
     accessToken: jwt,
-    refreshToken: jwt,
+    // 短票的 refresh 与 access 不是同一张；没有库存时才退回旧的「JWT 兼 refresh」
+    refreshToken: storedRefresh || jwt,
     cachedEmail: email,
     stripeMembershipAuthId: sub,
     cachedSignUpType: provider || null,
@@ -164,7 +167,10 @@ export function pickHomeMemberByHostname(members, hostname) {
 export async function resolveHomeAccountForHostname(hostname) {
   const member = pickHomeMemberByHostname(await getAllMembersInternal(), hostname);
   if (!member?.cookieValue) return null;
-  const auth = buildLocalAuthPayload(member.cookieValue, { email: member.email });
+  const auth = buildLocalAuthPayload(member.cookieValue, {
+    email: member.email,
+    refreshToken: member.refreshToken,
+  });
   return {
     memberId: member.id,
     displayName: member.displayName || member.email || member.id,
@@ -388,7 +394,10 @@ export async function createAccountSwitch(input) {
     throw err;
   }
   // 先校验 Token 能解析，避免发了票据却写不进本机
-  buildLocalAuthPayload(member.cookieValue, { email: member.email });
+  buildLocalAuthPayload(member.cookieValue, {
+    email: member.email,
+    refreshToken: member.refreshToken,
+  });
 
   const ticketId = randomUUID();
   const logId = randomUUID();
@@ -399,6 +408,7 @@ export async function createAccountSwitch(input) {
     memberId: member.id,
     operatorUsername: input.operatorUsername,
     cookieValue: member.cookieValue,
+    refreshToken: member.refreshToken ?? null,
     email: member.email ?? null,
     displayName: member.displayName,
     createdAt: now,
@@ -485,7 +495,10 @@ export async function claimAccountSwitch(input) {
     claimedAt,
   });
 
-  const auth = buildLocalAuthPayload(ticket.cookieValue, { email: ticket.email });
+  const auth = buildLocalAuthPayload(ticket.cookieValue, {
+    email: ticket.email,
+    refreshToken: ticket.refreshToken,
+  });
   return {
     logId: ticket.logId,
     ticketId: ticket.id,

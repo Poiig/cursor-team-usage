@@ -51,6 +51,7 @@ export function setOAuthFetchForTests(fn) {
  *   claiming: boolean,
  *   result: null | {
  *     cookieValue: string,
+ *     refreshToken: string,
  *     email: string | null,
  *     displayName: string,
  *     typedDisplayName: string,
@@ -310,6 +311,7 @@ export async function pollCursorOAuthLogin(loginId) {
   const displayName = typedDisplayName || profile.email || profile.name || session.uuid;
   const result = {
     cookieValue,
+    refreshToken: polled.tokens.refreshToken,
     email: profile.email,
     displayName,
     typedDisplayName,

@@ -11,7 +11,9 @@ import {
   MEMBER_SOURCE_MANUAL,
   MEMBER_SOURCE_REPORT,
   normalizeMemberSource,
+  normalizeRefreshToken,
   pulledColumnsFromSnapshot,
+  resolveStoredRefreshToken,
   tokenExpiresAtFromCookie,
 } from './store-member-fields.js';
 import { recordSyncPercents } from './usage-percent-history.js';
@@ -37,6 +39,7 @@ let pool = null;
  *   id: string,
  *   displayName: string,
  *   cookieValue: string,
+ *   refreshToken?: string | null,
  *   userId: string,
  *   email?: string,
  *   hostname?: string | null,
@@ -84,6 +87,7 @@ function rowToMember(row) {
     id: row.id,
     displayName: row.display_name,
     cookieValue: row.cookie_value,
+    refreshToken: row.refresh_token ?? null,
     userId: row.user_id,
     email: row.email ?? undefined,
     hostname: row.hostname ?? null,
@@ -106,6 +110,7 @@ function rowToMember(row) {
     lastSyncedAt: row.last_synced_at ? new Date(row.last_synced_at).toISOString() : null,
     prevCookieValue: row.prev_cookie_value ?? null,
     prevEmail: row.prev_email ?? null,
+    prevRefreshToken: row.prev_refresh_token ?? null,
     eventsSyncedAt: row.events_synced_at ? new Date(row.events_synced_at).toISOString() : null,
     usagePercentHistory: parseUsagePercentHistory(row.usage_percent_history),
     prevCycleSummary: row.prev_cycle_summary ?? null,
@@ -194,7 +199,9 @@ export async function init() {
       ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'report',
       ADD COLUMN IF NOT EXISTS prev_cookie_value TEXT,
       ADD COLUMN IF NOT EXISTS prev_email TEXT,
-      ADD COLUMN IF NOT EXISTS skip_expiring BOOLEAN NOT NULL DEFAULT FALSE
+      ADD COLUMN IF NOT EXISTS skip_expiring BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS refresh_token TEXT,
+      ADD COLUMN IF NOT EXISTS prev_refresh_token TEXT
   `);
   await db().query(`
     CREATE TABLE IF NOT EXISTS usage_events (
@@ -506,7 +513,7 @@ export async function listMembers() {
 }
 
 /**
- * @param {{ displayName: string, sessionToken: string, hostname?: string }} input
+ * @param {{ displayName: string, sessionToken: string, hostname?: string, refreshToken?: string | null }} input
  */
 export async function addMember(input) {
   const displayName = String(input.displayName || '').trim();
@@ -522,13 +529,14 @@ export async function addMember(input) {
   const hostname = input.hostname ? String(input.hostname).trim() : null;
   await db().query(
     `INSERT INTO members
-      (id, display_name, cookie_value, user_id, hostname, source, token_expires_at,
+      (id, display_name, cookie_value, refresh_token, user_id, hostname, source, token_expires_at,
        created_at, updated_at, last_snapshot, last_error, last_synced_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,NULL,NULL,NULL)`,
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,NULL,NULL,NULL)`,
     [
       id,
       displayName,
       session.cookieValue,
+      normalizeRefreshToken(input.refreshToken),
       session.userId,
       hostname,
       MEMBER_SOURCE_MANUAL,
@@ -542,7 +550,7 @@ export async function addMember(input) {
 
 /**
  * @param {string} id
- * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean }} patch
+ * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean, refreshToken?: string | null }} patch
  */
 export async function updateMember(id, patch) {
   const member = await getMemberInternal(id);
@@ -550,10 +558,12 @@ export async function updateMember(id, patch) {
 
   let displayName = member.displayName;
   let cookieValue = member.cookieValue;
+  let refreshToken = member.refreshToken ?? null;
   let userId = member.userId;
   let hostname = member.hostname ?? null;
   let skipExpiring = Boolean(member.skipExpiring);
   let tokenExpiresAt = member.tokenExpiresAt ?? tokenExpiresAtFromCookie(cookieValue);
+  const cookieBefore = cookieValue;
 
   if (patch.displayName != null) {
     displayName = String(patch.displayName).trim();
@@ -577,16 +587,23 @@ export async function updateMember(id, patch) {
   if (patch.skipExpiring != null) {
     skipExpiring = Boolean(patch.skipExpiring);
   }
+  if (patch.refreshToken !== undefined || cookieValue !== cookieBefore) {
+    refreshToken = resolveStoredRefreshToken(patch.refreshToken, {
+      cookieChanged: cookieValue !== cookieBefore,
+      previous: member.refreshToken,
+    });
+  }
 
   const now = new Date().toISOString();
   // 只有网页改 Token 才升为人工号；改显示名不应把插件上报号标成「人工」
   const promoteManual = Boolean(patch.sessionToken != null && String(patch.sessionToken).trim());
   if (promoteManual) {
     await db().query(
-      `UPDATE members SET display_name=$1, cookie_value=$2, user_id=$3, hostname=$4, token_expires_at=$5, source=$6, skip_expiring=$7, updated_at=$8 WHERE id=$9`,
+      `UPDATE members SET display_name=$1, cookie_value=$2, refresh_token=$3, user_id=$4, hostname=$5, token_expires_at=$6, source=$7, skip_expiring=$8, updated_at=$9 WHERE id=$10`,
       [
         displayName,
         cookieValue,
+        refreshToken,
         userId,
         hostname,
         tokenExpiresAt,
@@ -598,8 +615,8 @@ export async function updateMember(id, patch) {
     );
   } else {
     await db().query(
-      `UPDATE members SET display_name=$1, cookie_value=$2, user_id=$3, hostname=$4, token_expires_at=$5, skip_expiring=$6, updated_at=$7 WHERE id=$8`,
-      [displayName, cookieValue, userId, hostname, tokenExpiresAt, skipExpiring, now, id],
+      `UPDATE members SET display_name=$1, cookie_value=$2, refresh_token=$3, user_id=$4, hostname=$5, token_expires_at=$6, skip_expiring=$7, updated_at=$8 WHERE id=$9`,
+      [displayName, cookieValue, refreshToken, userId, hostname, tokenExpiresAt, skipExpiring, now, id],
     );
   }
   const next = await getMemberInternal(id);
@@ -607,7 +624,7 @@ export async function updateMember(id, patch) {
 }
 
 /**
- * @param {{ displayName?: string, sessionToken: string, email?: string, hostname?: string }} input
+ * @param {{ displayName?: string, sessionToken: string, email?: string, hostname?: string, refreshToken?: string | null }} input
  */
 export async function upsertMemberBySession(input) {
   const session = sessionFromCookie(input.sessionToken);
@@ -627,17 +644,24 @@ export async function upsertMemberBySession(input) {
     const before = await getMemberInternal(id);
     // 人工录入号也续 Token（用户侧 Cursor 会换新 JWT）；显示名/主机名/来源不改
     const email = input.email ? String(input.email).trim() : null;
+    const cookieChanged = Boolean(before?.cookieValue && before.cookieValue !== session.cookieValue);
+    const refreshToken = resolveStoredRefreshToken(input.refreshToken, {
+      cookieChanged,
+      previous: before?.refreshToken,
+    });
     // 换 Token 前留下旧会话，刷新仍鉴权失败时能回滚；同一份 Token 不覆盖上一份备份
     await db().query(
       `UPDATE members SET
         prev_cookie_value = CASE WHEN cookie_value IS DISTINCT FROM $1 THEN cookie_value ELSE prev_cookie_value END,
         prev_email = CASE WHEN cookie_value IS DISTINCT FROM $1 THEN email ELSE prev_email END,
+        prev_refresh_token = CASE WHEN cookie_value IS DISTINCT FROM $1 THEN refresh_token ELSE prev_refresh_token END,
         cookie_value=$1,
-        token_expires_at=$2,
-        email=COALESCE($3, email),
-        updated_at=$4
-       WHERE id=$5`,
-      [session.cookieValue, tokenExpiresAt, email, now, id],
+        refresh_token=$2,
+        token_expires_at=$3,
+        email=COALESCE($4, email),
+        updated_at=$5
+       WHERE id=$6`,
+      [session.cookieValue, refreshToken, tokenExpiresAt, email, now, id],
     );
     const member = await getMemberInternal(id);
     return {
@@ -651,13 +675,14 @@ export async function upsertMemberBySession(input) {
   const id = randomUUID();
   await db().query(
     `INSERT INTO members
-      (id, display_name, cookie_value, user_id, email, hostname, source, token_expires_at,
+      (id, display_name, cookie_value, refresh_token, user_id, email, hostname, source, token_expires_at,
        created_at, updated_at, last_snapshot, last_error, last_synced_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,NULL,NULL,NULL)`,
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,NULL,NULL,NULL)`,
     [
       id,
       fallbackName,
       session.cookieValue,
+      normalizeRefreshToken(input.refreshToken),
       session.userId,
       input.email ? String(input.email).trim() : null,
       hostname,
@@ -687,10 +712,12 @@ export async function rollbackMemberSession(id) {
   await db().query(
     `UPDATE members SET
       cookie_value = prev_cookie_value,
+      refresh_token = prev_refresh_token,
       token_expires_at = $2,
       email = prev_email,
       prev_cookie_value = NULL,
       prev_email = NULL,
+      prev_refresh_token = NULL,
       updated_at = $3
      WHERE id = $1 AND prev_cookie_value IS NOT NULL`,
     [id, tokenExpiresAtFromCookie(before.prevCookieValue), now],

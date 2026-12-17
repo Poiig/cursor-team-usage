@@ -871,6 +871,7 @@ async function main() {
   }
 
   const rawToken = await readAuthValue(dbPath, 'cursorAuth/accessToken');
+  const rawRefresh = await readAuthValue(dbPath, 'cursorAuth/refreshToken');
   const email = (await readAuthValue(dbPath, 'cursorAuth/cachedEmail')) || hook?.user_email || '';
   const membershipId = (await readAuthValue(dbPath, 'cursorAuth/stripeMembershipAuthId')) || '';
   const token = unwrapCursorAuthToken(rawToken);
@@ -890,6 +891,11 @@ async function main() {
   }
   const userId = userIdFromSub(sub);
   const sessionToken = `${userId}%3A%3A${token}`;
+  const refreshUnwrapped = unwrapCursorAuthToken(rawRefresh) || rawRefresh || '';
+  const refreshToken =
+    refreshUnwrapped && !String(refreshUnwrapped).startsWith(SAFE_PREFIX)
+      ? String(refreshUnwrapped)
+      : token;
   const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
 
   const { ok, status, data } = await postJson(
@@ -900,6 +906,7 @@ async function main() {
     },
     {
       sessionToken,
+      refreshToken,
       displayName: os.hostname(),
       email: email || undefined,
       hostname: os.hostname(),

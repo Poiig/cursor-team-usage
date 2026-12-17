@@ -6,6 +6,7 @@ import { unwrapCursorAuthToken } from './cursorSafeStorage';
 
 export type LocalSession = {
   cookieValue: string;
+  refreshToken?: string;
   userId: string;
   email?: string;
   exp?: number;
@@ -113,6 +114,7 @@ export async function resolveLocalCursorSession(): Promise<LocalSession | null> 
   if (typeof snap.exp === 'number' && snap.exp * 1000 < Date.now()) return null;
   return {
     cookieValue: buildCookieValue(snap.auth.userId, snap.auth.accessToken),
+    refreshToken: snap.auth.refreshToken || snap.auth.accessToken,
     userId: snap.auth.userId,
     email: snap.auth.cachedEmail || undefined,
     exp: snap.exp,

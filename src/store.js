@@ -36,21 +36,21 @@ export async function listMembers() {
   return api().listMembers();
 }
 
-/** @param {{ displayName: string, sessionToken: string }} input */
+/** @param {{ displayName: string, sessionToken: string, refreshToken?: string | null }} input */
 export async function addMember(input) {
   return api().addMember(input);
 }
 
 /**
  * @param {string} id
- * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean }} patch
+ * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean, refreshToken?: string | null }} patch
  */
 export async function updateMember(id, patch) {
   return api().updateMember(id, patch);
 }
 
 /**
- * @param {{ displayName?: string, sessionToken: string, email?: string }} input
+ * @param {{ displayName?: string, sessionToken: string, email?: string, refreshToken?: string | null }} input
  */
 export async function upsertMemberBySession(input) {
   return api().upsertMemberBySession(input);

@@ -362,16 +362,20 @@ function buildTeamSummary(members) {
 }
 
 /**
- * 临期/鉴权失败时用 JWT 自身换票并写回名册。
+ * 临期/鉴权失败时换票并写回名册；有库存 refresh 就用它，短票不能拿 access 去换。
  * @param {string} id
  * @param {string} cookieValue
  * @param {{ force?: boolean }} [opts]
  */
 async function renewMemberCookie(id, cookieValue, opts = {}) {
-  const next = await renewCookieIfNeeded(cookieValue, { force: opts.force === true });
-  if (!next || next === cookieValue) return cookieValue;
-  await updateMember(id, { sessionToken: next });
-  return next;
+  const member = await getMemberInternal(id);
+  const next = await renewCookieIfNeeded(cookieValue, {
+    force: opts.force === true,
+    refreshToken: member?.refreshToken,
+  });
+  if (!next?.cookieValue || next.cookieValue === cookieValue) return cookieValue;
+  await updateMember(id, { sessionToken: next.cookieValue, refreshToken: next.refreshToken });
+  return next.cookieValue;
 }
 
 /** @param {string} id @param {{ source?: string, trigger?: string }} [ctx] */
@@ -1650,6 +1654,7 @@ const server = http.createServer(async (req, res) => {
       // upsert：新建=上报来源；已有账号续 Token，不覆盖人工显示名/主机名
       const { member, created, manualProtected } = await upsertMemberBySession({
         sessionToken,
+        refreshToken: body?.refreshToken,
         displayName: body?.displayName,
         email: body?.email,
         hostname: body?.hostname,
@@ -2036,8 +2041,8 @@ const server = http.createServer(async (req, res) => {
         let source;
         if (existing?.id) {
           // 名册已有同一 Cursor 账号：续 Token；仅用户填了显示名才改名
-          /** @type {{ sessionToken: string, displayName?: string }} */
-          const patch = { sessionToken: got.cookieValue };
+          /** @type {{ sessionToken: string, displayName?: string, refreshToken?: string }} */
+          const patch = { sessionToken: got.cookieValue, refreshToken: got.refreshToken };
           if (typedName) patch.displayName = typedName;
           member = await updateMember(existing.id, patch);
           source = 'OAuth更新';
@@ -2045,6 +2050,7 @@ const server = http.createServer(async (req, res) => {
           member = await addMember({
             displayName,
             sessionToken: got.cookieValue,
+            refreshToken: got.refreshToken,
           });
           created = true;
           source = 'OAuth登录';
@@ -2093,8 +2099,8 @@ const server = http.createServer(async (req, res) => {
       let created = false;
       let source;
       if (existing?.id) {
-        /** @type {{ sessionToken: string, displayName?: string }} */
-        const patch = { sessionToken: local.cookieValue };
+        /** @type {{ sessionToken: string, displayName?: string, refreshToken?: string }} */
+        const patch = { sessionToken: local.cookieValue, refreshToken: local.refreshToken };
         if (typedName) patch.displayName = typedName;
         member = await updateMember(existing.id, patch);
         source = local.renewed ? '本机导入更新(已续期)' : '本机导入更新';
@@ -2102,6 +2108,7 @@ const server = http.createServer(async (req, res) => {
         member = await addMember({
           displayName,
           sessionToken: local.cookieValue,
+          refreshToken: local.refreshToken,
         });
         created = true;
         source = local.renewed ? '本机导入(已续期)' : '本机导入';

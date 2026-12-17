@@ -183,19 +183,21 @@ export async function readLocalCursorAuth() {
 
 /**
  * 解析本机 Cursor 登录态；过期或临期时先换票再返回。
- * @returns {Promise<{ cookieValue: string, userId: string, email?: string, exp?: number, source: 'ide', dbPath: string, renewed?: boolean } | null>}
+ * @returns {Promise<{ cookieValue: string, refreshToken: string, userId: string, email?: string, exp?: number, source: 'ide', dbPath: string, renewed?: boolean } | null>}
  */
 export async function resolveLocalCursorSession() {
   const auth = await readLocalCursorAuth();
   if (!auth) return null;
   let cookieValue = buildCookieValue(auth.userId, auth.accessToken);
+  let refreshToken = auth.refreshToken;
   let exp = auth.exp;
   let renewed = false;
   const next = await renewCookieIfNeeded(cookieValue, {
     refreshToken: auth.refreshToken,
   });
-  if (next && next !== cookieValue) {
-    cookieValue = next;
+  if (next?.cookieValue && next.cookieValue !== cookieValue) {
+    cookieValue = next.cookieValue;
+    refreshToken = next.refreshToken || refreshToken;
     renewed = true;
     const jwt = cookieValue.split('%3A%3A')[1];
     const payload = jwt ? decodeJwtPayload(jwt) : null;
@@ -206,6 +208,7 @@ export async function resolveLocalCursorSession() {
   }
   return {
     cookieValue,
+    refreshToken,
     userId: auth.userId,
     email: auth.email,
     exp,

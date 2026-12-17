@@ -4,6 +4,8 @@
 
 import { tokenExpiresAtIso } from './auth.js';
 
+const SAFE_STORAGE_PREFIX = 'cursor-safe-storage:';
+
 /** 人工录入（网页添加 / 粘贴 / 邮箱 / 本机导入）优先于插件上报。 */
 export const MEMBER_SOURCE_MANUAL = 'manual';
 /** 插件首次上报建号；同账号后续上报可轮换 Token。 */
@@ -41,6 +43,31 @@ function numOrNull(n) {
  */
 export function tokenExpiresAtFromCookie(cookieValue) {
   return tokenExpiresAtIso(cookieValue);
+}
+
+/**
+ * 上报或换票带来的 refresh；空串和未解开的密文丢掉，避免写进号池。
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+export function normalizeRefreshToken(raw) {
+  const v = String(raw || '').trim();
+  if (!v || v.startsWith(SAFE_STORAGE_PREFIX)) return null;
+  return v;
+}
+
+/**
+ * 新 refresh 有值就覆盖；换了 access 却没带 refresh（旧插件）则清空，避免旧 refresh 配新票。
+ * 同票续报且没带 refresh 时保留库里那份。
+ * @param {unknown} incoming
+ * @param {{ cookieChanged: boolean, previous?: string | null }} ctx
+ * @returns {string | null}
+ */
+export function resolveStoredRefreshToken(incoming, ctx) {
+  const next = normalizeRefreshToken(incoming);
+  if (next) return next;
+  if (ctx.cookieChanged) return null;
+  return normalizeRefreshToken(ctx.previous);
 }
 
 /**

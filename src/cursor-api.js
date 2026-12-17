@@ -560,8 +560,10 @@ export async function refreshCursorAccessToken(refreshToken) {
 /**
  * 已过期或进入临期窗口时换票并拼回 cookie；无需换或失败时返回 null。
  * 提前续票失败且 JWT 未过期时进入冷却，保留旧票（对齐 OpenUsage early renewal hold）。
+ * 短票必须带库存 refresh，不能拿 access JWT 去换。
  * @param {string} cookieValue
  * @param {{ force?: boolean, leadMs?: number, refreshToken?: string | null }} [opts]
+ * @returns {Promise<null | { cookieValue: string, refreshToken: string }>}
  */
 export async function renewCookieIfNeeded(cookieValue, opts = {}) {
   const session = sessionFromCookie(cookieValue);
@@ -587,7 +589,10 @@ export async function renewCookieIfNeeded(cookieValue, opts = {}) {
       ? userIdFromSub(String(newPayload.sub))
       : session.userId;
     earlyRenewHoldUntil.delete(session.userId);
-    return buildCookieValue(userId, tokens.accessToken);
+    return {
+      cookieValue: buildCookieValue(userId, tokens.accessToken),
+      refreshToken: tokens.refreshToken,
+    };
   } catch (error) {
     if (opts.force) throw error;
     if (Number.isFinite(expMs) && expMs > Date.now()) {

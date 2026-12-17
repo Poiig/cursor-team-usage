@@ -12,7 +12,9 @@ import {
   MEMBER_SOURCE_MANUAL,
   MEMBER_SOURCE_REPORT,
   normalizeMemberSource,
+  normalizeRefreshToken,
   pulledColumnsFromSnapshot,
+  resolveStoredRefreshToken,
   tokenExpiresAtFromCookie,
 } from './store-member-fields.js';
 import { recordSyncPercents } from './usage-percent-history.js';
@@ -33,6 +35,7 @@ let side = null;
  *   id: string,
  *   displayName: string,
  *   cookieValue: string,
+ *   refreshToken?: string | null,
  *   userId: string,
  *   email?: string,
  *   hostname?: string | null,
@@ -196,7 +199,7 @@ export async function listMembers() {
 }
 
 /**
- * @param {{ displayName: string, sessionToken: string, hostname?: string }} input
+ * @param {{ displayName: string, sessionToken: string, hostname?: string, refreshToken?: string | null }} input
  */
 export async function addMember(input) {
   const displayName = String(input.displayName || '').trim();
@@ -216,6 +219,7 @@ export async function addMember(input) {
     id: randomUUID(),
     displayName,
     cookieValue: session.cookieValue,
+    refreshToken: normalizeRefreshToken(input.refreshToken),
     userId: session.userId,
     hostname: input.hostname ? String(input.hostname).trim() : null,
     source: MEMBER_SOURCE_MANUAL,
@@ -233,7 +237,7 @@ export async function addMember(input) {
 
 /**
  * @param {string} id
- * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean }} patch
+ * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean, refreshToken?: string | null }} patch
  */
 export async function updateMember(id, patch) {
   const store = await readStore();
@@ -241,6 +245,7 @@ export async function updateMember(id, patch) {
   if (idx < 0) throw new Error('成员不存在');
 
   const member = store.members[idx];
+  const cookieBefore = member.cookieValue;
   if (patch.displayName != null) {
     const name = String(patch.displayName).trim();
     if (!name) throw new Error('显示名不能为空');
@@ -262,6 +267,12 @@ export async function updateMember(id, patch) {
   if (patch.skipExpiring != null) {
     member.skipExpiring = Boolean(patch.skipExpiring);
   }
+  if (patch.refreshToken !== undefined || member.cookieValue !== cookieBefore) {
+    member.refreshToken = resolveStoredRefreshToken(patch.refreshToken, {
+      cookieChanged: member.cookieValue !== cookieBefore,
+      previous: member.refreshToken,
+    });
+  }
   // 只有网页改 Token 才升为人工号；改显示名不应把插件上报号标成「人工」
   if (patch.sessionToken != null && String(patch.sessionToken).trim()) {
     member.source = MEMBER_SOURCE_MANUAL;
@@ -274,7 +285,7 @@ export async function updateMember(id, patch) {
 
 /**
  * 按 userId 上报会话：已存在则轮换 Token，否则新建。
- * @param {{ displayName?: string, sessionToken: string, email?: string, hostname?: string }} input
+ * @param {{ displayName?: string, sessionToken: string, email?: string, hostname?: string, refreshToken?: string | null }} input
  */
 export async function upsertMemberBySession(input) {
   const session = sessionFromCookie(input.sessionToken);
@@ -293,10 +304,16 @@ export async function upsertMemberBySession(input) {
   if (idx >= 0) {
     const member = store.members[idx];
     const manualProtected = isManualMemberSource(member.source);
-    if (member.cookieValue !== session.cookieValue) {
+    const cookieChanged = member.cookieValue !== session.cookieValue;
+    if (cookieChanged) {
       member.prevCookieValue = member.cookieValue;
       member.prevEmail = member.email ?? null;
+      member.prevRefreshToken = member.refreshToken ?? null;
     }
+    member.refreshToken = resolveStoredRefreshToken(input.refreshToken, {
+      cookieChanged,
+      previous: member.refreshToken,
+    });
     member.cookieValue = session.cookieValue;
     member.userId = session.userId;
     member.tokenExpiresAt = tokenExpiresAt;
@@ -318,6 +335,7 @@ export async function upsertMemberBySession(input) {
     id: randomUUID(),
     displayName: fallbackName,
     cookieValue: session.cookieValue,
+    refreshToken: normalizeRefreshToken(input.refreshToken),
     userId: session.userId,
     email: input.email ? String(input.email).trim() : undefined,
     hostname,
@@ -348,9 +366,11 @@ export async function rollbackMemberSession(id) {
   const member = store.members.find((m) => m.id === id);
   if (!member?.prevCookieValue) return null;
   member.cookieValue = member.prevCookieValue;
+  member.refreshToken = member.prevRefreshToken ?? null;
   member.tokenExpiresAt = tokenExpiresAtFromCookie(member.prevCookieValue);
   member.email = member.prevEmail || undefined;
   member.prevCookieValue = null;
+  member.prevRefreshToken = null;
   member.prevEmail = null;
   member.updatedAt = new Date().toISOString();
   await writeStore(store);

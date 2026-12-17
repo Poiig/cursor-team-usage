@@ -1673,6 +1673,23 @@ test('buildLocalAuthPayload 从 cookie 抽出本机写入字段', async () => {
   assert.equal(auth.stripeMembershipAuthId, 'google-oauth2|user_test123');
   assert.equal(auth.cachedSignUpType, 'google-oauth2');
   assert.equal(auth.userId, 'user_test123');
+  const withRefresh = buildLocalAuthPayload(cookie, {
+    email: 'a@b.com',
+    refreshToken: 'stored-refresh',
+  });
+  assert.equal(withRefresh.accessToken, jwt);
+  assert.equal(withRefresh.refreshToken, 'stored-refresh');
+});
+
+test('resolveStoredRefreshToken：换票缺 refresh 清空，同票缺字段保留', async () => {
+  const { resolveStoredRefreshToken } = await import('../src/store-member-fields.js');
+  assert.equal(resolveStoredRefreshToken('new-r', { cookieChanged: true, previous: 'old-r' }), 'new-r');
+  assert.equal(resolveStoredRefreshToken('', { cookieChanged: true, previous: 'old-r' }), null);
+  assert.equal(resolveStoredRefreshToken(undefined, { cookieChanged: false, previous: 'old-r' }), 'old-r');
+  assert.equal(
+    resolveStoredRefreshToken('cursor-safe-storage:v1:xx', { cookieChanged: false, previous: 'old-r' }),
+    'old-r',
+  );
 });
 
 test('pickHomeMemberByHostname 按首次上报主机名取最早一条', async () => {
@@ -3604,17 +3621,29 @@ test('换 Token 留下上一份会话，回滚只还原一级', async () => {
     const first = buildCookieValue(userId, jwt('a'));
     const second = buildCookieValue(userId, jwt('b'));
     const added = await store.addMember({ displayName: '回滚', sessionToken: first });
-    await store.upsertMemberBySession({ sessionToken: first, email: 'good@example.com' });
-    await store.upsertMemberBySession({ sessionToken: second, email: 'bad@example.com' });
+    await store.upsertMemberBySession({
+      sessionToken: first,
+      email: 'good@example.com',
+      refreshToken: 'refresh-good',
+    });
+    await store.upsertMemberBySession({
+      sessionToken: second,
+      email: 'bad@example.com',
+      refreshToken: 'refresh-bad',
+    });
     const mid = await store.getMemberInternal(added.id);
     assert.equal(mid.cookieValue, second);
+    assert.equal(mid.refreshToken, 'refresh-bad');
     assert.equal(mid.email, 'bad@example.com');
     assert.equal(mid.prevCookieValue, first);
+    assert.equal(mid.prevRefreshToken, 'refresh-good');
     assert.equal(mid.prevEmail, 'good@example.com');
     assert.equal(store.toPublicMember(mid).prevCookieValue, undefined);
+    assert.equal(store.toPublicMember(mid).refreshToken, undefined);
 
     const restored = await store.rollbackMemberSession(added.id);
     assert.equal(restored.cookieValue, first);
+    assert.equal(restored.refreshToken, 'refresh-good');
     assert.equal(restored.email, 'good@example.com');
     assert.equal(restored.prevCookieValue, null);
     assert.equal(await store.rollbackMemberSession(added.id), null);
