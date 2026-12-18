@@ -123,6 +123,40 @@ test('安装令牌仅允许下载 VSIX 一次', () => {
   assert.equal(consumeInstallToken(token), null);
 });
 
+test('patch_vsix 参数用 --k=v，proof 以 - 开头也能被 argparse 接受', async () => {
+  const { buildPythonPatchArgs } = await import('../src/extension-asset.js');
+  const { spawnSync } = await import('node:child_process');
+  const proof = '-startsWithDash_base64url';
+  const args = buildPythonPatchArgs({
+    src: 'in.vsix',
+    dst: 'out.vsix',
+    accessKey: 'k',
+    apiBaseUrl: 'http://example.com',
+    operatorUsername: 'shiwei',
+    operatorProof: proof,
+    version: '0.2.52',
+    build: '0.2.52',
+  });
+  assert.ok(args.some((a) => a === `--operator-proof=${proof}`));
+  // 旧写法「--operator-proof」「-xxx」会被 argparse 拒；= 形式必须能 parse
+  const py = `
+import argparse, sys
+ap = argparse.ArgumentParser()
+ap.add_argument('src')
+ap.add_argument('dst')
+ap.add_argument('--access-key', required=True)
+ap.add_argument('--api-base-url', required=True)
+ap.add_argument('--operator-username', default='')
+ap.add_argument('--operator-proof', default='')
+ap.add_argument('--version', default='0')
+ap.add_argument('--build', default='local')
+ns = ap.parse_args(sys.argv[1:])
+assert ns.operator_proof == ${JSON.stringify(proof)}, ns.operator_proof
+`;
+  const r = spawnSync('python3', ['-c', py, ...args.slice(1)], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr || r.stdout);
+});
+
 test('macOS 安装命令下载 VSIX 后自动寻找 Cursor CLI 并启动', () => {
   const command = renderInstallSh({
     downloadUrl: 'https://usage.example.com/api/extension/reporter.vsix?token=abc',

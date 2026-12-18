@@ -143,26 +143,28 @@ export async function buildPatchedVsix(opts) {
 }
 
 /**
+ * patch_vsix 参数。用 --k=v，避免 base64url proof / accessKey 以 - 开头时被 argparse 当成新选项。
  * @param {{ src: string, dst: string, accessKey: string, apiBaseUrl: string, operatorUsername: string, operatorProof: string, version: string, build: string }} p
  */
-function runPythonPatch(p) {
-  const args = [
+export function buildPythonPatchArgs(p) {
+  return [
     PATCH_PY,
     p.src,
     p.dst,
-    '--access-key',
-    p.accessKey,
-    '--api-base-url',
-    p.apiBaseUrl,
-    '--operator-username',
-    p.operatorUsername,
-    '--operator-proof',
-    p.operatorProof,
-    '--version',
-    p.version,
-    '--build',
-    p.build,
+    `--access-key=${p.accessKey}`,
+    `--api-base-url=${p.apiBaseUrl}`,
+    `--operator-username=${p.operatorUsername}`,
+    `--operator-proof=${p.operatorProof}`,
+    `--version=${p.version}`,
+    `--build=${p.build}`,
   ];
+}
+
+/**
+ * @param {{ src: string, dst: string, accessKey: string, apiBaseUrl: string, operatorUsername: string, operatorProof: string, version: string, build: string }} p
+ */
+function runPythonPatch(p) {
+  const args = buildPythonPatchArgs(p);
   const bins =
     process.platform === 'win32'
       ? [
