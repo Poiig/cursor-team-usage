@@ -1,2 +1,5 @@
 # shell 脚本必须 LF，否则 Windows 检出成 CRLF 后 bash/WSL 无法执行
 *.sh text eol=lf
+# 批处理必须 CRLF：CI 在 Linux 打包，LF 的 .cmd 会被 cmd.exe 切错行，Hook 起不来
+*.cmd text eol=crlf
+*.bat text eol=crlf

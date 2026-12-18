@@ -4095,6 +4095,16 @@ test('Hook 启动脚本优先 helper Node，PATH Node 要能读库', async () =>
   assert.match(mjs, /stdio: 'inherit'/);
 });
 
+test('Hook 批处理入口必须 CRLF，否则 cmd.exe 解析错乱、上报不触发', async () => {
+  const { readFileSync } = await import('node:fs');
+  const raw = readFileSync(
+    new URL('../extension/cursor-plugin/hooks/run-report.cmd', import.meta.url),
+    'latin1',
+  );
+  assert.ok(raw.includes('\r\n'));
+  assert.doesNotMatch(raw, /(^|[^\r])\n/);
+});
+
 test('normalizePluginVersion 去掉 hook- 前缀供门禁比较', async () => {
   const { normalizePluginVersion } = await import('../src/plugin-clients.js');
   assert.equal(normalizePluginVersion('0.2.36'), '0.2.36');
