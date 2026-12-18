@@ -20,6 +20,7 @@ import {
   formatSpendPart,
   formatTokens,
   isFreePlan,
+  isSyntheticBillingWindow,
   isTokenExpiringSoon,
   loadSettings,
   money,
@@ -1105,15 +1106,19 @@ function renderCalendar() {
   const { y, m } = calendarMonth;
   const byDay = new Map();
   let unknown = 0;
+  const addEvent = (iso, member, kind) => {
+    const key = localDayKey(new Date(iso));
+    if (!byDay.has(key)) byDay.set(key, []);
+    byDay.get(key).push({ member, kind });
+  };
   for (const member of membersCache) {
     const t = resetMs(member);
-    if (!Number.isFinite(t)) {
-      unknown += 1;
-      continue;
-    }
-    const key = localDayKey(new Date(t));
-    if (!byDay.has(key)) byDay.set(key, []);
-    byDay.get(key).push(member);
+    if (Number.isFinite(t)) addEvent(t, member, 'end');
+    else unknown += 1;
+    // 到期后不一定立刻续订，所以开始日单独成点；估窗的起点不可靠，不画
+    const win = member.lastSnapshot?.window;
+    const startMs = Date.parse(win?.startIso || '');
+    if (Number.isFinite(startMs) && !isSyntheticBillingWindow(win)) addEvent(startMs, member, 'start');
   }
   const first = new Date(y, m, 1);
   const lead = (first.getDay() + 6) % 7; // 周一为一周起点
@@ -1124,22 +1129,34 @@ function renderCalendar() {
     .join('');
   const cells = [];
   for (let i = 0; i < lead; i += 1) cells.push('<div class="cal-cell cal-cell--pad"></div>');
-  let monthCount = 0;
+  let endCount = 0;
+  let startCount = 0;
   for (let day = 1; day <= daysInMonth; day += 1) {
     const key = localDayKey(new Date(y, m, day));
     const items = byDay.get(key) || [];
-    monthCount += items.length;
     const chips = items
-      .map((member) => {
+      .map(({ member, kind }) => {
+        if (kind === 'end') endCount += 1;
+        else startCount += 1;
         const idn = accountIdentity(member, settings.privacyMode);
         const days = daysUntil(member.lastSnapshot?.window?.resetIso);
         const snap = member.lastSnapshot;
+        const win = snap?.window || {};
         const planRaw = snap?.plan?.planName || snap?.plan?.membershipType || 'unknown';
         const plan = formatPlanLabel(planRaw);
-        const cls = days == null || days > 7 ? '' : days <= 3 ? ' cal-item--hot' : ' cal-item--soon';
+        const kindLabel = kind === 'end' ? '到期' : '开始';
+        const cls =
+          kind === 'start'
+            ? ' cal-item--start'
+            : days == null || days > 7
+              ? ''
+              : days <= 3
+                ? ' cal-item--hot'
+                : ' cal-item--soon';
+        const when = kind === 'end' ? win.resetIso : win.startIso;
         return `<a class="cal-item${cls}" href="/detail.html?id=${encodeURIComponent(member.id)}" title="${escapeHtml(
-          `${idn.title} · ${plan} · ${formatDateTime(member.lastSnapshot?.window?.resetIso)}`,
-        )}"><span class="badge plan ${planBadgeClass(planRaw)}">${escapeHtml(plan)}</span>${escapeHtml(idn.title)}</a>`;
+          `${idn.title} · ${plan} · ${kindLabel} ${formatDateTime(when)}`,
+        )}"><span class="cal-kind">${kindLabel}</span><span class="badge plan ${planBadgeClass(planRaw)}">${escapeHtml(plan)}</span>${escapeHtml(idn.title)}</a>`;
       })
       .join('');
     const cls = `cal-cell${key === todayKey ? ' cal-cell--today' : ''}${key < todayKey ? ' cal-cell--past' : ''}`;
@@ -1150,7 +1167,7 @@ function renderCalendar() {
     );
   }
   els.calTitle.textContent = `${y} 年 ${m + 1} 月`;
-  els.calHint.textContent = `本月 ${monthCount} 个账号到期 / 额度重置；红 = 3 天内，橙 = 7 天内${
+  els.calHint.textContent = `本月 ${endCount} 个到期、${startCount} 个开始（当前订阅周期起点）；到期红 = 3 天内，橙 = 7 天内，绿 = 开始${
     unknown ? `；另有 ${unknown} 个账号暂无到期日` : ''
   }。`;
   els.calGrid.innerHTML = weekdays + cells.join('');
