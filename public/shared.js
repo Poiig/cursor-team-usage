@@ -293,6 +293,19 @@ export function daysUntil(iso) {
   return Math.max(1, Math.ceil(ms / 86400000));
 }
 
+/** 看板提前 7 天开始续票；剩余不足 3 天仍没换掉，说明续不上，要提醒重新 OAuth 登录。 */
+export const TOKEN_EXPIRY_WARN_DAYS = 3;
+
+/**
+ * 登录票据（会话 JWT）已过期或将在提醒窗口内过期。
+ * @param {{ tokenExpiresAt?: string | null } | null | undefined} member
+ * @param {number} [nowMs]
+ */
+export function isTokenExpiringSoon(member, nowMs = Date.now()) {
+  const t = Date.parse(String(member?.tokenExpiresAt || ''));
+  return Number.isFinite(t) && t - nowMs <= TOKEN_EXPIRY_WARN_DAYS * 86400000;
+}
+
 /**
  * 统计本地日历 [startMs, endMs] 闭区间内的工作日（周一至周五）。
  * @param {number} startMs

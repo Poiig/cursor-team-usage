@@ -89,82 +89,6 @@ export function caughtHttpStatus(e) {
   return status;
 }
 
-/**
- * 上报是否允许写入号池（覆写/新建 Token）。
- * - 同票：明确吊销则拒；网络未知只续席位、不换票。
- * - 换票/新号：必须探活成功；未知也不许覆写（避免吊销票盖掉好票）。
- * @param {{ hasExisting: boolean, sameCookie: boolean, knownDead: boolean, probe: boolean | null }} input
- * @returns {'same-dead' | 'unauth' | 'unverified' | null}
- */
-export function uselessReportReason({ hasExisting, sameCookie, knownDead, probe }) {
-  if (hasExisting && sameCookie && knownDead) return 'same-dead';
-  if (hasExisting && sameCookie) {
-    if (probe === false) return 'unauth';
-    return null;
-  }
-  if (probe === true) return null;
-  if (probe === false) return 'unauth';
-  return 'unverified';
-}
-
-/** 探活结果文案，写入应用日志。 */
-export function probeResultLabel(probe) {
-  if (probe === true) return '有效';
-  if (probe === false) return '失效';
-  return '未知';
-}
-
-/**
- * 上报前向用量接口确认会话。true=可用，false=未认证或空响应，null=网络未知。
- * 不用 /api/auth/me：吊销 Token 那里返回 204 空体，会被当成已登录。
- * 网络/5xx 与 fetchJson 同口径重试（最多 3 次）；401/403/空体立即判定失效不重试。
- * @param {string} cookieValue
- * @returns {Promise<boolean | null>}
- */
-export async function probeCursorSessionAuth(cookieValue) {
-  const session = sessionFromCookie(cookieValue);
-  if (!session) return false;
-  const url = 'https://cursor.com/api/usage-summary';
-  const maxRetries = 2;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const res = await fetch(url, {
-        method: 'GET',
-        headers: {
-          ...BROWSER_HEADERS,
-          Cookie: `WorkosCursorSessionToken=${session.cookieValue}`,
-        },
-        // 后续尝试略放宽，给偶发慢连留时间
-        signal: AbortSignal.timeout(attempt === 0 ? 12000 : 18000),
-      });
-      if (res.status === 401 || res.status === 403 || res.status === 204) return false;
-      if (!res.ok) {
-        const retryable = res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500;
-        if (retryable && attempt < maxRetries) {
-          await sleep(retryDelayMs({ status: res.status }, attempt));
-          continue;
-        }
-        return null;
-      }
-      const text = await res.text();
-      if (!text.trim()) return false;
-      let data;
-      try {
-        data = JSON.parse(text);
-      } catch {
-        return false;
-      }
-      if (!data || typeof data !== 'object') return false;
-      if (data.membershipType || data.billingCycleStart || data.individualUsage) return true;
-      return false;
-    } catch (error) {
-      if (isCursorAuthFailure(error)) return false;
-      if (attempt >= maxRetries || !isTransientCursorError(error)) return null;
-      await sleep(retryDelayMs(error, attempt));
-    }
-  }
-}
-
 /** 网络抖动、限流和服务端错误可重试；401/403 没有刷新 Token 时重试无意义。 */
 function isRetryableError(error) {
   return isTransientCursorError(error);
@@ -558,12 +482,12 @@ export async function refreshCursorAccessToken(refreshToken) {
 }
 
 /**
- * 已过期或进入临期窗口时换票并拼回 cookie；无需换或失败时返回 null。
- * 提前续票失败且 JWT 未过期时进入冷却，保留旧票（对齐 OpenUsage early renewal hold）。
- * 短票必须带库存 refresh，不能拿 access JWT 去换。
+ * 已过期或进入临期窗口时换票并拼回 cookie；无需换或冷却中返回 null。
+ * 提前续票失败且 JWT 未过期时进入冷却，保留旧票（对齐 OpenUsage early renewal hold）；
+ * 非强制续票失败返回 { error } 供调用方落日志，强制续票失败直接抛出。
  * @param {string} cookieValue
  * @param {{ force?: boolean, leadMs?: number, refreshToken?: string | null }} [opts]
- * @returns {Promise<null | { cookieValue: string, refreshToken: string }>}
+ * @returns {Promise<null | { cookieValue: string, refreshToken: string } | { error: Error }>}
  */
 export async function renewCookieIfNeeded(cookieValue, opts = {}) {
   const session = sessionFromCookie(cookieValue);
@@ -583,6 +507,10 @@ export async function renewCookieIfNeeded(cookieValue, opts = {}) {
   }
   try {
     const refreshWith = String(opts.refreshToken || jwt).trim() || jwt;
+    // session_rt_ 绑定登录那台机器的 DPoP 私钥，看板换票必定 invalid_dpop_proof
+    if (isDeviceBoundRefreshToken(refreshWith)) {
+      throw new Error('设备绑定票据（session_rt_）看板无法续期，请用 OAuth 重新登录');
+    }
     const tokens = await refreshCursorAccessToken(refreshWith);
     const newPayload = decodeJwtPayload(tokens.accessToken);
     const userId = newPayload?.sub
@@ -596,10 +524,20 @@ export async function renewCookieIfNeeded(cookieValue, opts = {}) {
   } catch (error) {
     if (opts.force) throw error;
     if (Number.isFinite(expMs) && expMs > Date.now()) {
-      earlyRenewHoldUntil.set(session.userId, Date.now() + EARLY_RENEW_HOLD_MS);
+      // 设备绑定票据重试必败，冷却拉到 6 小时，免得每 15 分钟记一条续票失败
+      const holdMs = isDeviceBoundRefreshToken(opts.refreshToken) ? 6 * 3600_000 : EARLY_RENEW_HOLD_MS;
+      earlyRenewHoldUntil.set(session.userId, Date.now() + holdMs);
     }
-    return null;
+    return { error: error instanceof Error ? error : new Error(String(error)) };
   }
+}
+
+/**
+ * 新版 Cursor IDE 登录发的 refresh：只有持有本机 DPoP 私钥的 IDE 能换票，不能入池外借。
+ * @param {unknown} refreshToken
+ */
+export function isDeviceBoundRefreshToken(refreshToken) {
+  return String(refreshToken || '').startsWith('session_rt_');
 }
 
 /** 毫秒时间戳 → ISO；非法则 null。 */

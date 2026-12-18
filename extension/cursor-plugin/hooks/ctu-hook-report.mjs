@@ -1002,7 +1002,6 @@ async function main() {
   }
 
   const rawToken = await readAuthValue(dbPath, 'cursorAuth/accessToken');
-  const rawRefresh = await readAuthValue(dbPath, 'cursorAuth/refreshToken');
   const email = (await readAuthValue(dbPath, 'cursorAuth/cachedEmail')) || hook?.user_email || '';
   const membershipId = (await readAuthValue(dbPath, 'cursorAuth/stripeMembershipAuthId')) || '';
   if (!rawToken) {
@@ -1026,12 +1025,6 @@ async function main() {
     return;
   }
   const userId = userIdFromSub(sub);
-  const sessionToken = `${userId}%3A%3A${token}`;
-  const refreshUnwrapped = unwrapCursorAuthToken(rawRefresh) || rawRefresh || '';
-  const refreshToken =
-    refreshUnwrapped && !String(refreshUnwrapped).startsWith(SAFE_PREFIX)
-      ? String(refreshUnwrapped)
-      : token;
   const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
 
   const { ok, status, data } = await postJson(
@@ -1041,9 +1034,8 @@ async function main() {
       'X-Access-Key': String(build.accessKey),
     },
     {
-      sessionToken,
-      refreshToken,
-      displayName: os.hostname(),
+      // 只报 userId 认人，Token 不出本机
+      userId,
       email: email || undefined,
       hostname: os.hostname(),
       operatorUsername: build.operatorUsername,

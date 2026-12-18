@@ -7,9 +7,7 @@ import pg from 'pg';
 import { maskToken, sessionFromCookie, tokenExpiresAtIso } from './auth.js';
 import { getDatabaseUrl } from './config.js';
 import {
-  isManualMemberSource,
   MEMBER_SOURCE_MANUAL,
-  MEMBER_SOURCE_REPORT,
   normalizeMemberSource,
   normalizeRefreshToken,
   pulledColumnsFromSnapshot,
@@ -621,108 +619,6 @@ export async function updateMember(id, patch) {
   }
   const next = await getMemberInternal(id);
   return toPublicMember(/** @type {Member} */ (next));
-}
-
-/**
- * @param {{ displayName?: string, sessionToken: string, email?: string, hostname?: string, refreshToken?: string | null }} input
- */
-export async function upsertMemberBySession(input) {
-  const session = sessionFromCookie(input.sessionToken);
-  if (!session) throw new Error('会话 Token 无效');
-
-  const now = new Date().toISOString();
-  const existing = await db().query('SELECT id FROM members WHERE user_id = $1', [session.userId]);
-  const fallbackName =
-    String(input.displayName || '').trim() ||
-    String(input.email || '').trim() ||
-    session.userId;
-  const hostname = input.hostname != null ? String(input.hostname).trim() || null : null;
-  const tokenExpiresAt = tokenExpiresAtFromCookie(session.cookieValue);
-
-  if (existing.rowCount) {
-    const id = existing.rows[0].id;
-    const before = await getMemberInternal(id);
-    // 人工录入号也续 Token（用户侧 Cursor 会换新 JWT）；显示名/主机名/来源不改
-    const email = input.email ? String(input.email).trim() : null;
-    const cookieChanged = Boolean(before?.cookieValue && before.cookieValue !== session.cookieValue);
-    const refreshToken = resolveStoredRefreshToken(input.refreshToken, {
-      cookieChanged,
-      previous: before?.refreshToken,
-    });
-    // 换 Token 前留下旧会话，刷新仍鉴权失败时能回滚；同一份 Token 不覆盖上一份备份
-    await db().query(
-      `UPDATE members SET
-        prev_cookie_value = CASE WHEN cookie_value IS DISTINCT FROM $1 THEN cookie_value ELSE prev_cookie_value END,
-        prev_email = CASE WHEN cookie_value IS DISTINCT FROM $1 THEN email ELSE prev_email END,
-        prev_refresh_token = CASE WHEN cookie_value IS DISTINCT FROM $1 THEN refresh_token ELSE prev_refresh_token END,
-        cookie_value=$1,
-        refresh_token=$2,
-        token_expires_at=$3,
-        email=COALESCE($4, email),
-        updated_at=$5
-       WHERE id=$6`,
-      [session.cookieValue, refreshToken, tokenExpiresAt, email, now, id],
-    );
-    const member = await getMemberInternal(id);
-    return {
-      member: toPublicMember(/** @type {Member} */ (member)),
-      created: false,
-      tokenUpdated: true,
-      manualProtected: isManualMemberSource(before?.source),
-    };
-  }
-
-  const id = randomUUID();
-  await db().query(
-    `INSERT INTO members
-      (id, display_name, cookie_value, refresh_token, user_id, email, hostname, source, token_expires_at,
-       created_at, updated_at, last_snapshot, last_error, last_synced_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,NULL,NULL,NULL)`,
-    [
-      id,
-      fallbackName,
-      session.cookieValue,
-      normalizeRefreshToken(input.refreshToken),
-      session.userId,
-      input.email ? String(input.email).trim() : null,
-      hostname,
-      MEMBER_SOURCE_REPORT,
-      tokenExpiresAt,
-      now,
-    ],
-  );
-  const member = await getMemberInternal(id);
-  return {
-    member: toPublicMember(/** @type {Member} */ (member)),
-    created: true,
-    tokenUpdated: true,
-    manualProtected: false,
-  };
-}
-
-/**
- * 上报换上来的 Token 刷新仍被拒绝时，还原上一份会话。只回滚一级，避免坏 Token 再被换回来。
- * @param {string} id
- * @returns {Promise<Member | null>}
- */
-export async function rollbackMemberSession(id) {
-  const before = await getMemberInternal(id);
-  if (!before?.prevCookieValue) return null;
-  const now = new Date().toISOString();
-  await db().query(
-    `UPDATE members SET
-      cookie_value = prev_cookie_value,
-      refresh_token = prev_refresh_token,
-      token_expires_at = $2,
-      email = prev_email,
-      prev_cookie_value = NULL,
-      prev_email = NULL,
-      prev_refresh_token = NULL,
-      updated_at = $3
-     WHERE id = $1 AND prev_cookie_value IS NOT NULL`,
-    [id, tokenExpiresAtFromCookie(before.prevCookieValue), now],
-  );
-  return getMemberInternal(id);
 }
 
 /** @param {string} id */

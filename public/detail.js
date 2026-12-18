@@ -27,6 +27,7 @@ import {
   planBadgeClass,
   resolveSpendRow,
   setBusy,
+  TOKEN_EXPIRY_WARN_DAYS,
 } from './shared.js';
 
 const params = new URLSearchParams(location.search);
@@ -360,7 +361,7 @@ function chipClassForTokenExp(iso) {
   const days = daysUntil(iso);
   if (days == null) return 'neutral';
   if (days <= 0) return 'danger';
-  if (days <= 2) return 'warn';
+  if (days <= TOKEN_EXPIRY_WARN_DAYS) return 'warn';
   return 'neutral';
 }
 

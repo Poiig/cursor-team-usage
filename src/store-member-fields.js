@@ -6,9 +6,9 @@ import { tokenExpiresAtIso } from './auth.js';
 
 const SAFE_STORAGE_PREFIX = 'cursor-safe-storage:';
 
-/** 人工录入（网页添加 / 粘贴 / 邮箱 / 本机导入）优先于插件上报。 */
+/** 看板 OAuth 入池的账号。 */
 export const MEMBER_SOURCE_MANUAL = 'manual';
-/** 插件首次上报建号；同账号后续上报可轮换 Token。 */
+/** 旧版插件上报建的号；现在上报既不建号也不换票，只留作历史数据的来源标记。 */
 export const MEMBER_SOURCE_REPORT = 'report';
 
 /**

@@ -74,6 +74,17 @@ export function sessionFromCookie(cookieValue) {
 }
 
 /**
+ * 插件上报只用来认人：新插件带 userId；旧插件仍带 sessionToken 时只取其中 userId，Token 本身不入库。
+ * @param {{ userId?: unknown, sessionToken?: unknown } | null | undefined} body
+ * @returns {string}
+ */
+export function reportedUserId(body) {
+  const direct = String(body?.userId || '').trim();
+  if (direct) return direct;
+  return sessionFromCookie(String(body?.sessionToken || ''))?.userId || '';
+}
+
+/**
  * 对外展示时遮蔽 token，避免完整会话凭证进前端。
  * @param {string} cookieValue
  */

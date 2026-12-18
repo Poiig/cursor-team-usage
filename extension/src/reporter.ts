@@ -159,7 +159,7 @@ export type ReportSessionResult = {
 
 /**
  * 调用看板 /api/agent/report；clientStartedAt 供服务端丢弃「切换前开读」的席位覆盖。
- * 业务拒收（如 TOKEN_REJECTED）不抛错；仅通信失败 / 5xx 抛错。
+ * 业务拒收（如 MEMBER_NOT_IN_POOL 未入池）不抛错；仅通信失败 / 5xx 抛错。
  */
 export async function reportSession(
   config: ReporterConfig,
@@ -180,11 +180,9 @@ export async function reportSession(
         'Content-Type': 'application/json',
         'X-Access-Key': config.accessKey,
       },
+      // 只报 userId 认人；本机 Token 多为设备绑定，交给看板既续不了期还会覆盖 OAuth 席位
       body: JSON.stringify({
-        sessionToken: session.cookieValue,
-        refreshToken: session.refreshToken || undefined,
-        // 仅新建账号时服务端采用显示名；已有账号不会被覆盖
-        displayName: config.displayName || host || session.email || session.userId,
+        userId: session.userId,
         email: session.email,
         hostname: host,
         operatorUsername: config.operatorUsername,

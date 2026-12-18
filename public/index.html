@@ -66,6 +66,9 @@
               <button type="button" class="filter-tab" data-status="error">
                 异常 <span class="filter-count" data-count="error">0</span>
               </button>
+              <button type="button" class="filter-tab" data-status="token" title="登录票据 3 天内过期或已过期，需重新 OAuth 登录">
+                票据 <span class="filter-count" data-count="token">0</span>
+              </button>
             </div>
             <input type="search" id="searchInput" placeholder="搜索账号名称 / 邮箱…" />
             <select id="sortBy" aria-label="排序">
@@ -221,6 +224,7 @@
             <button type="button" class="logs-nav-item admin-only hidden" data-log="reports">上报</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="upgrades">插件升级</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="refreshes">刷新用量</button>
+            <button type="button" class="logs-nav-item admin-only hidden" data-log="accounts">添加账号 / 续票</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="logins">登录</button>
           </nav>
           <div class="logs-main">
@@ -299,6 +303,14 @@
                 <table class="rank-table">
                   <thead><tr><th>时间</th><th>类型</th><th>账号</th><th>更新内容</th><th>来源 / 触发</th><th>结果</th></tr></thead>
                   <tbody id="refreshLogBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="logs-pane hidden" data-log-pane="accounts">
+              <div class="rank-table-wrap logs-table-wrap">
+                <table class="rank-table">
+                  <thead><tr><th>时间</th><th>类型</th><th>账号</th><th>票据</th><th>操作者 / 触发</th><th>结果</th></tr></thead>
+                  <tbody id="accountLogBody"></tbody>
                 </table>
               </div>
             </div>
@@ -495,10 +507,6 @@
           <h3 id="dialogTitle">添加账号</h3>
           <button type="button" class="icon-close" id="btnDialogClose" aria-label="关闭">×</button>
         </header>
-        <div class="filter-tabs member-method-tabs" id="memberMethodTabs" role="tablist">
-          <button type="button" class="filter-tab active" data-method="local">本机导入</button>
-          <button type="button" class="filter-tab" data-method="oauth">OAuth 登录</button>
-        </div>
         <label>
           显示名
           <input id="fieldDisplayName" maxlength="64" placeholder="例如：小王（可留空，默认用邮箱）" autocomplete="off" />
@@ -508,22 +516,14 @@
           <span class="switch-track" aria-hidden="true"></span>
           <span class="switch-label">账号白名单（禁推送 / 禁切换）</span>
         </label>
-        <div id="memberMethodLocal">
-          <p class="hint" id="localSessionHint">正在检测本机 Cursor 登录态…</p>
-          <p class="hint">
-            读取本机 Cursor 的 <code>state.vscdb</code> 登录态；过期或临期会自动换票后再入池。
-          </p>
-        </div>
-        <div id="memberMethodOauth" class="hidden">
-          <p class="hint" id="oauthLoginHint">
-            将打开 Cursor 登录页；在浏览器完成登录后，看板会自动入池（约 5 分钟内有效）。
-          </p>
-        </div>
+        <p class="hint" id="oauthLoginHint">
+          将打开 Cursor 登录页；在浏览器完成登录后，看板会自动入池（约 5 分钟内有效）。
+        </p>
         <footer class="sheet-footer">
           <button type="button" class="btn hidden" id="btnSaveDisplayNameOnly">保存设置</button>
           <div class="sheet-footer-right">
             <button type="button" class="btn" id="btnDialogCancel">取消</button>
-            <button type="button" class="btn primary" id="btnSaveMember">导入并同步</button>
+            <button type="button" class="btn primary" id="btnSaveMember">打开浏览器登录</button>
           </div>
         </footer>
       </div>

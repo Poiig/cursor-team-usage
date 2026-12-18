@@ -1256,45 +1256,41 @@ test('isTransientCursorError 识别连接超时，排除会话失效', () => {
   );
 });
 
-test('uselessReportReason 换 Token 必须探活成功', async () => {
-  const { uselessReportReason } = await import('../src/cursor-api.js');
-  assert.equal(
-    uselessReportReason({ hasExisting: true, sameCookie: true, knownDead: true, probe: null }),
-    'same-dead',
-  );
-  assert.equal(
-    uselessReportReason({ hasExisting: true, sameCookie: true, knownDead: false, probe: null }),
-    null,
-  );
-  // logout 同 Cookie 探活失效：拒收，避免 refresh 标异常
-  assert.equal(
-    uselessReportReason({ hasExisting: true, sameCookie: true, knownDead: false, probe: false }),
-    'unauth',
-  );
-  assert.equal(
-    uselessReportReason({ hasExisting: true, sameCookie: false, knownDead: false, probe: false }),
-    'unauth',
-  );
-  assert.equal(
-    uselessReportReason({ hasExisting: false, sameCookie: false, knownDead: false, probe: false }),
-    'unauth',
-  );
-  assert.equal(
-    uselessReportReason({ hasExisting: true, sameCookie: false, knownDead: false, probe: null }),
-    'unverified',
-  );
-  assert.equal(
-    uselessReportReason({ hasExisting: false, sameCookie: false, knownDead: false, probe: null }),
-    'unverified',
-  );
-  assert.equal(
-    uselessReportReason({ hasExisting: true, sameCookie: false, knownDead: false, probe: true }),
-    null,
-  );
-  const { probeResultLabel } = await import('../src/cursor-api.js');
-  assert.equal(probeResultLabel(true), '有效');
-  assert.equal(probeResultLabel(false), '失效');
-  assert.equal(probeResultLabel(null), '未知');
+test('插件上报只认 userId，设备绑定票据看板不续期', async () => {
+  const { reportedUserId } = await import('../src/auth.js');
+  const { isDeviceBoundRefreshToken, renewCookieIfNeeded } = await import('../src/cursor-api.js');
+  assert.equal(reportedUserId({ userId: ' user_a ' }), 'user_a');
+  // 旧插件仍带 sessionToken：只取 userId 认人
+  assert.equal(reportedUserId({ sessionToken: buildCookieValue('user_old', 'h.p.s') }), 'user_old');
+  assert.equal(reportedUserId({}), '');
+
+  assert.equal(isDeviceBoundRefreshToken('session_rt_abc'), true);
+  assert.equal(isDeviceBoundRefreshToken('h.p.s'), false);
+  assert.equal(isDeviceBoundRefreshToken(null), false);
+
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const jwt =
+    'h.' + Buffer.from(JSON.stringify({ sub: 'auth0|user_rt', exp })).toString('base64url') + '.s';
+  const cookie = buildCookieValue('user_rt', jwt);
+  const realFetch = globalThis.fetch;
+  let fetched = 0;
+  globalThis.fetch = async () => {
+    fetched += 1;
+    throw new Error('不应请求 Cursor');
+  };
+  try {
+    const soft = await renewCookieIfNeeded(cookie, { refreshToken: 'session_rt_x' });
+    assert.match(soft.error.message, /设备绑定/);
+    // 冷却中不再重试
+    assert.equal(await renewCookieIfNeeded(cookie, { refreshToken: 'session_rt_x' }), null);
+    await assert.rejects(
+      renewCookieIfNeeded(cookie, { refreshToken: 'session_rt_x', force: true }),
+      /设备绑定/,
+    );
+    assert.equal(fetched, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test('caughtHttpStatus 不把 Cursor 401 当成看板未登录', async () => {
@@ -1315,60 +1311,11 @@ test('caughtHttpStatus 不把 Cursor 401 当成看板未登录', async () => {
   assert.equal(isNewerVersion('0.2.24', '0.2.24'), false);
 });
 
-test('isCursorAuthFailure / probeCursorSessionAuth 区分吊销与网络抖动', async () => {
-  const { isCursorAuthFailure, probeCursorSessionAuth } = await import('../src/cursor-api.js');
+test('isCursorAuthFailure 区分吊销与网络抖动', async () => {
+  const { isCursorAuthFailure } = await import('../src/cursor-api.js');
   assert.equal(isCursorAuthFailure({ status: 401, message: 'x' }), true);
   assert.equal(isCursorAuthFailure({ message: '会话鉴权失效：用量摘要返回未认证' }), true);
   assert.equal(isCursorAuthFailure({ status: 500, message: 'boom' }), false);
-
-  const realFetch = globalThis.fetch;
-  const cookie = buildCookieValue('user_probe', 'h.eyJzdWIiOiJhdXRoMHx1c2VyX3Byb2JlIn0.s');
-  try {
-    globalThis.fetch = async () => {
-      const err = new Error('not_authenticated (HTTP 401): https://cursor.com/api/auth/me');
-      err.status = 401;
-      throw err;
-    };
-    assert.equal(await probeCursorSessionAuth(cookie), false);
-
-    // 连续网络失败 → 重试耗尽仍未知
-    let resetCalls = 0;
-    globalThis.fetch = async () => {
-      resetCalls += 1;
-      throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
-    };
-    assert.equal(await probeCursorSessionAuth(cookie), null);
-    assert.equal(resetCalls, 3);
-
-    // 前两次超时，第三次成功
-    let flaky = 0;
-    globalThis.fetch = async () => {
-      flaky += 1;
-      if (flaky < 3) {
-        const err = new Error('The operation was aborted due to timeout');
-        err.name = 'TimeoutError';
-        err.code = 'UND_ERR_CONNECT_TIMEOUT';
-        throw err;
-      }
-      return new Response(JSON.stringify({ membershipType: 'pro', billingCycleStart: '2026-10-01' }), {
-        status: 200,
-      });
-    };
-    assert.equal(await probeCursorSessionAuth(cookie), true);
-    assert.equal(flaky, 3);
-
-    globalThis.fetch = async () => new Response(null, { status: 204 });
-    assert.equal(await probeCursorSessionAuth(cookie), false);
-    globalThis.fetch = async () => new Response('', { status: 200 });
-    assert.equal(await probeCursorSessionAuth(cookie), false);
-    globalThis.fetch = async () =>
-      new Response(JSON.stringify({ membershipType: 'pro', billingCycleStart: '2026-10-01' }), {
-        status: 200,
-      });
-    assert.equal(await probeCursorSessionAuth(cookie), true);
-  } finally {
-    globalThis.fetch = realFetch;
-  }
 });
 
 test('短暂同步失败有旧快照时不写 lastError，会话错误仍落红条', async () => {
@@ -3130,6 +3077,22 @@ test('wecom expiring notify: filter and body', async () => {
   assert.match(built.text, /http:\/\/192\.168\.1\.1:3780/);
   assert.match(built.text, /Cursor Team Usage/);
   assert.match(built.text, /切换后按需使用额度和模型。/);
+  assert.equal(built.tokenCount, 0);
+  assert.doesNotMatch(built.text, /登录票据/);
+
+  const tokenBuilt = buildExpiringNotifyText({
+    members: [
+      { id: 't1', tokenExpiresAt: new Date(now + 86400000).toISOString() },
+      { id: 't2', tokenExpiresAt: new Date(now - 1000).toISOString() },
+      { id: 't3', tokenExpiresAt: new Date(now + 10 * 86400000).toISOString() },
+      { id: 't4', skipExpiring: true, tokenExpiresAt: new Date(now).toISOString() },
+      { id: 't5' },
+    ],
+    nowMs: now,
+  });
+  assert.equal(tokenBuilt.count, 0);
+  assert.equal(tokenBuilt.tokenCount, 2);
+  assert.match(tokenBuilt.text, /另有 2 个账号登录票据 3 天内过期或已过期/);
 
   const delay = msUntilNextLocalTime(9, 30, Date.parse('2026-10-14T08:00:00'));
   assert.ok(delay > 0 && delay < 2 * 3600 * 1000);
@@ -3655,64 +3618,6 @@ test('上个账单周期：拉全后落库，同周期再进不请求 Cursor；�
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
-
-test('换 Token 留下上一份会话，回滚只还原一级', async () => {
-  const { mkdtemp, rm } = await import('node:fs/promises');
-  const { tmpdir } = await import('node:os');
-  const pathMod = await import('node:path');
-  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-rb-'));
-  const prevDriver = process.env.STORE_DRIVER;
-  const prevSqlite = process.env.SQLITE_PATH;
-  process.env.STORE_DRIVER = 'sqlite';
-  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
-  try {
-    await loadAppConfig();
-    const store = await import('../src/store-sqlite.js');
-    await store.close().catch(() => {});
-    await store.init();
-    const userId = 'user_rb';
-    const jwt = (sig) =>
-      'h.' + Buffer.from(JSON.stringify({ sub: `auth0|${userId}` })).toString('base64url') + '.' + sig;
-    const first = buildCookieValue(userId, jwt('a'));
-    const second = buildCookieValue(userId, jwt('b'));
-    const added = await store.addMember({ displayName: '回滚', sessionToken: first });
-    await store.upsertMemberBySession({
-      sessionToken: first,
-      email: 'good@example.com',
-      refreshToken: 'refresh-good',
-    });
-    await store.upsertMemberBySession({
-      sessionToken: second,
-      email: 'bad@example.com',
-      refreshToken: 'refresh-bad',
-    });
-    const mid = await store.getMemberInternal(added.id);
-    assert.equal(mid.cookieValue, second);
-    assert.equal(mid.refreshToken, 'refresh-bad');
-    assert.equal(mid.email, 'bad@example.com');
-    assert.equal(mid.prevCookieValue, first);
-    assert.equal(mid.prevRefreshToken, 'refresh-good');
-    assert.equal(mid.prevEmail, 'good@example.com');
-    assert.equal(store.toPublicMember(mid).prevCookieValue, undefined);
-    assert.equal(store.toPublicMember(mid).refreshToken, undefined);
-
-    const restored = await store.rollbackMemberSession(added.id);
-    assert.equal(restored.cookieValue, first);
-    assert.equal(restored.refreshToken, 'refresh-good');
-    assert.equal(restored.email, 'good@example.com');
-    assert.equal(restored.prevCookieValue, null);
-    assert.equal(await store.rollbackMemberSession(added.id), null);
-  } finally {
-    const store = await import('../src/store-sqlite.js');
-    await store.close().catch(() => {});
-    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
-    else process.env.STORE_DRIVER = prevDriver;
-    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
-    else process.env.SQLITE_PATH = prevSqlite;
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
-});
-
 
 test('详情双槽：缺 closed 时用 prevCycleSummary / 推算上个窗补 previous', async () => {
   const { resolveDetailBillingCycles, viewRowFromPrevSummary } = await import(

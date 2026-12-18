@@ -3,7 +3,7 @@
  * 配置 NOTIFY_CHANNEL + NOTIFY_BOT_ID；定时推送临期且额度充足、可切换的账号。
  */
 
-import { computeUsagePace } from '../public/shared.js';
+import { computeUsagePace, isTokenExpiringSoon, TOKEN_EXPIRY_WARN_DAYS } from '../public/shared.js';
 import { enrichMembersWithPresence } from './account-presence.js';
 import { isExpiringMember, switchBlockReason, usageTotalPercentOf } from './account-switch.js';
 import { getNotifyConfig, isWeeklyUsageSnapshot } from './config.js';
@@ -150,10 +150,20 @@ export function buildExpiringNotifyText(input) {
       lines.push(`…另有 ${candidates.length - 15} 个账号，详见看板`);
     }
   }
+  // 白名单账号约定禁推送，票据提醒同样跳过
+  const tokenCount = (input.members || []).filter(
+    (m) => !m?.skipExpiring && isTokenExpiringSoon(m, nowMs),
+  ).length;
+  if (tokenCount) {
+    lines.push('');
+    lines.push(
+      `另有 ${tokenCount} 个账号登录票据 ${TOKEN_EXPIRY_WARN_DAYS} 天内过期或已过期，请管理员在看板「更新账号」重新 OAuth 登录。`,
+    );
+  }
   lines.push('');
   lines.push(panelUrl ? `看板：${panelUrl}` : '看板：未配置 PUBLIC_BASE_URL');
   lines.push('切换后按需使用额度和模型。');
-  return { text: lines.join('\n'), count: candidates.length, members: candidates };
+  return { text: lines.join('\n'), count: candidates.length, tokenCount, members: candidates };
 }
 
 /**
@@ -214,14 +224,15 @@ export async function runExpiringNotify(opts = {}) {
     .trim()
     .replace(/\/+$/, '');
   const built = buildExpiringNotifyText({ members, panelUrl });
-  if (!opts.force && built.count === 0) {
-    await writeAppLog('企微推送', { 结果: '跳过', 原因: '无临期可切换账号' });
+  if (!opts.force && built.count === 0 && built.tokenCount === 0) {
+    await writeAppLog('企微推送', { 结果: '跳过', 原因: '无临期可切换账号且票据正常' });
     return { ok: true, skipped: true, count: 0, text: built.text };
   }
   await sendNotify({ channel: cfg.channel, botId: cfg.botId, text: built.text });
   await writeAppLog('企微推送', {
     结果: '成功',
     账号数: built.count,
+    票据临期: built.tokenCount || undefined,
     强制: Boolean(opts.force) || undefined,
   });
   return { ok: true, skipped: false, count: built.count, text: built.text };

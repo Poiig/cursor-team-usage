@@ -20,8 +20,10 @@ import {
   formatSpendPart,
   formatTokens,
   isFreePlan,
+  isTokenExpiringSoon,
   loadSettings,
   money,
+  TOKEN_EXPIRY_WARN_DAYS,
   todayUsagePercent,
   formatOperatorLabel,
   planBadgeClass,
@@ -62,10 +64,6 @@ const els = {
   displayName: document.getElementById('fieldDisplayName'),
   skipExpiring: document.getElementById('fieldSkipExpiring'),
   skipExpiringRow: document.getElementById('memberSkipExpiringRow'),
-  memberMethodTabs: document.getElementById('memberMethodTabs'),
-  memberMethodLocal: document.getElementById('memberMethodLocal'),
-  memberMethodOauth: document.getElementById('memberMethodOauth'),
-  localSessionHint: document.getElementById('localSessionHint'),
   oauthLoginHint: document.getElementById('oauthLoginHint'),
   dialogTitle: document.getElementById('dialogTitle'),
   toast: document.getElementById('toast'),
@@ -128,6 +126,7 @@ const els = {
   upgradeLogBody: document.getElementById('upgradeLogBody'),
   loginLogBody: document.getElementById('loginLogBody'),
   refreshLogBody: document.getElementById('refreshLogBody'),
+  accountLogBody: document.getElementById('accountLogBody'),
   btnRefreshLogs: document.getElementById('btnRefreshLogs'),
   btnRefreshReports: document.getElementById('btnRefreshReports'),
   chartTeamUsage: document.getElementById('chartTeamUsage'),
@@ -201,7 +200,7 @@ let currentUser = null;
 let switchLogsCache = [];
 /** @type {object[]} */
 let usersCache = [];
-/** @type {'switches' | 'reports' | 'refreshes' | 'logins'} */
+/** @type {'switches' | 'reports' | 'upgrades' | 'refreshes' | 'accounts' | 'logins'} */
 let activeLogKind = 'switches';
 let recommendedSwitchId = null;
 let currentCursorMemberId = null;
@@ -540,7 +539,7 @@ function chipClassForTokenExp(iso) {
   const days = daysUntil(iso);
   if (days == null) return 'neutral';
   if (days <= 0) return 'danger';
-  if (days <= 2) return 'warn';
+  if (days <= TOKEN_EXPIRY_WARN_DAYS) return 'warn';
   return 'neutral';
 }
 
@@ -563,13 +562,17 @@ function metaChips(member) {
       : `<span class="chip ${chipClassForDays(resetDays)}" title="额度有效期 / 重置时间">${
           resetDays != null ? `${resetDays}天 · ` : ''
         }${escapeHtml(resetText)}</span>`;
+  const tokenDays = daysUntil(member.tokenExpiresAt);
+  const tokenSoon = isTokenExpiringSoon(member);
   const tokenChip =
     tokenExpText == null
       ? ''
-      : `<span class="chip ${chipClassForTokenExp(member.tokenExpiresAt)}" title="会话 Token 有效至">Token ${escapeHtml(tokenExpText)}</span>`;
+      : `<span class="chip ${chipClassForTokenExp(member.tokenExpiresAt)}" title="${
+          tokenSoon ? '登录票据即将过期或已过期，请用「更新账号」重新 OAuth 登录' : '会话 Token 有效至'
+        }">Token ${tokenSoon ? (tokenDays ? `${tokenDays}天后过期 · ` : '已过期 · ') : ''}${escapeHtml(tokenExpText)}</span>`;
   const sourceChip =
     member.source === 'manual'
-      ? '<span class="chip neutral" title="本机导入 / OAuth 登录入池；仅改显示名不会标人工">人工</span>'
+      ? '<span class="chip neutral" title="看板 OAuth 登录入池；仅改显示名不会标人工">人工</span>'
       : '';
   const skipExpiringChip = member.skipExpiring
     ? '<span class="chip neutral" title="不参与临期筛选、企微推送与席位第二档；禁止切换">白名单</span>'
@@ -801,6 +804,7 @@ function renderSummary(summary) {
   const speedingCount = membersCache.filter(isSpeedingMember).length;
   const expiringCount = membersCache.filter(isExpiringMember).length;
   const badCount = membersCache.filter(isAbnormalMember).length;
+  const tokenCount = membersCache.filter((m) => isTokenExpiringSoon(m)).length;
   els.summary.innerHTML = `
     <button type="button" class="stat stat-click" id="btnFilterAll" title="查看全部账号">
       <p class="label">账号</p>
@@ -831,6 +835,11 @@ function renderSummary(summary) {
       <p class="value ${badCount > 0 ? 'danger' : ''}">${badCount}</p>
       <p class="note">Token / Free / 额满</p>
     </button>
+    <button type="button" class="stat stat-click" id="btnFilterToken" title="只看登录票据 ${TOKEN_EXPIRY_WARN_DAYS} 天内过期或已过期的账号">
+      <p class="label">票据</p>
+      <p class="value ${tokenCount > 0 ? 'danger' : ''}">${tokenCount}</p>
+      <p class="note">≤${TOKEN_EXPIRY_WARN_DAYS} 天过期 · 需重登</p>
+    </button>
   `;
   document.getElementById('btnFilterAll')?.addEventListener('click', () => setAccountStatusFilter('all'));
   document.getElementById('btnTodayUsage')?.addEventListener('click', openTodayRank);
@@ -842,6 +851,7 @@ function renderSummary(summary) {
     .getElementById('btnFilterExpiring')
     ?.addEventListener('click', () => setAccountStatusFilter('expiring'));
   document.getElementById('btnFilterError')?.addEventListener('click', () => setAccountStatusFilter('error'));
+  document.getElementById('btnFilterToken')?.addEventListener('click', () => setAccountStatusFilter('token'));
 }
 
 /** 今日排行维度。历史某日的快照没有按模型拆分，只能按人。 */
@@ -1027,10 +1037,14 @@ function filteredMembers() {
     if (accountStatusFilter === 'speeding' && !isSpeedingMember(m)) return false;
     if (accountStatusFilter === 'expiring' && !isExpiringMember(m)) return false;
     if (accountStatusFilter === 'error' && !isAbnormalMember(m)) return false;
+    if (accountStatusFilter === 'token' && !isTokenExpiringSoon(m)) return false;
     if (!q) return true;
     return `${m.displayName} ${m.email || ''} ${m.userId || ''}`.toLowerCase().includes(q);
   });
   list.sort((a, b) => {
+    if (accountStatusFilter === 'token') {
+      return Date.parse(a.tokenExpiresAt || '') - Date.parse(b.tokenExpiresAt || '');
+    }
     // 超速筛选：优先按预计期末用量从高到低，一眼看到最猛的
     if (accountStatusFilter === 'speeding' && sort === 'reset') {
       const ap = computeUsagePace(a)?.projectedEndPercent ?? 0;
@@ -1071,6 +1085,7 @@ function syncStatusFilterUi() {
   const expiring = membersCache.filter(isExpiringMember).length;
   const speeding = membersCache.filter(isSpeedingMember).length;
   const ok = membersCache.filter(isOkMember).length;
+  const token = membersCache.filter((m) => isTokenExpiringSoon(m)).length;
   els.statusFilter?.querySelectorAll('.filter-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.status === accountStatusFilter);
   });
@@ -1085,22 +1100,24 @@ function syncStatusFilterUi() {
             ? expiring
             : key === 'error'
               ? bad
-              : all;
+              : key === 'token'
+                ? token
+                : all;
     el.textContent = String(n);
   });
 }
 
-/** @param {'all' | 'ok' | 'speeding' | 'expiring' | 'error'} next */
+/** @param {'all' | 'ok' | 'speeding' | 'expiring' | 'error' | 'token'} next */
 function setAccountStatusFilter(next) {
   navigate('accounts', next === 'all' ? '' : next, accountRouteParams());
 }
 
 /*
  * 地址路由：每个页面 / 筛选都有自己的 URL，刷新、后退、分享链接都能回到原处。
- * #/accounts[/ok|speeding|expiring|error][?sort=&q=] · #/reports[/prev] · #/logs/<kind> · #/users · #/help
+ * #/accounts[/ok|speeding|expiring|error|token][?sort=&q=] · #/reports[/prev] · #/logs/<kind> · #/users · #/help
  */
-const ACCOUNT_FILTERS = new Set(['ok', 'speeding', 'expiring', 'error']);
-const LOG_KINDS = new Set(['switches', 'reports', 'upgrades', 'refreshes', 'logins']);
+const ACCOUNT_FILTERS = new Set(['ok', 'speeding', 'expiring', 'error', 'token']);
+const LOG_KINDS = new Set(['switches', 'reports', 'upgrades', 'refreshes', 'accounts', 'logins']);
 const REPORT_KINDS = new Set(['overview', 'prev']);
 /** @type {'overview' | 'prev'} */
 let activeReportKind = 'overview';
@@ -1284,10 +1301,10 @@ function loadActiveReport() {
   return loadReports();
 }
 
-/** @param {'switches' | 'reports' | 'upgrades' | 'refreshes' | 'logins'} kind */
+/** @param {'switches' | 'reports' | 'upgrades' | 'refreshes' | 'accounts' | 'logins'} kind */
 function setLogKind(kind) {
   const next =
-    kind === 'reports' || kind === 'upgrades' || kind === 'refreshes' || kind === 'logins'
+    kind !== 'switches' && LOG_KINDS.has(kind)
       ? isAdmin()
         ? kind
         : 'switches'
@@ -1371,8 +1388,8 @@ function onboardingSteps() {
       kicker: '第 4 步 · 开始使用',
       title: '切换账号与查看帮助',
       text: isAdmin()
-        ? '可用「添加账号」本机导入或 OAuth 入池；「推荐切换」会选当前最适合切入的账号。管理员还可查看报表和管理用户。'
-        : '可用「添加账号」本机导入或 OAuth 入池；「推荐切换」会选当前最适合切入的账号。首次切换会记下本机账号，之后可「恢复本机账号」。',
+        ? '可用「添加账号」OAuth 登录入池；「推荐切换」会选当前最适合切入的账号。管理员还可查看报表和管理用户。'
+        : '可用「添加账号」OAuth 登录入池；「推荐切换」会选当前最适合切入的账号。首次切换会记下本机账号，之后可「恢复本机账号」。',
       warning: '恢复本机账号会用 cursor:// 拉起 IDE；切换在桥不可用时同样拉起。请在 Cursor 弹窗里确认，并先装好 Reporter 插件。',
       note: '以后可在「说明」页面点击「重新打开引导」，随时回看这些步骤。',
     },
@@ -1843,11 +1860,13 @@ async function loadLogs() {
         api('/api/upgrade-logs?limit=200'),
         api('/api/login-logs?limit=100'),
         api('/api/refresh-logs?limit=300'),
+        api('/api/account-logs?limit=300'),
       );
     }
     // 「切换后新增」最新一段要用账号当前用量，直接打开日志页时账号列表可能还没加载
     const membersTask = membersCache.length ? null : api('/api/members').catch(() => null);
-    const [switchData, reportData, upgradeData, loginData, refreshData] = await Promise.all(tasks);
+    const [switchData, reportData, upgradeData, loginData, refreshData, accountData] =
+      await Promise.all(tasks);
     const mem = await membersTask;
     if (mem?.members) membersCache = mem.members;
     switchLogsCache = switchData.logs || [];
@@ -1966,6 +1985,38 @@ async function loadLogs() {
             })
             .join('')
         : '<tr><td colspan="6" class="muted">暂无刷新记录</td></tr>';
+    }
+
+    if (isAdmin() && els.accountLogBody) {
+      const logs = accountData?.logs || [];
+      const fmt = (iso) => (iso ? formatDateTime(iso) || iso : '');
+      els.accountLogBody.innerHTML = logs.length
+        ? logs
+            .map((log) => {
+              const f = log.fields || {};
+              const resultText = String(f['结果'] || '—');
+              const badgeClass =
+                resultText === '成功' ? 'ok' : resultText === '失败' ? 'danger' : 'muted';
+              const account = String(f['账号'] || f['显示名'] || '').split(/\s+id=/)[0].trim() || '—';
+              const detail =
+                log.action === '续票'
+                  ? [fmt(f['原有效期']), fmt(f['新有效期'])].filter(Boolean).join(' → ')
+                  : [f['邮箱'], f['票据有效至'] ? `有效至 ${fmt(f['票据有效至'])}` : '']
+                      .filter(Boolean)
+                      .join(' · ');
+              return `<tr>
+              <td>${escapeHtml(formatDateTime(log.createdAt) || log.createdAt || '—')}</td>
+              <td>${escapeHtml(log.action || '—')}</td>
+              <td>${escapeHtml(account)}</td>
+              <td>${escapeHtml([detail, f['票型']].filter(Boolean).join(' · ') || '—')}</td>
+              <td>${escapeHtml([f['操作者'], f['来源'] || f['触发']].filter(Boolean).join(' / ') || '—')}</td>
+              <td><span class="badge ${badgeClass}">${escapeHtml(resultText)}</span>${
+                f['错误'] ? ` <span class="muted">${escapeHtml(f['错误'])}</span>` : ''
+              }</td>
+            </tr>`;
+            })
+            .join('')
+        : '<tr><td colspan="6" class="muted">暂无添加账号 / 续票记录</td></tr>';
     }
   } catch (e) {
     toast(e.message || String(e));
@@ -2955,10 +3006,6 @@ async function switchRecommendedMember() {
   await switchMember(member.id, els.btnSwitchRecommended);
 }
 
-/** 添加账号对话框：local | oauth */
-let memberMethod = 'local';
-/** @type {{ available: boolean, email?: string, expiresAt?: string | null, renewed?: boolean, reason?: string } | null} */
-let localSessionProbe = null;
 /** @type {ReturnType<typeof setInterval> | null} */
 let oauthPollTimer = null;
 /** 避免重复点「打开浏览器登录」叠多轮轮询。 */
@@ -2975,73 +3022,14 @@ function stopOauthPoll() {
 function closeMemberDialog() {
   stopOauthPoll();
   if (els.dialog.open) els.dialog.close();
-  localSessionProbe = null;
   if (els.oauthLoginHint) {
     els.oauthLoginHint.textContent =
       '将打开 Cursor 登录页；在浏览器完成登录后，看板会自动入池（约 5 分钟内有效）。';
   }
 }
 
-/**
- * 探测结果文案：给操作者看能否一键导入。
- * @param {{ available: boolean, email?: string, expiresAt?: string | null, renewed?: boolean, reason?: string }} probe
- */
-function formatLocalSessionHint(probe) {
-  if (!probe?.available) {
-    return probe?.reason || '未找到有效的 Cursor 登录态，请先在本机登录 Cursor';
-  }
-  const email = probe.email || '已登录账号';
-  const exp = probe.expiresAt ? formatDateTime(probe.expiresAt) : null;
-  const bits = [`已检测到 ${email}`];
-  if (exp) bits.push(`Token 有效至 ${exp}`);
-  if (probe.renewed) bits.push('已自动续期');
-  bits.push('可直接导入');
-  return bits.join(' · ');
-}
-
-/** 打开本机导入页时探测一次登录态。 */
-async function refreshLocalSessionHint() {
-  if (!els.localSessionHint) return;
-  els.localSessionHint.textContent = '正在检测本机 Cursor 登录态…';
-  try {
-    localSessionProbe = await api('/api/local-session');
-    els.localSessionHint.textContent = formatLocalSessionHint(localSessionProbe);
-  } catch (e) {
-    localSessionProbe = { available: false, reason: e?.message || String(e) };
-    els.localSessionHint.textContent = formatLocalSessionHint(localSessionProbe);
-  }
-}
-
-/**
- * 切换「本机导入 / OAuth 登录」。
- * @param {'local' | 'oauth'} method
- */
-function setMemberMethod(method) {
-  stopOauthPoll();
-  memberMethod = method === 'oauth' ? 'oauth' : 'local';
-  els.memberMethodTabs?.querySelectorAll('.filter-tab').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.method === memberMethod);
-  });
-  els.memberMethodLocal?.classList.toggle('hidden', memberMethod !== 'local');
-  els.memberMethodOauth?.classList.toggle('hidden', memberMethod !== 'oauth');
-  els.btnSaveDisplayNameOnly?.classList.toggle('hidden', !editing?.id);
-  els.skipExpiringRow?.classList.toggle('hidden', !editing?.id);
-  if (els.btnSaveMember) {
-    els.btnSaveMember.textContent =
-      memberMethod === 'oauth'
-        ? editing?.id
-          ? '打开浏览器更新'
-          : '打开浏览器登录'
-        : editing?.id
-          ? '导入并更新'
-          : '导入并同步';
-  }
-  if (memberMethod === 'local') void refreshLocalSessionHint();
-}
-
 function openMemberDialog(member = null) {
   editing = member;
-  localSessionProbe = null;
   stopOauthPoll();
   els.dialogTitle.textContent = member ? '更新账号' : '添加账号';
   els.displayName.value = member?.displayName || '';
@@ -3050,29 +3038,11 @@ function openMemberDialog(member = null) {
     els.oauthLoginHint.textContent =
       '将打开 Cursor 登录页；在浏览器完成登录后，看板会自动入池（约 5 分钟内有效）。';
   }
-  setMemberMethod(member ? 'oauth' : 'local');
+  els.btnSaveDisplayNameOnly?.classList.toggle('hidden', !member?.id);
+  els.skipExpiringRow?.classList.toggle('hidden', !member?.id);
+  if (els.btnSaveMember) els.btnSaveMember.textContent = member?.id ? '打开浏览器更新' : '打开浏览器登录';
   els.dialog.showModal();
   els.displayName.focus();
-}
-
-async function importLocalCursor(displayName) {
-  const body = { fromLocalCursor: true };
-  const name = (displayName || '').trim();
-  if (name) body.displayName = name;
-  if (editing?.id) body.memberId = editing.id;
-  const data = await api('/api/members', { method: 'POST', body: JSON.stringify(body) });
-  const renewed = Boolean(data?.local?.renewed);
-  const created = data?.created !== false && !editing?.id;
-  toast(
-    created
-      ? renewed
-        ? '已导入本机 Cursor 账号（Token 已续期）'
-        : '已导入本机 Cursor 账号'
-      : renewed
-        ? '名册已有该账号，已更新 Token（已续期）'
-        : '名册已有该账号，已更新 Token',
-  );
-  await load();
 }
 
 /** @type {string | null} */
@@ -3644,12 +3614,6 @@ els.btnNotifyTest?.addEventListener('click', async () => {
   }
 });
 
-els.memberMethodTabs?.addEventListener('click', (event) => {
-  const btn = event.target.closest('.filter-tab');
-  if (!btn?.dataset.method) return;
-  setMemberMethod(/** @type {'local' | 'oauth'} */ (btn.dataset.method));
-});
-
 els.btnSaveDisplayNameOnly?.addEventListener('click', async () => {
   if (!editing?.id) return;
   const displayName = els.displayName.value.trim();
@@ -3674,23 +3638,10 @@ els.btnSaveDisplayNameOnly?.addEventListener('click', async () => {
 });
 
 els.btnSaveMember.addEventListener('click', async () => {
-  if (memberMethod === 'oauth') {
-    try {
-      await startOauthMemberLogin();
-    } catch (e) {
-      toast(e.message || String(e));
-    }
-    return;
-  }
-
-  setBusy(els.btnSaveMember, true, '导入中…');
   try {
-    await importLocalCursor(els.displayName.value);
-    closeMemberDialog();
+    await startOauthMemberLogin();
   } catch (e) {
     toast(e.message || String(e));
-  } finally {
-    setBusy(els.btnSaveMember, false);
   }
 });
 

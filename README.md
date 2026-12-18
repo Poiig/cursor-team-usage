@@ -111,20 +111,17 @@ cd D:\AppData\wslc\cursor-team-usage
 
 | 方式 | 适用 | 做法 |
 | --- | --- | --- |
-| **本机导入** | 看板跑在装了 Cursor 的同一台机器 | 「添加账号」→「本机导入」（读 `state.vscdb`；过期/临期自动换票） |
-| **OAuth 登录** | 任意机器、任意 Cursor 账号 | 「添加账号」→「OAuth 登录」→ 浏览器完成 Cursor 登录后自动入池 |
-| **Reporter 扩展（多机推荐）** | 各开发机自动续报 | Windows 用 `install-reporter.ps1`，macOS 用 `install-reporter.sh` 下载成品安装；看板一键安装会自动配置地址与 `accessKey` |
+| **OAuth 登录** | 任意机器、任意 Cursor 账号 | 「添加账号」→「打开浏览器登录」→ 浏览器完成 Cursor 登录后自动入池 |
 
 OAuth 走 Cursor 官方 `loginDeepControl` + PKCE 轮询（与 OpenUsage 同口径），入池后只存会话 Token。仅用于自有 / 已授权账号。
 
-网页添加的账号标记为「人工」；插件上报新建的为「上报」。同账号再上报时**仍会续 Token**（用户切号后本机 Cursor 会换新 JWT，插件带回号池），但**不覆盖**人工改的显示名 / 主机名。
+Token 只从 OAuth 入池。Reporter 扩展上报只带 `userId` 认人、续席位，不再带 Token；旧版插件即使带了 Token，服务端也直接丢弃，未入池账号的上报返回 `MEMBER_NOT_IN_POOL`。原因是新版 Cursor IDE 登录发的 `session_rt_` 票据绑定本机 DPoP 私钥，看板拿到既续不了期，还会覆盖可外借的 OAuth 票据。
 
 ### Token 能用多久？
 
-落盘的是 Cursor access JWT，有过期时间（列表显示「Token 有效至」）。刷新用量时若临期（约 7 天内）或鉴权失败，看板会用 JWT 自身向 `oauth/token` 换新票并写回名册。
+落盘的是 Cursor access JWT，有过期时间（列表显示「Token 有效至」）。刷新用量时若临期（约 7 天内）或鉴权失败，看板会用 refresh token 向 `oauth/token` 换新票并写回名册；每次续票成功 / 失败都记在「日志 → 添加账号 / 续票」。
 
-- **本机导入 / OAuth**：过期后可再导入，或再走一遍 OAuth。Cursor IDE 保持登录时会把新 Token 写回本地库，再点一次「本机导入」即可。
-- **Reporter 扩展**：Cursor 开着时按间隔把当前会话上报到看板，过期前一般会带上续期后的 Token；关机或未登录期间不会续。换 Token 前服务端会向用量接口确认会话有效，确认失败或无法确认则拒绝覆盖。写入后若刷新仍鉴权失败，自动回滚到上一份 Token。
+票据剩余不足 3 天（或已过期）时，列表 Token 标签变黄 / 红，顶部「票据」卡片计数，每日企微推送也会带一句提醒；这时在账号上点「更新账号」重新 OAuth 登录即可。
 
 ### Reporter 扩展
 

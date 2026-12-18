@@ -335,17 +335,24 @@ async function persistSessionSecret(secret) {
   }
 }
 
+/** 单测只读用例显式设置的 process.env，避免本机 .env（含共用 Postgres）污染断言或被改写。 */
+function isNodeTestRun() {
+  return Boolean(process.env.NODE_TEST_CONTEXT) || process.env.npm_lifecycle_event === 'test';
+}
+
 /** 启动时加载 .env 并固化运行时配置。 */
 export async function loadAppConfig() {
-  await mkdir(DATA_DIR, { recursive: true });
-  await ensureEnvFile();
-  try {
-    const raw = await readFile(ENV_PATH, 'utf8');
-    const vars = parseEnvFile(raw);
-    fileEnvKeys = new Set(Object.keys(vars));
-    applyParsedEnv(vars);
-  } catch (e) {
-    if (!e || e.code !== 'ENOENT') throw e;
+  if (!isNodeTestRun()) {
+    await mkdir(DATA_DIR, { recursive: true });
+    await ensureEnvFile();
+    try {
+      const raw = await readFile(ENV_PATH, 'utf8');
+      const vars = parseEnvFile(raw);
+      fileEnvKeys = new Set(Object.keys(vars));
+      applyParsedEnv(vars);
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') throw e;
+    }
   }
 
   runtime = configFromProcessEnv();
@@ -377,11 +384,13 @@ async function writePersistedSessionSecret(secret) {
  */
 async function ensureSessionSecret(fallback = '') {
   if (!runtime.sessionSecret) {
-    const saved = (await readPersistedSessionSecret()) || String(fallback || '').trim();
+    const saved =
+      (!isNodeTestRun() && (await readPersistedSessionSecret())) || String(fallback || '').trim();
     const secret = saved || randomBytes(24).toString('hex');
     runtime.sessionSecret = secret;
     process.env.SESSION_SECRET = secret;
   }
+  if (isNodeTestRun()) return;
   // 容器没挂 .env 时，至少 data 卷还能保住密钥；.env 可写时把空行补上。
   await persistSessionSecret(runtime.sessionSecret);
   await writePersistedSessionSecret(runtime.sessionSecret);

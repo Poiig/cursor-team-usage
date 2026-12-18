@@ -31,11 +31,9 @@ import {
   fetchMemberSnapshotWithRetry,
   fetchUserRules,
   isCursorAuthFailure,
+  isDeviceBoundRefreshToken,
   isTransientCursorError,
-  probeCursorSessionAuth,
-  probeResultLabel,
   renewCookieIfNeeded,
-  uselessReportReason,
 } from './cursor-api.js';
 import {
   isMemberDue as isMemberDueByInterval,
@@ -55,8 +53,7 @@ import {
 } from './usage-events-sync.js';
 import { buildPreviousCycleReport } from './prev-cycle-report.js';
 import { isFreePlan } from '../public/shared.js';
-import { sessionFromCookie } from './auth.js';
-import { probeLocalCursorSession, resolveLocalCursorSession } from './local-session.js';
+import { reportedUserId, sessionFromCookie, tokenExpiresAtIso } from './auth.js';
 import {
   initAppLog,
   memberLogLabel,
@@ -88,8 +85,6 @@ import {
   setUsagePercentHistory,
   toPublicMember,
   updateMember,
-  rollbackMemberSession,
-  upsertMemberBySession,
 } from './store.js';
 import { resolveDetailBillingCycles } from './member-billing-cycles.js';
 import { localDayStartMs } from './usage-events.js';
@@ -362,19 +357,38 @@ function buildTeamSummary(members) {
 }
 
 /**
- * 临期/鉴权失败时换票并写回名册；有库存 refresh 就用它，短票不能拿 access 去换。
+ * 临期/鉴权失败时换票并写回名册；每次真正打到换票（成功或失败）都落「续票」日志，冷却与未临期不记。
  * @param {string} id
  * @param {string} cookieValue
  * @param {{ force?: boolean }} [opts]
  */
 async function renewMemberCookie(id, cookieValue, opts = {}) {
   const member = await getMemberInternal(id);
-  const next = await renewCookieIfNeeded(cookieValue, {
-    force: opts.force === true,
-    refreshToken: member?.refreshToken,
-  });
+  const force = opts.force === true;
+  const logBase = {
+    账号: memberLogLabel(member),
+    触发: force ? '鉴权失败强制续票' : '临期主动续票',
+    原有效期: tokenExpiresAtIso(cookieValue) || undefined,
+    票型: isDeviceBoundRefreshToken(member?.refreshToken) ? '设备绑定(session_rt_)' : undefined,
+  };
+  let next;
+  try {
+    next = await renewCookieIfNeeded(cookieValue, { force, refreshToken: member?.refreshToken });
+  } catch (e) {
+    await writeAppLog('续票', { ...logBase, 结果: '失败', 错误: e?.message || String(e) });
+    throw e;
+  }
+  if (next && 'error' in next) {
+    await writeAppLog('续票', { ...logBase, 结果: '失败', 错误: next.error.message });
+    return cookieValue;
+  }
   if (!next?.cookieValue || next.cookieValue === cookieValue) return cookieValue;
   await updateMember(id, { sessionToken: next.cookieValue, refreshToken: next.refreshToken });
+  await writeAppLog('续票', {
+    ...logBase,
+    结果: '成功',
+    新有效期: tokenExpiresAtIso(next.cookieValue) || undefined,
+  });
   return next.cookieValue;
 }
 
@@ -885,7 +899,7 @@ function requiresConsoleAuth(pathname, method) {
 
 /**
  * 管理员专属：报表 / 日志 / 用户 / 导出 / 改删名册。
- * 本机导入与 OAuth 添加账号对所有登录用户开放。
+ * OAuth 添加账号对所有登录用户开放。
  * @param {string} pathname
  * @param {string} method
  */
@@ -897,6 +911,7 @@ function requiresAdmin(pathname, method) {
   if (pathname === '/api/login-logs') return true;
   if (pathname === '/api/report-logs') return true;
   if (pathname === '/api/upgrade-logs') return true;
+  if (pathname === '/api/account-logs') return true;
   if (pathname === '/api/refresh-all' && method === 'POST') return true;
   const memberWrite = pathname.match(/^\/api\/members\/[^/]+$/);
   if (memberWrite && (method === 'PUT' || method === 'DELETE')) return true;
@@ -1465,6 +1480,13 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { logs });
     }
 
+    if (method === 'GET' && pathname === '/api/account-logs') {
+      await assertAdmin(req);
+      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 300)));
+      const logs = await listAppLogs(limit, ['添加账号', '续票']);
+      return sendJson(res, 200, { logs });
+    }
+
     if (method === 'GET' && pathname === '/api/upgrade-logs') {
       await assertAdmin(req);
       const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
@@ -1581,10 +1603,9 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/agent/report') {
       assertAccessKey(req);
       const body = await readBody(req);
-      const sessionToken = String(body?.sessionToken || '').trim();
-      if (!sessionToken) throw new Error('缺少 sessionToken');
-      const parsedSession = sessionFromCookie(sessionToken);
-      if (!parsedSession) throw new Error('会话 Token 无效');
+      // 号池 Token 只来自看板 OAuth：上报只认人续席位，旧插件带上来的 sessionToken / refreshToken 一律丢弃
+      const userId = reportedUserId(body);
+      if (!userId) throw new Error('缺少 userId');
       const { username: operatorUsername, reason: operatorReason } = await checkOperator(
         body?.operatorUsername,
         body?.operatorProof,
@@ -1595,70 +1616,29 @@ const server = http.createServer(async (req, res) => {
           code: 'OPERATOR_PROOF',
         });
       }
-      // Token 决策：探活 → 是否允许写入 → 是否覆写 → 是否刷新；全过程写应用日志。
-      const existingByUser = await findMemberByUserId(parsedSession.userId);
-      const sameCookie = Boolean(
-        existingByUser?.cookieValue && existingByUser.cookieValue === parsedSession.cookieValue,
-      );
-      const knownDead = Boolean(
-        sameCookie &&
-          existingByUser?.lastError &&
-          isCursorAuthFailure({ message: existingByUser.lastError }),
-      );
-      const hadPrev = Boolean(existingByUser?.prevCookieValue);
-      const probe = await probeCursorSessionAuth(parsedSession.cookieValue);
-      const useless = uselessReportReason({
-        hasExisting: Boolean(existingByUser),
-        sameCookie,
-        knownDead,
-        probe,
-      });
-      if (useless) {
-        if (useless === 'unauth' || useless === 'unverified' || useless === 'same-dead') {
-          await writeAppLog('上报', {
-            账号: existingByUser ? memberLogLabel(existingByUser) : parsedSession.userId,
-            操作:
-              useless === 'unverified'
-                ? '拒绝未验证Token'
-                : useless === 'same-dead'
-                  ? '拒绝已知失效Token'
-                  : '拒绝无效Token',
-            探活: probeResultLabel(probe),
-            同票: sameCookie ? '是' : '否',
-            覆写Token: '否',
-            保留prev: hadPrev ? '是' : '无',
-            原因:
-              useless === 'unverified'
-                ? '看板访问Cursor超时或异常，禁止换票'
-                : useless === 'same-dead'
-                  ? '号池已记会话失效且票未变'
-                  : 'Cursor确认会话已吊销',
-            使用人: operatorUsername || undefined,
-            主机名: body?.hostname || undefined,
-            邮箱: body?.email || undefined,
-            插件版本: body?.pluginVersion || undefined,
-          });
-        }
-        return sendJson(res, 409, {
-          ok: false,
-          error:
-            useless === 'unverified'
-              ? '未能向 Cursor 确认会话有效，已拒绝上报'
-              : '本机会话已失效，已拒绝上报',
-          code: 'TOKEN_REJECTED',
-        });
-      }
-      const cookieChanged = Boolean(
-        existingByUser?.cookieValue && existingByUser.cookieValue !== parsedSession.cookieValue,
-      );
-      // upsert：新建=上报来源；已有账号续 Token，不覆盖人工显示名/主机名
-      const { member, created, manualProtected } = await upsertMemberBySession({
-        sessionToken,
-        refreshToken: body?.refreshToken,
-        displayName: body?.displayName,
-        email: body?.email,
+      await recordPluginReport(operatorUsername, {
+        version: body?.pluginVersion,
+        build: body?.pluginBuild,
         hostname: body?.hostname,
       });
+      const droppedToken = body?.sessionToken || body?.refreshToken ? '已丢弃(旧插件)' : undefined;
+      const member = await findMemberByUserId(userId);
+      if (!member) {
+        await writeAppLog('上报', {
+          账号: body?.email || userId,
+          操作: '拒绝未入池账号',
+          原因: '该 Cursor 账号未在看板 OAuth 入池',
+          携带Token: droppedToken,
+          使用人: operatorUsername,
+          主机名: body?.hostname || undefined,
+          插件版本: body?.pluginVersion || undefined,
+        });
+        return sendJson(res, 404, {
+          ok: false,
+          error: '该 Cursor 账号未入池，请在看板用 OAuth 添加',
+          code: 'MEMBER_NOT_IN_POOL',
+        });
+      }
       // 切换后席位粘住；仅「切换完成之后才开始」的上报可改席位（旧插件无时间戳仍按上报）
       const applyPresence = await shouldApplyReportPresence(
         body?.hostname,
@@ -1673,91 +1653,21 @@ const server = http.createServer(async (req, res) => {
           label: operatorUsername || body?.displayName || body?.hostname,
         });
       }
-      if (operatorUsername) {
-        await recordPluginReport(operatorUsername, {
-          version: body?.pluginVersion,
-          build: body?.pluginBuild,
-          hostname: body?.hostname,
-        });
-      }
-      const overwriteLabel = created
-        ? '新建'
-        : sameCookie
-          ? '否(同票)'
-          : cookieChanged
-            ? '是(换票)'
-            : '否';
-      await writeAppLog(created ? '注册' : '上报', {
+      await writeAppLog('上报', {
         账号: memberLogLabel(member),
-        操作: created
-          ? '新建账号'
-          : sameCookie
-            ? '续席位(同票)'
-            : manualProtected
-              ? '续期Token(人工号)'
-              : '更新Token',
-        探活: probeResultLabel(probe),
-        同票: sameCookie ? '是' : '否',
-        覆写Token: overwriteLabel,
-        保留prev: cookieChanged ? '是(写入prev)' : hadPrev ? '保持' : '无',
+        操作: '续席位',
+        携带Token: droppedToken,
         来源: member.source || undefined,
-        使用人: operatorUsername || undefined,
-        使用人校验: operatorUsername ? undefined : `失败(${operatorReason})`,
-        声明使用人: !operatorUsername && body?.operatorUsername ? body.operatorUsername : undefined,
-        主机名: body?.hostname || member?.hostname || undefined,
-        邮箱: body?.email || member?.email || undefined,
-        显示名请求: body?.displayName || undefined,
+        使用人: operatorUsername,
+        主机名: body?.hostname || member.hostname || undefined,
+        邮箱: body?.email || member.email || undefined,
         插件版本: body?.pluginVersion || undefined,
         插件构建: body?.pluginBuild || undefined,
         席位: applyPresence ? undefined : '保留切换(上报早于切换)',
       });
-      const shouldRefresh = body?.refresh !== false;
-      // 同票且探活未知：只续席位，不刷用量，避免网络抖动把好号刷成异常
-      const skipRefresh = sameCookie && probe !== true;
-      let refreshed = member;
-      if (shouldRefresh && member?.id && !skipRefresh) {
-        refreshed = await refreshOne(member.id, {
-          source: created ? '注册' : '上报',
-          trigger: '上报后刷新',
-        });
-        // 探活通过但整页刷新仍鉴权失败：还原上一份 Token，避免坏上报盖掉能用的会话
-        if (
-          cookieChanged &&
-          refreshed?.lastError &&
-          isCursorAuthFailure({ message: refreshed.lastError })
-        ) {
-          const restored = await rollbackMemberSession(member.id);
-          if (restored) {
-            await writeAppLog('上报', {
-              账号: memberLogLabel(member),
-              操作: '回滚Token',
-              探活: probeResultLabel(probe),
-              覆写Token: '回滚至prev',
-              保留prev: '已清空',
-              原因: '换票后刷新仍鉴权失败',
-              使用人: operatorUsername || undefined,
-              主机名: body?.hostname || undefined,
-              邮箱: body?.email || undefined,
-              插件版本: body?.pluginVersion || undefined,
-            });
-            refreshed = await refreshOne(member.id, {
-              source: '上报',
-              trigger: 'Token回滚',
-            });
-          }
-        }
-      } else if (skipRefresh) {
-        await writeAppLog('上报', {
-          账号: memberLogLabel(member),
-          操作: '跳过刷新',
-          探活: probeResultLabel(probe),
-          同票: '是',
-          覆写Token: '否',
-          原因: '同票且探活未确认，避免网络抖动标异常',
-          使用人: operatorUsername || undefined,
-          主机名: body?.hostname || undefined,
-          插件版本: body?.pluginVersion || undefined,
-        });
+      let refreshed = toPublicMember(member);
+      if (body?.refresh !== false) {
+        refreshed = (await refreshOne(member.id, { source: '上报', trigger: '上报后刷新' })) || refreshed;
       }
       await recordReportEvent({
         operatorUsername,
@@ -1773,13 +1683,13 @@ const server = http.createServer(async (req, res) => {
       });
       // 上报路径顺带清超额审计行，控制表体积（席位不按时间过期）
       await pruneOperationalData({ appLogRetentionDays: getLogRetentionDays() }).catch(() => {});
-      return sendJson(res, created ? 201 : 200, {
+      return sendJson(res, 200, {
         ok: true,
-        created,
+        created: false,
         member: refreshed,
         hostname: body?.hostname || null,
-        operatorVerified: Boolean(operatorUsername),
-        operatorError: operatorUsername ? null : operatorReason,
+        operatorVerified: true,
+        operatorError: null,
       });
     }
 
@@ -1989,10 +1899,6 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    if (method === 'GET' && pathname === '/api/local-session') {
-      return sendJson(res, 200, await probeLocalCursorSession());
-    }
-
     if (method === 'POST' && pathname === '/api/members/oauth/start') {
       if (!allowAttempt(`oauth-start:${peerIp(req)}`, 20, 10 * 60 * 1000)) {
         return sendJson(res, 429, { error: '发起登录过于频繁，请稍后再试' });
@@ -2002,9 +1908,12 @@ const server = http.createServer(async (req, res) => {
         displayName: body?.displayName,
         memberId: body?.memberId,
       });
-      await writeAppLog('OAuth登录', {
-        步骤: '开始',
+      await writeAppLog('添加账号', {
+        结果: '开始登录',
+        来源: 'OAuth登录',
+        操作者: req.consoleUser,
         更新账号: body?.memberId ? String(body.memberId) : undefined,
+        显示名: String(body?.displayName || '').trim() || undefined,
       });
       return sendJson(res, 200, started);
     }
@@ -2017,6 +1926,15 @@ const server = http.createServer(async (req, res) => {
       const loginId = String(url.searchParams.get('loginId') || '').trim();
       if (!loginId) throw new Error('缺少 loginId');
       const polled = await pollCursorOAuthLogin(loginId);
+      // pending 每 2 秒一次不记；只记终态失败，便于排查「点了登录却没入池」
+      if (polled.status === 'error' || polled.status === 'expired') {
+        await writeAppLog('添加账号', {
+          结果: '失败',
+          来源: 'OAuth登录',
+          操作者: req.consoleUser,
+          错误: polled.error || polled.status,
+        });
+      }
       if (polled.status !== 'done') {
         return sendJson(res, 200, {
           status: polled.status,
@@ -2057,8 +1975,12 @@ const server = http.createServer(async (req, res) => {
         }
         await writeAppLog('添加账号', {
           账号: memberLogLabel(member),
+          结果: '成功',
           来源: source,
+          操作者: req.consoleUser,
           邮箱: got.email || undefined,
+          票据有效至: tokenExpiresAtIso(got.cookieValue) || undefined,
+          票型: isDeviceBoundRefreshToken(got.refreshToken) ? '设备绑定(session_rt_)' : '可续期',
         });
         claim.consume();
         // 用量拉取可能数分钟；先回 done 关掉「等待登录」，后台再刷
@@ -2078,61 +2000,6 @@ const server = http.createServer(async (req, res) => {
         claim.release();
         throw e;
       }
-    }
-
-    if (method === 'POST' && pathname === '/api/members') {
-      const body = await readBody(req);
-      if (!body?.fromLocalCursor) {
-        const err = new Error('请使用本机导入或 OAuth 登录添加账号');
-        err.status = 400;
-        throw err;
-      }
-      const local = await resolveLocalCursorSession();
-      if (!local) throw new Error('本机未找到有效的 Cursor 登录态');
-      const typedName = String(body.displayName || '').trim();
-      const displayName = typedName || local.email || local.userId;
-      const memberId = String(body.memberId || '').trim();
-      const existing =
-        (memberId && (await getMemberInternal(memberId))) ||
-        (local.userId ? await findMemberByUserId(local.userId) : null);
-      let member;
-      let created = false;
-      let source;
-      if (existing?.id) {
-        /** @type {{ sessionToken: string, displayName?: string, refreshToken?: string }} */
-        const patch = { sessionToken: local.cookieValue, refreshToken: local.refreshToken };
-        if (typedName) patch.displayName = typedName;
-        member = await updateMember(existing.id, patch);
-        source = local.renewed ? '本机导入更新(已续期)' : '本机导入更新';
-      } else {
-        member = await addMember({
-          displayName,
-          sessionToken: local.cookieValue,
-          refreshToken: local.refreshToken,
-        });
-        created = true;
-        source = local.renewed ? '本机导入(已续期)' : '本机导入';
-      }
-      await writeAppLog('添加账号', {
-        账号: memberLogLabel(member),
-        来源: source,
-      });
-      // 与 OAuth 同：入池成功立刻返回，用量后台刷，避免对话框长时间卡住
-      void refreshOne(member.id, {
-        source: '添加账号',
-        trigger: source,
-      }).catch((e) => {
-        console.warn('[local-import] 后台刷新失败', member.id, e?.message || e);
-      });
-      return sendJson(res, created ? 201 : 200, {
-        member: toPublicMember(member),
-        created,
-        local: {
-          email: local.email,
-          expiresAt: local.exp ? new Date(local.exp * 1000).toISOString() : null,
-          renewed: Boolean(local.renewed),
-        },
-      });
     }
 
     if (method === 'GET' && pathname === '/api/export/accounts') {
