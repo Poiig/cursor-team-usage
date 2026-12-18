@@ -150,15 +150,21 @@ export function buildExpiringNotifyText(input) {
       lines.push(`…另有 ${candidates.length - 15} 个账号，详见看板`);
     }
   }
-  // 白名单账号约定禁推送，票据提醒同样跳过
-  const tokenCount = (input.members || []).filter(
+  // 白名单账号约定禁推送，票据提醒同样跳过；这里点名账号，方便对应的人直接去换票据
+  const tokenMembers = (input.members || []).filter(
     (m) => !m?.skipExpiring && isTokenExpiringSoon(m, nowMs),
-  ).length;
+  );
+  const tokenCount = tokenMembers.length;
   if (tokenCount) {
     lines.push('');
-    lines.push(
-      `另有 ${tokenCount} 个账号登录票据 ${TOKEN_EXPIRY_WARN_DAYS} 天内过期或已过期，请管理员在看板「更新账号」重新 OAuth 登录。`,
-    );
+    lines.push(`需要登录换票据的账号（${tokenCount}，票据 ${TOKEN_EXPIRY_WARN_DAYS} 天内过期或已过期）：`);
+    for (const m of tokenMembers.slice(0, 15)) {
+      const name = m.displayName || m.email || m.lastSnapshot?.email || m.id;
+      const expired = Date.parse(m.tokenExpiresAt || '') <= nowMs;
+      lines.push(`· ${name} · ${expired ? '已过期' : '即将过期'}`);
+    }
+    if (tokenCount > 15) lines.push(`…另有 ${tokenCount - 15} 个账号，详见看板`);
+    lines.push('请在看板账号卡片点「更新票据」重新 OAuth 登录。');
   }
   lines.push('');
   lines.push(panelUrl ? `看板：${panelUrl}` : '看板：未配置 PUBLIC_BASE_URL');
@@ -226,7 +232,7 @@ export async function runExpiringNotify(opts = {}) {
   const built = buildExpiringNotifyText({ members, panelUrl });
   if (!opts.force && built.count === 0 && built.tokenCount === 0) {
     await writeAppLog('企微推送', { 结果: '跳过', 原因: '无临期可切换账号且票据正常' });
-    return { ok: true, skipped: true, count: 0, text: built.text };
+    return { ok: true, skipped: true, count: 0, tokenCount: 0, text: built.text };
   }
   await sendNotify({ channel: cfg.channel, botId: cfg.botId, text: built.text });
   await writeAppLog('企微推送', {
@@ -235,7 +241,7 @@ export async function runExpiringNotify(opts = {}) {
     票据临期: built.tokenCount || undefined,
     强制: Boolean(opts.force) || undefined,
   });
-  return { ok: true, skipped: false, count: built.count, text: built.text };
+  return { ok: true, skipped: false, count: built.count, tokenCount: built.tokenCount, text: built.text };
 }
 
 /** 启动每日定时推送（默认本地 09:30）。 */

@@ -75,9 +75,16 @@ const els = {
   forceNewPassword2: document.getElementById('forceNewPassword2'),
   forcePasswordError: document.getElementById('forcePasswordError'),
   tabAccounts: document.getElementById('tabAccounts'),
+  tabCalendar: document.getElementById('tabCalendar'),
   tabReports: document.getElementById('tabReports'),
   tabLogs: document.getElementById('tabLogs'),
   tabUsers: document.getElementById('tabUsers'),
+  calGrid: document.getElementById('calGrid'),
+  calTitle: document.getElementById('calTitle'),
+  calHint: document.getElementById('calHint'),
+  btnCalPrev: document.getElementById('btnCalPrev'),
+  btnCalNext: document.getElementById('btnCalNext'),
+  btnCalToday: document.getElementById('btnCalToday'),
   tabHelp: document.getElementById('tabHelp'),
   btnAdd: document.getElementById('btnAdd'),
   btnEmptyAdd: document.getElementById('btnEmptyAdd'),
@@ -349,7 +356,8 @@ function syncNotifyFab(view) {
     view == null
       ? !els.tabAccounts?.classList.contains('hidden')
       : view === 'accounts';
-  const show = isAdmin() && onAccounts && accountStatusFilter === 'expiring';
+  const show =
+    isAdmin() && onAccounts && (accountStatusFilter === 'expiring' || accountStatusFilter === 'token');
   els.btnNotifyTest.classList.toggle('hidden', !show);
 }
 
@@ -569,20 +577,17 @@ function metaChips(member) {
     tokenExpText == null
       ? ''
       : `<span class="chip ${chipClassForTokenExp(member.tokenExpiresAt)}" title="${
-          tokenSoon ? '登录票据即将过期或已过期，请用「更新账号」重新 OAuth 登录' : '会话 Token 有效至'
+          tokenSoon ? '登录票据即将过期或已过期，请点「更新票据」重新 OAuth 登录' : '会话 Token 有效至'
         }">Token ${tokenSoon ? (tokenDays ? `${tokenDays}天后过期 · ` : '已过期 · ') : ''}${escapeHtml(tokenExpText)}</span>`;
-  const sourceChip =
-    member.source === 'manual'
-      ? '<span class="chip neutral" title="看板 OAuth 登录入池；仅改显示名不会标人工">人工</span>'
-      : '';
   const skipExpiringChip = member.skipExpiring
     ? '<span class="chip neutral" title="不参与临期筛选、企微推送与席位第二档；禁止切换">白名单</span>'
     : '';
+  const syncedAgo = formatAgo(member.lastSyncedAt);
   const syncedChip =
-    syncedText == null
+    syncedAgo == null
       ? '<span class="chip neutral">额度尚未更新</span>'
-      : `<span class="chip neutral" title="自动调用 API 获取额度的时间">额度更新 ${escapeHtml(syncedText)}</span>`;
-  return `${remainChip}${resetChip}${tokenChip}${sourceChip}${skipExpiringChip}${syncedChip}`;
+      : `<span class="chip neutral" title="自动调用 API 获取额度的时间：${escapeHtml(syncedText)}">刷新于 ${escapeHtml(syncedAgo)}</span>`;
+  return `${remainChip}${resetChip}${tokenChip}${skipExpiringChip}${syncedChip}`;
 }
 
 function personDetailHref(username) {
@@ -770,6 +775,11 @@ function renderAccountRow(member) {
           </div>
         </div>
         <div class="account-actions">
+          ${
+            isTokenExpiringSoon(member)
+              ? '<button type="button" class="btn sm warn" data-action="reauth" title="登录票据已过期或即将过期，打开浏览器重新 OAuth 登录并刷新">更新票据</button>'
+              : ''
+          }
           ${
             blocked
               ? `<button type="button" class="btn sm" disabled title="${escapeHtml(blocked)}">${escapeHtml(blocked)}</button>`
@@ -1080,6 +1090,86 @@ function filteredMembers() {
   return list;
 }
 
+/** 日历当前展示的月份（本地时区）。 */
+const calendarMonth = { y: new Date().getFullYear(), m: new Date().getMonth() };
+
+/** 本地日期键 YYYY-MM-DD；日历按本地日分桶，避免 UTC 零点附近的重置日错到前一天。 */
+function localDayKey(d) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** 订阅到期日历：把每个账号的额度重置日（resetIso）挂到对应日期格里。 */
+function renderCalendar() {
+  if (!els.calGrid) return;
+  const { y, m } = calendarMonth;
+  const byDay = new Map();
+  let unknown = 0;
+  for (const member of membersCache) {
+    const t = resetMs(member);
+    if (!Number.isFinite(t)) {
+      unknown += 1;
+      continue;
+    }
+    const key = localDayKey(new Date(t));
+    if (!byDay.has(key)) byDay.set(key, []);
+    byDay.get(key).push(member);
+  }
+  const first = new Date(y, m, 1);
+  const lead = (first.getDay() + 6) % 7; // 周一为一周起点
+  const daysInMonth = new Date(y, m + 1, 0).getDate();
+  const todayKey = localDayKey(new Date());
+  const weekdays = ['一', '二', '三', '四', '五', '六', '日']
+    .map((w) => `<div class="cal-wd">${w}</div>`)
+    .join('');
+  const cells = [];
+  for (let i = 0; i < lead; i += 1) cells.push('<div class="cal-cell cal-cell--pad"></div>');
+  let monthCount = 0;
+  for (let day = 1; day <= daysInMonth; day += 1) {
+    const key = localDayKey(new Date(y, m, day));
+    const items = byDay.get(key) || [];
+    monthCount += items.length;
+    const chips = items
+      .map((member) => {
+        const idn = accountIdentity(member, settings.privacyMode);
+        const days = daysUntil(member.lastSnapshot?.window?.resetIso);
+        const snap = member.lastSnapshot;
+        const planRaw = snap?.plan?.planName || snap?.plan?.membershipType || 'unknown';
+        const plan = formatPlanLabel(planRaw);
+        const cls = days == null || days > 7 ? '' : days <= 3 ? ' cal-item--hot' : ' cal-item--soon';
+        return `<a class="cal-item${cls}" href="/detail.html?id=${encodeURIComponent(member.id)}" title="${escapeHtml(
+          `${idn.title} · ${plan} · ${formatDateTime(member.lastSnapshot?.window?.resetIso)}`,
+        )}"><span class="badge plan ${planBadgeClass(planRaw)}">${escapeHtml(plan)}</span>${escapeHtml(idn.title)}</a>`;
+      })
+      .join('');
+    const cls = `cal-cell${key === todayKey ? ' cal-cell--today' : ''}${key < todayKey ? ' cal-cell--past' : ''}`;
+    cells.push(
+      `<div class="${cls}"><div class="cal-day">${day}${
+        items.length ? `<span class="cal-count">${items.length}</span>` : ''
+      }</div>${chips}</div>`,
+    );
+  }
+  els.calTitle.textContent = `${y} 年 ${m + 1} 月`;
+  els.calHint.textContent = `本月 ${monthCount} 个账号到期 / 额度重置；红 = 3 天内，橙 = 7 天内${
+    unknown ? `；另有 ${unknown} 个账号暂无到期日` : ''
+  }。`;
+  els.calGrid.innerHTML = weekdays + cells.join('');
+}
+
+/** @param {number} delta 月份偏移；0 回到本月 */
+function shiftCalendarMonth(delta) {
+  if (delta === 0) {
+    const now = new Date();
+    calendarMonth.y = now.getFullYear();
+    calendarMonth.m = now.getMonth();
+  } else {
+    const d = new Date(calendarMonth.y, calendarMonth.m + delta, 1);
+    calendarMonth.y = d.getFullYear();
+    calendarMonth.m = d.getMonth();
+  }
+  renderCalendar();
+}
+
 /** 同步筛选 Tab 的激活态与计数。 */
 function syncStatusFilterUi() {
   const all = membersCache.length;
@@ -1254,13 +1344,14 @@ function renderList() {
 }
 
 function showView(view) {
-  const allowed = new Set(['accounts', 'logs', 'help']);
+  const allowed = new Set(['accounts', 'calendar', 'logs', 'help']);
   if (isAdmin()) {
     allowed.add('users');
     allowed.add('reports');
   }
   const next = allowed.has(view) ? view : 'accounts';
   els.tabAccounts?.classList.toggle('hidden', next !== 'accounts');
+  els.tabCalendar?.classList.toggle('hidden', next !== 'calendar');
   els.tabReports?.classList.toggle('hidden', next !== 'reports');
   els.tabLogs?.classList.toggle('hidden', next !== 'logs');
   els.tabUsers?.classList.toggle('hidden', next !== 'users');
@@ -1271,6 +1362,7 @@ function showView(view) {
     b.classList.toggle('active', b.dataset.tab === next);
   });
   syncNotifyFab(next);
+  if (next === 'calendar') renderCalendar();
   if (next === 'logs') void loadLogs();
   if (next === 'reports' && isAdmin()) void loadActiveReport();
   if (next === 'users' && isAdmin()) void loadUsers();
@@ -1326,6 +1418,7 @@ async function load() {
   summaryCache = data.summary || {};
   recommendedSwitchId = data.recommendedSwitchId || null;
   renderList();
+  if (!els.tabCalendar?.classList.contains('hidden')) renderCalendar();
   if (!currentCursorChecked) await detectCurrentCursorAccount();
 }
 
@@ -3102,19 +3195,23 @@ function showOauthResultDialog(polled) {
 
 /**
  * 发起 OAuth：打开浏览器并轮询，成功后入池/更新。
+ * 卡片上的「更新票据」不经过弹窗，直接传 memberId 与按钮，且不改显示名。
+ * @param {{ memberId?: string, btn?: HTMLElement | null }} [quick]
  */
-async function startOauthMemberLogin() {
+async function startOauthMemberLogin(quick = {}) {
   if (oauthBusy) return;
   oauthBusy = true;
-  const displayName = els.displayName.value.trim();
-  setBusy(els.btnSaveMember, true, '等待登录…');
+  const btn = quick.btn || els.btnSaveMember;
+  const memberId = quick.memberId || editing?.id;
+  const displayName = quick.memberId ? '' : els.displayName.value.trim();
+  setBusy(btn, true, '等待登录…');
   if (els.oauthLoginHint) {
     els.oauthLoginHint.textContent = '正在打开浏览器，请在 Cursor 登录页完成登录…';
   }
   try {
     const body = {};
     if (displayName) body.displayName = displayName;
-    if (editing?.id) body.memberId = editing.id;
+    if (memberId) body.memberId = memberId;
     const started = await api('/api/members/oauth/start', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -3183,7 +3280,7 @@ async function startOauthMemberLogin() {
     }
     throw e;
   } finally {
-    setBusy(els.btnSaveMember, false);
+    setBusy(btn, false);
     oauthBusy = false;
   }
 }
@@ -3213,6 +3310,9 @@ els.statusFilter?.addEventListener('click', (event) => {
 });
 
 els.btnHelp.addEventListener('click', () => navigate('help'));
+els.btnCalPrev?.addEventListener('click', () => shiftCalendarMonth(-1));
+els.btnCalNext?.addEventListener('click', () => shiftCalendarMonth(1));
+els.btnCalToday?.addEventListener('click', () => shiftCalendarMonth(0));
 els.btnRestartGuide?.addEventListener('click', () => openOnboarding());
 els.btnAdd?.addEventListener('click', () => openMemberDialog());
 els.btnEmptyAdd?.addEventListener('click', () => openMemberDialog());
@@ -3605,9 +3705,7 @@ els.btnNotifyTest?.addEventListener('click', async () => {
   try {
     const data = await api('/api/notify/test', { method: 'POST', body: '{}' });
     toast(
-      data.skipped
-        ? '已推送（当前无临期可切换账号）'
-        : `已推送企微：${data.count || 0} 个可切换账号`,
+      `已推送企微：${data.count || 0} 个可切换账号，${data.tokenCount || 0} 个账号需换票据`,
     );
   } catch (e) {
     toast(e.message || String(e));
@@ -3693,6 +3791,15 @@ els.list.addEventListener('click', async (event) => {
         btn.classList.remove('busy');
         btn.disabled = false;
         btn.textContent = '↻';
+      }
+      return;
+    }
+
+    if (action === 'reauth') {
+      try {
+        await startOauthMemberLogin({ memberId: id, btn });
+      } catch (e) {
+        toast(e.message || String(e));
       }
       return;
     }

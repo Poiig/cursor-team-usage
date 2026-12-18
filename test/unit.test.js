@@ -3068,8 +3068,8 @@ test('wecom expiring notify: filter and body', async () => {
 
   const tokenBuilt = buildExpiringNotifyText({
     members: [
-      { id: 't1', tokenExpiresAt: new Date(now + 86400000).toISOString() },
-      { id: 't2', tokenExpiresAt: new Date(now - 1000).toISOString() },
+      { id: 't1', displayName: '张三', tokenExpiresAt: new Date(now + 86400000).toISOString() },
+      { id: 't2', email: 'li@x.com', tokenExpiresAt: new Date(now - 1000).toISOString() },
       { id: 't3', tokenExpiresAt: new Date(now + 10 * 86400000).toISOString() },
       { id: 't4', skipExpiring: true, tokenExpiresAt: new Date(now).toISOString() },
       { id: 't5' },
@@ -3078,7 +3078,10 @@ test('wecom expiring notify: filter and body', async () => {
   });
   assert.equal(tokenBuilt.count, 0);
   assert.equal(tokenBuilt.tokenCount, 2);
-  assert.match(tokenBuilt.text, /另有 2 个账号登录票据 3 天内过期或已过期/);
+  assert.match(tokenBuilt.text, /需要登录换票据的账号（2，票据 3 天内过期或已过期）/);
+  assert.match(tokenBuilt.text, /· 张三 · 即将过期/);
+  assert.match(tokenBuilt.text, /· li@x\.com · 已过期/);
+  assert.doesNotMatch(tokenBuilt.text, /t3|t4/);
 
   const delay = msUntilNextLocalTime(9, 30, Date.parse('2026-10-14T08:00:00'));
   assert.ok(delay > 0 && delay < 2 * 3600 * 1000);

@@ -33,6 +33,7 @@
             <button type="button" class="nav-item active" data-tab="accounts">账号</button>
             <button type="button" class="nav-item admin-only hidden" data-tab="reports">报表</button>
             <button type="button" class="nav-item" data-tab="logs">日志</button>
+            <button type="button" class="nav-item" data-tab="calendar">日历</button>
             <button type="button" class="nav-item admin-only hidden" data-tab="users">用户</button>
             <button type="button" class="nav-item" data-tab="help">说明</button>
             <button type="button" class="nav-item admin-only hidden" id="btnSettings" title="在线编辑 .env 并热重载">设置</button>
@@ -98,6 +99,20 @@
             <button type="button" class="btn primary" id="btnEmptyAdd">+ 添加账号</button>
           </div>
         </div>
+      </section>
+
+      <section class="panel calendar-panel hidden" id="tabCalendar">
+        <div class="panel-head">
+          <h2>订阅到期日历</h2>
+          <div class="toolbar">
+            <button type="button" class="btn icon" id="btnCalPrev" aria-label="上个月">‹</button>
+            <strong class="cal-title" id="calTitle"></strong>
+            <button type="button" class="btn icon" id="btnCalNext" aria-label="下个月">›</button>
+            <button type="button" class="btn" id="btnCalToday">今天</button>
+          </div>
+        </div>
+        <p class="hint" id="calHint"></p>
+        <div class="cal-grid" id="calGrid"></div>
       </section>
 
       <section class="panel reports-panel hidden" id="tabReports">
@@ -612,14 +627,14 @@
       </div>
     </dialog>
 
-    <!-- 仅管理员 +「临期」筛选时展示：右侧悬浮测推送 -->
+    <!-- 仅管理员 +「临期」/「票据」筛选时展示：右侧悬浮测推送 -->
     <button
       type="button"
       class="fab-notify hidden"
       id="btnNotifyTest"
-      title="向配置的企微机器人推送临期可切换账号摘要"
+      title="向配置的企微机器人推送临期可切换账号与需换票据账号摘要"
     >
-      测试企微推送
+      推送企微
     </button>
 
     <div id="toast" class="toast hidden" role="status"></div>
