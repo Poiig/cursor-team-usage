@@ -21,6 +21,7 @@ import {
   formatTokens,
   isFreePlan,
   isSyntheticBillingWindow,
+  isSessionRejected,
   isTokenExpiringSoon,
   needsReauth,
   loadSettings,
@@ -575,8 +576,9 @@ function metaChips(member) {
         }${escapeHtml(resetText)}</span>`;
   const tokenDays = daysUntil(member.tokenExpiresAt);
   const tokenSoon = isTokenExpiringSoon(member);
-  const tokenChip =
-    tokenExpText == null
+  const tokenChip = isSessionRejected(member)
+    ? `<span class="chip danger" title="Cursor 已吊销该会话（原有效期至 ${escapeHtml(tokenExpText || '未知')}），请点「更新票据」重新 OAuth 登录">Token 已过期</span>`
+    : tokenExpText == null
       ? ''
       : `<span class="chip ${chipClassForTokenExp(member.tokenExpiresAt)}" title="${
           tokenSoon ? '登录票据即将过期或已过期，请点「更新票据」重新 OAuth 登录' : '会话 Token 有效至'

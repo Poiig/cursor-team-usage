@@ -3073,14 +3073,21 @@ test('wecom expiring notify: filter and body', async () => {
       { id: 't3', tokenExpiresAt: new Date(now + 10 * 86400000).toISOString() },
       { id: 't4', skipExpiring: true, tokenExpiresAt: new Date(now).toISOString() },
       { id: 't5' },
+      {
+        id: 't6',
+        displayName: '王五',
+        tokenExpiresAt: new Date(now + 50 * 86400000).toISOString(),
+        lastError: '会话已失效，需重新登录',
+      },
     ],
     nowMs: now,
   });
   assert.equal(tokenBuilt.count, 0);
-  assert.equal(tokenBuilt.tokenCount, 2);
-  assert.match(tokenBuilt.text, /需要登录换票据的账号（2，票据 3 天内过期或已过期）/);
+  assert.equal(tokenBuilt.tokenCount, 3);
+  assert.match(tokenBuilt.text, /需要登录换票据的账号（3，票据 3 天内过期、已过期或被吊销）/);
   assert.match(tokenBuilt.text, /· 张三 · 即将过期/);
   assert.match(tokenBuilt.text, /· li@x\.com · 已过期/);
+  assert.match(tokenBuilt.text, /· 王五 · 已过期/);
   assert.doesNotMatch(tokenBuilt.text, /t3|t4/);
 
   const delay = msUntilNextLocalTime(9, 30, Date.parse('2026-10-14T08:00:00'));
@@ -4091,6 +4098,25 @@ test('The X Subscription 四档席位可分别配置，未配置的档沿用 X_M
   }
 });
 
+test('快照遇到 401 先重试一次再判鉴权失败', async () => {
+  const { fetchMemberSnapshotWithRetry } = await import('../src/cursor-api.js');
+  const realFetch = globalThis.fetch;
+  let meCalls = 0;
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/api/auth/me')) meCalls++;
+      return new Response(JSON.stringify({ error: 'not_authenticated' }), { status: 401 });
+    };
+    await assert.rejects(
+      fetchMemberSnapshotWithRetry('user_abc%3A%3Atoken', { authRetryDelayMs: 0 }),
+      { status: 401 },
+    );
+    assert.equal(meCalls, 2);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 test('needsReauth：临期或服务端吊销会话都要更新票据', async () => {
   const { needsReauth } = await import('../public/shared.js');
   const far = new Date(Date.now() + 40 * 86400000).toISOString();
@@ -4098,5 +4124,4 @@ test('needsReauth：临期或服务端吊销会话都要更新票据', async () 
   assert.equal(needsReauth({ tokenExpiresAt: far, lastError: '会话已失效，需重新登录' }), true);
   assert.equal(needsReauth({ tokenExpiresAt: far, lastError: 'not_authenticated (HTTP 401)' }), true);
   assert.equal(needsReauth({ tokenExpiresAt: far, lastError: 'fetch failed' }), false);
-  assert.equal(needsReauth({ tokenExpiresAt: new Date(Date.now() + 86400000).toISOString() }), true);
-});
+  assert.equal(needsReauth({ tokenExpiresAt: new Date(Date.now() + 86400000).toISOString() }), true);});

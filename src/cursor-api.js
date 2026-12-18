@@ -2051,14 +2051,22 @@ export async function fetchMemberUsageEvents(cookieValue, opts = {}) {
  * 整次快照外层再重试：单接口已重试仍可能整组 Promise.all 一起失败。
  * @param {string} cookieValue
  */
-export async function fetchMemberSnapshotWithRetry(cookieValue) {
+export async function fetchMemberSnapshotWithRetry(cookieValue, opts = {}) {
   const maxRetries = 2;
+  const authRetryDelayMs = opts.authRetryDelayMs ?? 3000;
+  let authRetried = false;
   let lastError;
   for (let attempt = 0; ; attempt++) {
     try {
       return await fetchMemberSnapshot(cookieValue);
     } catch (e) {
       lastError = e;
+      // Cursor 偶发对有效会话回 401，隔几秒再试一次，免得一次抖动就强制续票并标红
+      if (!authRetried && isCursorAuthFailure(e)) {
+        authRetried = true;
+        await sleep(authRetryDelayMs);
+        continue;
+      }
       if (attempt >= maxRetries || !isTransientCursorError(e)) throw e;
       await sleep(retryDelayMs(e, attempt));
     }

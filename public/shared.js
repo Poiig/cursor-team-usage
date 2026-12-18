@@ -309,12 +309,20 @@ export function isTokenExpiringSoon(member, nowMs = Date.now()) {
 const SESSION_REJECTED_RE = /会话已失效|需重新登录|not_authenticated|HTTP 40[13]|会话鉴权失效|设备绑定票据/;
 
 /**
- * 需要重新 OAuth 登录：JWT 临期，或 Cursor 已在服务端吊销会话。
- * 后者本地 exp 仍很长，只能靠同步错误判断。
- * @param {{ tokenExpiresAt?: string | null, lastError?: string | null } | null | undefined} member
+ * Cursor 已在服务端吊销会话：本地 JWT exp 仍很长，只能靠同步错误判断，展示上按已过期处理。
+ * @param {{ lastError?: string | null } | null | undefined} member
  */
-export function needsReauth(member) {
-  return isTokenExpiringSoon(member) || SESSION_REJECTED_RE.test(String(member?.lastError || ''));
+export function isSessionRejected(member) {
+  return SESSION_REJECTED_RE.test(String(member?.lastError || ''));
+}
+
+/**
+ * 需要重新 OAuth 登录：JWT 临期或会话已被吊销。
+ * @param {{ tokenExpiresAt?: string | null, lastError?: string | null } | null | undefined} member
+ * @param {number} [nowMs]
+ */
+export function needsReauth(member, nowMs = Date.now()) {
+  return isTokenExpiringSoon(member, nowMs) || isSessionRejected(member);
 }
 
 /**

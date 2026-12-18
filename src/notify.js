@@ -3,7 +3,7 @@
  * 配置 NOTIFY_CHANNEL + NOTIFY_BOT_ID；定时推送临期且额度充足、可切换的账号。
  */
 
-import { computeUsagePace, isTokenExpiringSoon, TOKEN_EXPIRY_WARN_DAYS } from '../public/shared.js';
+import { computeUsagePace, isSessionRejected, needsReauth, TOKEN_EXPIRY_WARN_DAYS } from '../public/shared.js';
 import { enrichMembersWithPresence } from './account-presence.js';
 import { isExpiringMember, switchBlockReason, usageTotalPercentOf } from './account-switch.js';
 import { getNotifyConfig, isWeeklyUsageSnapshot } from './config.js';
@@ -152,15 +152,15 @@ export function buildExpiringNotifyText(input) {
   }
   // 白名单账号约定禁推送，票据提醒同样跳过；这里点名账号，方便对应的人直接去换票据
   const tokenMembers = (input.members || []).filter(
-    (m) => !m?.skipExpiring && isTokenExpiringSoon(m, nowMs),
+    (m) => !m?.skipExpiring && needsReauth(m, nowMs),
   );
   const tokenCount = tokenMembers.length;
   if (tokenCount) {
     lines.push('');
-    lines.push(`需要登录换票据的账号（${tokenCount}，票据 ${TOKEN_EXPIRY_WARN_DAYS} 天内过期或已过期）：`);
+    lines.push(`需要登录换票据的账号（${tokenCount}，票据 ${TOKEN_EXPIRY_WARN_DAYS} 天内过期、已过期或被吊销）：`);
     for (const m of tokenMembers.slice(0, 15)) {
       const name = m.displayName || m.email || m.lastSnapshot?.email || m.id;
-      const expired = Date.parse(m.tokenExpiresAt || '') <= nowMs;
+      const expired = isSessionRejected(m) || Date.parse(m.tokenExpiresAt || '') <= nowMs;
       lines.push(`· ${name} · ${expired ? '已过期' : '即将过期'}`);
     }
     if (tokenCount > 15) lines.push(`…另有 ${tokenCount - 15} 个账号，详见看板`);

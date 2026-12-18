@@ -21,6 +21,7 @@ import {
   formatPlanLabel,
   formatSpendPart,
   formatTokens,
+  isSessionRejected,
   isSyntheticBillingWindow,
   loadSettings,
   money,
@@ -380,7 +381,11 @@ function renderDetailMeta(member) {
       }${escapeHtml(resetText)}</span>`,
     );
   }
-  if (tokenExpText) {
+  if (isSessionRejected(member)) {
+    chips.push(
+      `<span class="chip danger" title="Cursor 已吊销该会话（原有效期至 ${escapeHtml(tokenExpText || '未知')}），需重新 OAuth 登录">Token 已过期</span>`,
+    );
+  } else if (tokenExpText) {
     chips.push(
       `<span class="chip ${chipClassForTokenExp(member.tokenExpiresAt)}" title="会话 Token 有效至">Token ${escapeHtml(tokenExpText)}</span>`,
     );
