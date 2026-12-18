@@ -4090,3 +4090,13 @@ test('The X Subscription 四档席位可分别配置，未配置的档沿用 X_M
     await loadAppConfig();
   }
 });
+
+test('needsReauth：临期或服务端吊销会话都要更新票据', async () => {
+  const { needsReauth } = await import('../public/shared.js');
+  const far = new Date(Date.now() + 40 * 86400000).toISOString();
+  assert.equal(needsReauth({ tokenExpiresAt: far }), false);
+  assert.equal(needsReauth({ tokenExpiresAt: far, lastError: '会话已失效，需重新登录' }), true);
+  assert.equal(needsReauth({ tokenExpiresAt: far, lastError: 'not_authenticated (HTTP 401)' }), true);
+  assert.equal(needsReauth({ tokenExpiresAt: far, lastError: 'fetch failed' }), false);
+  assert.equal(needsReauth({ tokenExpiresAt: new Date(Date.now() + 86400000).toISOString() }), true);
+});

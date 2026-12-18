@@ -306,6 +306,17 @@ export function isTokenExpiringSoon(member, nowMs = Date.now()) {
   return Number.isFinite(t) && t - nowMs <= TOKEN_EXPIRY_WARN_DAYS * 86400000;
 }
 
+const SESSION_REJECTED_RE = /会话已失效|需重新登录|not_authenticated|HTTP 40[13]|会话鉴权失效|设备绑定票据/;
+
+/**
+ * 需要重新 OAuth 登录：JWT 临期，或 Cursor 已在服务端吊销会话。
+ * 后者本地 exp 仍很长，只能靠同步错误判断。
+ * @param {{ tokenExpiresAt?: string | null, lastError?: string | null } | null | undefined} member
+ */
+export function needsReauth(member) {
+  return isTokenExpiringSoon(member) || SESSION_REJECTED_RE.test(String(member?.lastError || ''));
+}
+
 /**
  * 统计本地日历 [startMs, endMs] 闭区间内的工作日（周一至周五）。
  * @param {number} startMs

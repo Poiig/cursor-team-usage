@@ -22,6 +22,7 @@ import {
   isFreePlan,
   isSyntheticBillingWindow,
   isTokenExpiringSoon,
+  needsReauth,
   loadSettings,
   money,
   TOKEN_EXPIRY_WARN_DAYS,
@@ -777,8 +778,8 @@ function renderAccountRow(member) {
         </div>
         <div class="account-actions">
           ${
-            isTokenExpiringSoon(member)
-              ? '<button type="button" class="btn sm warn" data-action="reauth" title="登录票据已过期或即将过期，打开浏览器重新 OAuth 登录并刷新">更新票据</button>'
+            needsReauth(member)
+              ? '<button type="button" class="btn sm warn" data-action="reauth" title="登录票据已过期、即将过期或已被 Cursor 吊销，打开浏览器重新 OAuth 登录并刷新">更新票据</button>'
               : ''
           }
           ${
@@ -817,7 +818,7 @@ function renderSummary(summary) {
   const speedingCount = membersCache.filter(isSpeedingMember).length;
   const expiringCount = membersCache.filter(isExpiringMember).length;
   const badCount = membersCache.filter(isAbnormalMember).length;
-  const tokenCount = membersCache.filter((m) => isTokenExpiringSoon(m)).length;
+  const tokenCount = membersCache.filter((m) => needsReauth(m)).length;
   els.summary.innerHTML = `
     <button type="button" class="stat stat-click" id="btnFilterAll" title="查看全部账号">
       <p class="label">账号</p>
@@ -1050,7 +1051,7 @@ function filteredMembers() {
     if (accountStatusFilter === 'speeding' && !isSpeedingMember(m)) return false;
     if (accountStatusFilter === 'expiring' && !isExpiringMember(m)) return false;
     if (accountStatusFilter === 'error' && !isAbnormalMember(m)) return false;
-    if (accountStatusFilter === 'token' && !isTokenExpiringSoon(m)) return false;
+    if (accountStatusFilter === 'token' && !needsReauth(m)) return false;
     if (!q) return true;
     return `${m.displayName} ${m.email || ''} ${m.userId || ''}`.toLowerCase().includes(q);
   });
@@ -1194,7 +1195,7 @@ function syncStatusFilterUi() {
   const expiring = membersCache.filter(isExpiringMember).length;
   const speeding = membersCache.filter(isSpeedingMember).length;
   const ok = membersCache.filter(isOkMember).length;
-  const token = membersCache.filter((m) => isTokenExpiringSoon(m)).length;
+  const token = membersCache.filter((m) => needsReauth(m)).length;
   els.statusFilter?.querySelectorAll('.filter-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.status === accountStatusFilter);
   });
