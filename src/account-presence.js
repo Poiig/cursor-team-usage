@@ -106,15 +106,12 @@ export function maxUsersForMember(member) {
     const weekly =
       member?.lastSnapshot?.plan?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY' ||
       member?.lastSnapshot?.planMeters?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY';
-    if (
-      plan === 'plus' ||
-      plan.includes('premium') ||
-      plan.includes('super') ||
-      (plan.includes('ultra') && weekly) ||
-      weekly
-    ) {
-      tier = limits.x;
-    }
+    // 套餐名精确到档；周池但名字认不出时用通用 X 档
+    if (plan === 'plus') tier = limits.xPlus;
+    else if (plan.includes('premium')) tier = limits.xPremium;
+    else if (plan.includes('super')) tier = limits.xSuper;
+    else if (plan.includes('ultra') && weekly) tier = limits.xUltra;
+    else if (weekly) tier = limits.x;
   }
   if (!tier) return null;
   // 临期白名单不走第二档；其余与看板「临期」同口径（周订用独立阈值）

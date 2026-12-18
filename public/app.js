@@ -219,16 +219,8 @@ let EXPIRING_WITHIN_DAYS_WEEKLY = 4;
 
 /** 服务端 BLOCK_SPEEDING_SWITCH：开启后非临期的超速账号不可切换。 */
 let serverBlockSpeedingSwitch = false;
-/** 服务端 BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT：管理员是否可仍切换非临期超速号。 */
-let serverBlockSpeedingSwitchAdminExempt = true;
-
 function isAdmin() {
   return currentUser?.role === 'admin';
-}
-
-/** 当前用户是否豁免「禁止切换超速账号」。 */
-function isSpeedingSwitchAdminExempt() {
-  return isAdmin() && serverBlockSpeedingSwitchAdminExempt;
 }
 
 /** Free 套餐：归入异常，便于从可用池里清出去；报表也不计。 */
@@ -294,13 +286,22 @@ function switchBlockReason(member) {
   // 临期号即使超速也可切：重置在即，拦切会浪费剩余额度
   if (
     serverBlockSpeedingSwitch &&
-    !isSpeedingSwitchAdminExempt() &&
     isSpeedingMember(member) &&
     !isExpiringMember(member)
   ) {
     return '账号超速，暂不可切换';
   }
   return '';
+}
+
+/**
+ * 当前用户能否切到该号。管理员不受白名单 / 额满 / 席位 / 超速等策略限制，
+ * 推荐切换仍按普通规则挑，避免把人推到满员或超速的号上。
+ */
+function switchBlockReasonForMe(member) {
+  if (!isAdmin()) return switchBlockReason(member);
+  if (!member) return '账号不存在';
+  return member.id === currentCursorMemberId ? '当前正在使用' : '';
 }
 
 /** 正常 = 非异常、非临期、非超速。 */
@@ -725,8 +726,9 @@ function renderAccountRow(member) {
   const statusBadge = statusBadgeHtml(member);
 
   const idn = accountIdentity(member, settings.privacyMode);
-  const blocked = switchBlockReason(member);
-  const isRecommended = member.id === recommendedSwitchId && !blocked;
+  const policyBlocked = switchBlockReason(member);
+  const blocked = switchBlockReasonForMe(member);
+  const isRecommended = member.id === recommendedSwitchId && !policyBlocked;
   const isCurrent = member.id === currentCursorMemberId;
   const err = member.lastError
     ? `<div class="error-box">${escapeHtml(member.lastError)}</div>`
@@ -771,7 +773,7 @@ function renderAccountRow(member) {
           ${
             blocked
               ? `<button type="button" class="btn sm" disabled title="${escapeHtml(blocked)}">${escapeHtml(blocked)}</button>`
-              : `<button type="button" class="btn sm primary" data-action="switch" title="切换本机 Cursor 到此账号">${isRecommended ? '推荐切换' : '切换'}</button>`
+              : `<button type="button" class="btn sm primary" data-action="switch" title="${escapeHtml(policyBlocked ? `管理员不受限：${policyBlocked}` : '切换本机 Cursor 到此账号')}">${isRecommended ? '推荐切换' : '切换'}</button>`
           }
           <button type="button" class="btn icon" data-action="rules" title="查看用户规则" aria-label="查看用户规则"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
           <button type="button" class="btn icon" data-action="refresh" title="刷新">↻</button>
@@ -1756,7 +1758,6 @@ async function ensurePasswordPolicy() {
       EXPIRING_WITHIN_DAYS_WEEKLY = Math.floor(weeklyDays);
     }
     serverBlockSpeedingSwitch = Boolean(me.blockSpeedingSwitch);
-    serverBlockSpeedingSwitchAdminExempt = me.blockSpeedingSwitchAdminExempt !== false;
     pluginGateState = me.pluginGate || null;
     if (me.latestPluginVersion) {
       extensionMeta = { ...(extensionMeta || {}), version: me.latestPluginVersion };
@@ -2942,18 +2943,19 @@ async function restoreLastLocalAccount() {
 async function switchMember(id, btn) {
   const member = membersCache.find((m) => m.id === id);
   const label = member?.displayName || member?.email || id;
-  const blocked = switchBlockReason(member);
+  const blocked = switchBlockReasonForMe(member);
   if (blocked) {
     toast(`${label}：${blocked}`);
     return;
   }
+  const policyBlocked = switchBlockReason(member);
   if (
     !confirm(
       `切换到「${label}」？\n剩余额度：${
         remainingPercent(member)?.toFixed(1) ?? '未知'
       }% · 使用人：${Number(member?.activeUserCount || 0)}/${
         member?.maxUsers ?? '不限'
-      }`,
+      }${policyBlocked ? `\n注意：${policyBlocked}（管理员不受限，仍可切换）` : ''}`,
     )
   ) {
     return;
@@ -3801,9 +3803,6 @@ async function saveEnvSettings() {
     const restart = Array.isArray(data.restartRequired) ? data.restartRequired : [];
     if (typeof data.blockSpeedingSwitch === 'boolean') {
       serverBlockSpeedingSwitch = data.blockSpeedingSwitch;
-    }
-    if (typeof data.blockSpeedingSwitchAdminExempt === 'boolean') {
-      serverBlockSpeedingSwitchAdminExempt = data.blockSpeedingSwitchAdminExempt;
     }
     toast(
       restart.length

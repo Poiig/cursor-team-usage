@@ -7,7 +7,6 @@ import { randomUUID } from 'node:crypto';
 import { computeUsagePace } from '../public/shared.js';
 import {
   getBlockSpeedingSwitch,
-  getBlockSpeedingSwitchAdminExempt,
   getExpiringWithinDaysForSnapshot,
 } from './config.js';
 import { decodeJwtPayload, jwtFromCookie, sessionFromCookie } from './auth.js';
@@ -249,14 +248,16 @@ function isSpeedingMember(member, nowMs = Date.now()) {
 
 /**
  * 切换前的统一可用性检查。额度已用完、尚无额度数据、同步异常或 Free 都不能切换。
- * 开启 BLOCK_SPEEDING_SWITCH 时，非临期的超速账号不可切换（管理员可按配置豁免）；
+ * 开启 BLOCK_SPEEDING_SWITCH 时，非临期的超速账号不可切换；
  * 临期账号即使超速仍可切换，避免重置前浪费剩余额度。
+ * 管理员不受以上任何限制，需要时可手动把人切到任意号。
  * @param {any} member
  * @param {{ isAdmin?: boolean, nowMs?: number }} [opts]
  * @returns {string | null}
  */
 export function switchBlockReason(member, opts = {}) {
   if (!member) return '成员不存在';
+  if (opts.isAdmin) return null;
   // 与临期/推送同一白名单：入名单即不可切
   if (member.skipExpiring) return '该账号在白名单中，禁止切换';
   if (isFreePlanMember(member)) return 'Free 套餐不可用，请换号';
@@ -272,10 +273,8 @@ export function switchBlockReason(member, opts = {}) {
   }
   if (getBlockSpeedingSwitch()) {
     const nowMs = opts.nowMs ?? Date.now();
-    const adminExempt = Boolean(opts.isAdmin) && getBlockSpeedingSwitchAdminExempt();
     // 临期优先：重置在即，超速拦切会空耗额度；席位第二档也鼓励临期号多用
     if (
-      !adminExempt &&
       isSpeedingMember(member, nowMs) &&
       !isExpiringMember(member, nowMs)
     ) {

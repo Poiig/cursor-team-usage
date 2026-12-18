@@ -37,6 +37,7 @@ export const DEFAULT_ACCESS_KEY = 'ctu-change-me';
  *   proMaxUsers: SeatLimit,
  *   proPlusMaxUsers: SeatLimit,
  *   xMaxUsers: SeatLimit,
+ *   xTierMaxUsers: Partial<Record<'plus' | 'premium' | 'super' | 'ultra', SeatLimit>>,
  *   notifyChannel: string,
  *   notifyBotId: string,
  *   notifyHour: number,
@@ -44,7 +45,6 @@ export const DEFAULT_ACCESS_KEY = 'ctu-change-me';
  *   expiringWithinDays: number,
  *   expiringWithinDaysWeekly: number,
  *   blockSpeedingSwitch: boolean,
- *   blockSpeedingSwitchAdminExempt: boolean,
  * }} AppConfig
  */
 
@@ -63,6 +63,7 @@ let runtime = {
   proMaxUsers: { normal: 3, expiring: 3 },
   proPlusMaxUsers: { normal: 5, expiring: 5 },
   xMaxUsers: { normal: 3, expiring: 3 },
+  xTierMaxUsers: {},
   notifyChannel: '',
   notifyBotId: '',
   notifyHour: 9,
@@ -70,7 +71,6 @@ let runtime = {
   expiringWithinDays: 7,
   expiringWithinDaysWeekly: 4,
   blockSpeedingSwitch: false,
-  blockSpeedingSwitchAdminExempt: true,
 };
 
 /**
@@ -158,6 +158,7 @@ function defaults() {
     proMaxUsers: { normal: 3, expiring: 3 },
     proPlusMaxUsers: { normal: 5, expiring: 5 },
     xMaxUsers: { normal: 3, expiring: 3 },
+    xTierMaxUsers: {},
     notifyChannel: '',
     notifyBotId: '',
     notifyHour: 9,
@@ -165,7 +166,6 @@ function defaults() {
     expiringWithinDays: 7,
     expiringWithinDaysWeekly: 4,
     blockSpeedingSwitch: false,
-    blockSpeedingSwitchAdminExempt: true,
   };
 }
 
@@ -232,16 +232,16 @@ function configFromProcessEnv() {
   if (xRaw != null && xRaw !== '') {
     next.xMaxUsers = parseSeatLimit(xRaw, 3);
   }
+  // 各档单独配置；未配置的档沿用 X_MAX_USERS
+  next.xTierMaxUsers = {};
+  for (const tier of ['plus', 'premium', 'super', 'ultra']) {
+    const raw = process.env[`X_${tier.toUpperCase()}_MAX_USERS`];
+    if (raw != null && raw !== '') {
+      next.xTierMaxUsers[tier] = parseSeatLimit(raw, next.xMaxUsers.normal);
+    }
+  }
   if (process.env.BLOCK_SPEEDING_SWITCH != null && process.env.BLOCK_SPEEDING_SWITCH !== '') {
     next.blockSpeedingSwitch = parseBoolFlag(process.env.BLOCK_SPEEDING_SWITCH);
-  }
-  if (
-    process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT != null &&
-    process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT !== ''
-  ) {
-    next.blockSpeedingSwitchAdminExempt = parseBoolFlag(
-      process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT,
-    );
   }
   if (process.env.NOTIFY_CHANNEL != null) {
     next.notifyChannel = String(process.env.NOTIFY_CHANNEL).trim().toLowerCase();
@@ -484,17 +484,16 @@ export function getAccountUserLimits() {
     pro: { ...config.proMaxUsers },
     proPlus: { ...config.proPlusMaxUsers },
     x: { ...config.xMaxUsers },
+    xPlus: { ...(config.xTierMaxUsers.plus || config.xMaxUsers) },
+    xPremium: { ...(config.xTierMaxUsers.premium || config.xMaxUsers) },
+    xSuper: { ...(config.xTierMaxUsers.super || config.xMaxUsers) },
+    xUltra: { ...(config.xTierMaxUsers.ultra || config.xMaxUsers) },
   };
 }
 
-/** 是否禁止切换到非临期的超速账号；临期号仍可切。默认关闭。 */
+/** 是否禁止切换到非临期的超速账号；临期号仍可切，管理员不受限。默认关闭。 */
 export function getBlockSpeedingSwitch() {
   return Boolean(getAppConfig().blockSpeedingSwitch);
-}
-
-/** 管理员是否豁免「禁止切换非临期超速账号」；默认开启。 */
-export function getBlockSpeedingSwitchAdminExempt() {
-  return Boolean(getAppConfig().blockSpeedingSwitchAdminExempt);
 }
 
 /** 额度重置「临期」阈值（天，含到期日）；月订 / 非周池；看板筛选与企微推送共用。 */

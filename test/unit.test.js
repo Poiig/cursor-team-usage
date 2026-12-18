@@ -246,29 +246,10 @@ test('getBlockSpeedingSwitch 读取 BLOCK_SPEEDING_SWITCH', async () => {
   }
 });
 
-test('getBlockSpeedingSwitchAdminExempt 读取 BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT', async () => {
-  const { getBlockSpeedingSwitchAdminExempt } = await import('../src/config.js');
-  const prev = process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT;
-  try {
-    delete process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT;
-    await loadAppConfig();
-    assert.equal(getBlockSpeedingSwitchAdminExempt(), true);
-    process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT = 'false';
-    await loadAppConfig();
-    assert.equal(getBlockSpeedingSwitchAdminExempt(), false);
-  } finally {
-    if (prev === undefined) delete process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT;
-    else process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT = prev;
-    await loadAppConfig();
-  }
-});
-
 test('switchBlockReason：超速拦切，临期超速仍可切换', async () => {
   const { isExpiringMember, switchBlockReason } = await import('../src/account-switch.js');
   const prevBlock = process.env.BLOCK_SPEEDING_SWITCH;
-  const prevExempt = process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT;
   process.env.BLOCK_SPEEDING_SWITCH = 'true';
-  process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT = 'true';
   try {
     await loadAppConfig();
     // 周五中午：便于工作日节奏算超速
@@ -298,11 +279,20 @@ test('switchBlockReason：超速拦切，临期超速仍可切换', async () => 
     assert.match(switchBlockReason(speedingFar, { nowMs }), /超速/);
     assert.equal(switchBlockReason(speedingExpiring, { nowMs }), null);
     assert.equal(switchBlockReason(speedingFar, { isAdmin: true, nowMs }), null);
+    // 管理员不受白名单 / 额满 / 席位 / Free / 同步异常限制
+    const admin = { isAdmin: true, nowMs };
+    assert.equal(switchBlockReason({ ...speedingFar, skipExpiring: true }, admin), null);
+    assert.equal(switchBlockReason({ lastSnapshot: { meters: { totalPercentUsed: 100 } } }, admin), null);
+    assert.equal(
+      switchBlockReason({ ...speedingFar, maxUsers: 3, activeUserCount: 3 }, admin),
+      null,
+    );
+    assert.equal(switchBlockReason({ planName: 'Free', lastError: 'x' }, admin), null);
+    assert.match(switchBlockReason({ ...speedingFar, maxUsers: 3, activeUserCount: 3 }, { nowMs }), /人数已满/);
+    assert.equal(switchBlockReason(null, admin), '成员不存在');
   } finally {
     if (prevBlock === undefined) delete process.env.BLOCK_SPEEDING_SWITCH;
     else process.env.BLOCK_SPEEDING_SWITCH = prevBlock;
-    if (prevExempt === undefined) delete process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT;
-    else process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT = prevExempt;
     await loadAppConfig();
   }
 });
@@ -312,10 +302,8 @@ test('skipExpiring：白名单不判临期、不用席位第二档、不进推�
   const { maxUsersForMember } = await import('../src/account-presence.js');
   const { isExpiringSwitchableMember } = await import('../src/notify.js');
   const prevBlock = process.env.BLOCK_SPEEDING_SWITCH;
-  const prevExempt = process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT;
   const prevPro = process.env.PRO_MAX_USERS;
   process.env.BLOCK_SPEEDING_SWITCH = 'true';
-  process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT = 'false';
   process.env.PRO_MAX_USERS = '2,4';
   try {
     await loadAppConfig();
@@ -381,8 +369,6 @@ test('skipExpiring：白名单不判临期、不用席位第二档、不进推�
   } finally {
     if (prevBlock === undefined) delete process.env.BLOCK_SPEEDING_SWITCH;
     else process.env.BLOCK_SPEEDING_SWITCH = prevBlock;
-    if (prevExempt === undefined) delete process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT;
-    else process.env.BLOCK_SPEEDING_SWITCH_ADMIN_EXEMPT = prevExempt;
     if (prevPro === undefined) delete process.env.PRO_MAX_USERS;
     else process.env.PRO_MAX_USERS = prevPro;
     await loadAppConfig();
@@ -4072,4 +4058,32 @@ test('normalizePluginVersion 去掉 hook- 前缀供门禁比较', async () => {
   assert.equal(normalizePluginVersion('HOOK-0.2.36'), '0.2.36');
   assert.equal(normalizePluginVersion(''), '');
   assert.equal(normalizePluginVersion('bad version'), '');
+});
+
+test('The X Subscription 四档席位可分别配置，未配置的档沿用 X_MAX_USERS', async () => {
+  const { loadAppConfig } = await import('../src/config.js');
+  const { maxUsersForMember } = await import('../src/account-presence.js');
+  const keys = ['X_MAX_USERS', 'X_PLUS_MAX_USERS', 'X_PREMIUM_MAX_USERS', 'X_SUPER_MAX_USERS', 'X_ULTRA_MAX_USERS'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  process.env.X_MAX_USERS = '3';
+  process.env.X_PLUS_MAX_USERS = '1';
+  process.env.X_PREMIUM_MAX_USERS = '2';
+  process.env.X_SUPER_MAX_USERS = '5';
+  delete process.env.X_ULTRA_MAX_USERS;
+  try {
+    await loadAppConfig();
+    const weekly = { plan: { includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY' } };
+    const m = (planName) => ({ planName, lastSnapshot: weekly });
+    assert.equal(maxUsersForMember(m('Plus')), 1);
+    assert.equal(maxUsersForMember(m('Premium')), 2);
+    assert.equal(maxUsersForMember(m('Super')), 5);
+    assert.equal(maxUsersForMember(m('Ultra')), 3);
+    assert.equal(maxUsersForMember({ planName: 'Ultra', lastSnapshot: {} }), null);
+  } finally {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+    await loadAppConfig();
+  }
 });
