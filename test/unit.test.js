@@ -55,6 +55,10 @@ import {
   isUsageBasedCharge,
   eventBilledCents,
   spendCellFromEvents,
+  fetchV2BillingItems,
+  fetchMemberSnapshot,
+  isCursorRateLimited,
+  USAGE_EVENTS_PAGE_GAP_MS,
 } from '../src/cursor-api.js';
 import {
   formatPlanLabel,
@@ -1268,11 +1272,17 @@ test('请求失败时错误信息带上接口地址与真实原因', async () =>
       status: 401,
     });
 
-    globalThis.fetch = async () =>
-      new Response(JSON.stringify({ error: { code: 'rate_limited' } }), { status: 429 });
+    let rateLimitedCalls = 0;
+    globalThis.fetch = async () => {
+      rateLimitedCalls += 1;
+      return new Response(JSON.stringify({ error: { code: 'rate_limited' } }), { status: 429 });
+    };
     await assert.rejects(fetchMe(session), {
       message: `{"code":"rate_limited"} (HTTP 429): ${url}`,
     });
+    // 429 不在单次请求里连打，避免把限流打得更死
+    assert.equal(rateLimitedCalls, 1);
+    assert.equal(isCursorRateLimited({ status: 429 }), true);
 
     globalThis.fetch = async () => new Response('<html>Bad Gateway</html>', { status: 502 });
     await assert.rejects(fetchMe(session), { message: `HTTP 502: ${url}` });
@@ -4851,5 +4861,46 @@ test('库内事件汇总与 JS 逐条加总同口径', async () => {
     if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
     else process.env.SQLITE_PATH = prevSqlite;
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('用量事件翻页留间隔，快照遇到 429 不吞掉', async () => {
+  const session = { cookieValue: buildCookieValue('user_gap', 'h.p.s') };
+  const realFetch = globalThis.fetch;
+  try {
+    const stamps = [];
+    globalThis.fetch = async (url) => {
+      stamps.push(Date.now());
+      const u = String(url);
+      if (u.includes('cursor=')) {
+        return new Response(JSON.stringify({ data: [], pagination: { hasMore: false } }));
+      }
+      return new Response(
+        JSON.stringify({
+          data: [{ billingItemId: 'b1', eventTime: '2026-12-21T00:00:00.000Z', model: 'auto' }],
+          pagination: { hasMore: true, nextCursor: 'n1' },
+        }),
+      );
+    };
+    await fetchV2BillingItems(session, '2026-12-20T00:00:00.000Z', '2026-12-21T00:00:00.000Z');
+    assert.equal(stamps.length, 2);
+    assert.ok(stamps[1] - stamps[0] >= USAGE_EVENTS_PAGE_GAP_MS);
+
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/auth/me')) {
+        return new Response(JSON.stringify({ email: 'gap@example.com', name: 'gap' }));
+      }
+      if (u.includes('query-billing-items') || u.includes('get-filtered-usage-events')) {
+        return new Response(JSON.stringify({ error: 'Rate limit exceeded' }), { status: 429 });
+      }
+      return new Response(JSON.stringify({}));
+    };
+    await assert.rejects(
+      fetchMemberSnapshot(session.cookieValue),
+      (err) => isCursorRateLimited(err),
+    );
+  } finally {
+    globalThis.fetch = realFetch;
   }
 });

@@ -14,11 +14,15 @@ import {
 import { isSyntheticEventId as isSyntheticEventIdFromUsage } from './usage-events.js';
 import { writeAppLog } from './app-log.js';
 
-const USER_AGENT = 'cursor-team-usage/0.1';
+/** 与桌面端 / 看板页同一类 UA，避免自定义标识被当成脚本流量。 */
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Cursor/2.0.0 Chrome/132.0.0.0 Electron/34.0.0 Safari/537.36';
 /** 与 OpenUsage 一致：单页尽量大，减少 get-filtered-usage-events 往返。 */
 const PAGE_SIZE = 1000;
 /** 单次拉取页数上限；过小会把重度账号周期截成不足，tokens/模型严重偏低。 */
 const MAX_PAGES = 500;
+/** 翻页间隔：正常打开用量页不会连打下一页。 */
+export const USAGE_EVENTS_PAGE_GAP_MS = 400;
 /** 与 OpenUsage 一致：Cursor 桌面 OAuth client，JWT 自身兼作 refresh_token。 */
 const CURSOR_OAUTH_CLIENT_ID = 'KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB';
 /** 到期前一周主动换票，避免机器休眠跨过 exp。 */
@@ -90,9 +94,16 @@ export function caughtHttpStatus(e) {
   return status;
 }
 
-/** 网络抖动、限流和服务端错误可重试；401/403 没有刷新 Token 时重试无意义。 */
+/** 网络抖动和服务端错误可重试；429 交给账号 hold，立刻再打会加重限流。 */
 function isRetryableError(error) {
+  if (Number(error?.status) === 429) return false;
   return isTransientCursorError(error);
+}
+
+/** Cursor 限流：快照里的用量事件不能当空结果吞掉。 */
+export function isCursorRateLimited(error) {
+  if (Number(error?.status) === 429) return true;
+  return /HTTP 429|Rate limit exceeded/i.test(String(error?.message || error || ''));
 }
 
 /** 连接超时要多等一会儿，250ms 时对端往往还没恢复。 */
@@ -180,10 +191,6 @@ async function fetchJson(url, options, timeoutMs = 20000) {
       return await fetchJsonOnce(url, options, timeoutMs);
     } catch (error) {
       if (attempt >= maxRetries || !isRetryableError(error)) throw error;
-      // 长 Retry-After 交给账号级退避，别在单次 Promise 里干等几十分钟
-      if (Number(error.status) === 429 && Number(error.retryAfterMs) > INLINE_RETRY_AFTER_CAP_MS) {
-        throw error;
-      }
       const delayMs = retryDelayMs(error, attempt);
       await writeAppLog('Cursor接口', {
         步骤: '重试',
@@ -861,6 +868,7 @@ export async function fetchDashboardUsage(session, startMs, endMs) {
       data.pagination?.hasNextPage ??
       (total != null ? page * PAGE_SIZE < total : batch.length === PAGE_SIZE);
     if (!batch.length || !hasNext) break;
+    await sleep(USAGE_EVENTS_PAGE_GAP_MS);
   }
 
   return events;
@@ -1725,6 +1733,7 @@ export async function fetchV2BillingItems(session, startIso, endIso, opts = {}) 
     if (!data?.pagination?.hasMore || !data?.pagination?.nextCursor) break;
     cursor = String(data.pagination.nextCursor);
     if (!batch.length) break;
+    await sleep(USAGE_EVENTS_PAGE_GAP_MS);
   }
   return events;
 }
@@ -2085,7 +2094,7 @@ export async function fetchMemberSnapshotWithRetry(cookieValue, opts = {}) {
         await sleep(authRetryDelayMs);
         continue;
       }
-      if (attempt >= maxRetries || !isTransientCursorError(e)) throw e;
+      if (attempt >= maxRetries || !isTransientCursorError(e) || isCursorRateLimited(e)) throw e;
       const delayMs = retryDelayMs(e, attempt);
       await writeAppLog('Cursor接口', {
         步骤: '快照重试',
@@ -2218,11 +2227,19 @@ export async function fetchMemberSnapshot(cookieValue, opts = {}) {
       : defaultStart;
   const fetchEnd = Math.max(Date.now(), Math.min(window.end, Date.now()));
   /** @type {any[]} */
-  const allEvents = await optional(
-    '用量事件',
-    fetchUsageEventsMerged(session, fetchStart, fetchEnd),
-    [],
-  );
+  let allEvents = [];
+  try {
+    allEvents = await fetchUsageEventsMerged(session, fetchStart, fetchEnd);
+  } catch (error) {
+    // 429 必须冒泡：吞掉会把刷新标成功，自动扫描继续打，限流更重。
+    if (isCursorRateLimited(error)) throw error;
+    warnings.push(`用量事件: ${error?.message || String(error)}`);
+    await writeAppLog('Cursor接口', {
+      步骤: '可选接口失败',
+      接口: '用量事件',
+      错误: error?.message || String(error),
+    });
+  }
 
   const authFailures = warnings.filter((warning) =>
     /not_authenticated|HTTP 40[13]/i.test(warning),

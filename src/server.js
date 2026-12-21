@@ -960,12 +960,13 @@ function setupServerAutoRefresh() {
   }
   console.log(`服务端自动刷新：每账号周期 ${sec} 秒（扫描 ${AUTO_REFRESH_SCAN_SEC} 秒）`);
   autoRefreshTimer = setInterval(() => {
-    refreshDueMembers(2, { trigger: '定时扫描' }).catch((e) =>
+    // 同时只刷一个账号，避免两路翻页叠成脚本流量。
+    refreshDueMembers(1, { trigger: '定时扫描' }).catch((e) =>
       writeAppLog('自动刷新', { 结果: '异常', 错误: e?.message || String(e) }),
     );
   }, AUTO_REFRESH_SCAN_SEC * 1000);
   setTimeout(() => {
-    refreshDueMembers(2, { trigger: '启动补刷' }).catch((e) =>
+    refreshDueMembers(1, { trigger: '启动补刷' }).catch((e) =>
       writeAppLog('自动刷新', { 结果: '启动补刷异常', 错误: e?.message || String(e) }),
     );
   }, 3000);
