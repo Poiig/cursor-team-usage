@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CURSOR_AUTH_KEYS, readCursorAuthKeys } from './cursorAuthDb';
 import { unwrapCursorAuthToken } from './cursorSafeStorage';
+import { ctuWarn } from './ctuLog';
 
 export type LocalSession = {
   cookieValue: string;
@@ -152,7 +153,9 @@ export async function probeLocalSessionAuth(
     }
     if (data.membershipType || data.billingCycleStart || data.individualUsage) return true;
     return false;
-  } catch {
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    ctuWarn('extension', `本机会话探活网络失败 ${msg}`);
     return null;
   }
 }

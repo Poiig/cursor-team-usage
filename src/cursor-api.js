@@ -12,6 +12,7 @@ import {
   userIdFromSub,
 } from './auth.js';
 import { isSyntheticEventId as isSyntheticEventIdFromUsage } from './usage-events.js';
+import { writeAppLog } from './app-log.js';
 
 const USER_AGENT = 'cursor-team-usage/0.1';
 /** 与 OpenUsage 一致：单页尽量大，减少 get-filtered-usage-events 往返。 */
@@ -183,7 +184,15 @@ async function fetchJson(url, options, timeoutMs = 20000) {
       if (Number(error.status) === 429 && Number(error.retryAfterMs) > INLINE_RETRY_AFTER_CAP_MS) {
         throw error;
       }
-      await sleep(retryDelayMs(error, attempt));
+      const delayMs = retryDelayMs(error, attempt);
+      await writeAppLog('Cursor接口', {
+        步骤: '重试',
+        次数: attempt + 1,
+        等待毫秒: delayMs,
+        地址: url,
+        错误: error?.message || String(error),
+      });
+      await sleep(delayMs);
     }
   }
 }
@@ -2064,11 +2073,23 @@ export async function fetchMemberSnapshotWithRetry(cookieValue, opts = {}) {
       // Cursor 偶发对有效会话回 401，隔几秒再试一次，免得一次抖动就强制续票并标红
       if (!authRetried && isCursorAuthFailure(e)) {
         authRetried = true;
+        await writeAppLog('Cursor接口', {
+          步骤: '快照鉴权重试',
+          等待毫秒: authRetryDelayMs,
+          错误: e?.message || String(e),
+        });
         await sleep(authRetryDelayMs);
         continue;
       }
       if (attempt >= maxRetries || !isTransientCursorError(e)) throw e;
-      await sleep(retryDelayMs(e, attempt));
+      const delayMs = retryDelayMs(e, attempt);
+      await writeAppLog('Cursor接口', {
+        步骤: '快照重试',
+        次数: attempt + 1,
+        等待毫秒: delayMs,
+        错误: e?.message || String(e),
+      });
+      await sleep(delayMs);
     }
   }
   throw lastError;
@@ -2088,6 +2109,11 @@ export async function fetchMemberSnapshot(cookieValue) {
       return await promise;
     } catch (error) {
       warnings.push(`${label}: ${error?.message || String(error)}`);
+      await writeAppLog('Cursor接口', {
+        步骤: '可选接口失败',
+        接口: label,
+        错误: error?.message || String(error),
+      });
       return fallback;
     }
   };

@@ -14,7 +14,7 @@ import {
   isNewerVersion as isNewerVersionShared,
   reporterInstallFolderName,
 } from '../presence-skip.mjs';
-import { ctuWarn } from './ctuLog';
+import { ctuInfo, ctuWarn } from './ctuLog';
 import { OperatorProofError, readReporterConfig, reportPluginUpgrade } from './reporter';
 import { releaseUpdateLock, waitAcquireUpdateLock } from './updateLock';
 
@@ -216,6 +216,7 @@ export async function installFromBoardWithAccessKey(opts?: {
   if (meta.available === false) {
     throw new Error('看板镜像未附带插件资产');
   }
+  ctuInfo('extension', `升级开始 来源=${opts?.source || 'ide'} 目标=${meta.version || '?'}`);
   const url = `${config.apiBaseUrl}/api/agent/extension/vsix`;
   const lockSource = opts?.source || 'ide';
   if (!(await waitAcquireUpdateLock(lockSource))) {
@@ -234,6 +235,7 @@ export async function installFromBoardWithAccessKey(opts?: {
   }
   try {
     if (upgradeAlreadyOnDisk(opts?.fromVersion, meta.version)) {
+      ctuInfo('extension', `升级跳过下载：磁盘已是 ${meta.version}`);
       if (opts?.source) {
         await reportUpgradeBestEffort(config, {
           source: opts.source,
@@ -245,6 +247,7 @@ export async function installFromBoardWithAccessKey(opts?: {
       }
       return meta;
     }
+    ctuInfo('extension', `升级下载并安装 ${meta.version}`);
     await downloadAndInstallVsix(url, {
       'X-Access-Key': config.accessKey,
       'X-Console-User': config.operatorUsername,
@@ -312,10 +315,12 @@ export async function autoUpdateAndReload(extensionPath: string): Promise<void> 
       updateBusy = false;
       return;
     }
+    ctuInfo('extension', `自动更新 ${local.version} → ${remote.version}`);
     await installFromBoardWithAccessKey({
       source: 'ide',
       fromVersion: local.version,
     });
+    ctuInfo('extension', `自动更新完成，准备重载窗口 ${remote.version}`);
     await vscode.commands.executeCommand('workbench.action.reloadWindow');
   } catch (e) {
     updateBusy = false;

@@ -61,6 +61,11 @@ async function importLegacyJsonOnce() {
   } catch (e) {
     if (e && e.code !== 'ENOENT') {
       console.warn('[presence] 导入旧 JSON 失败:', e?.message || e);
+      const { writeAppLog } = await import('./app-log.js');
+      await writeAppLog('席位', {
+        步骤: '导入旧 JSON 失败',
+        错误: e?.message || String(e),
+      }).catch(() => {});
     }
   }
 }

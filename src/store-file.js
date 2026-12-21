@@ -442,6 +442,12 @@ export async function saveSyncResult(id, result) {
       await persistMemberBillingCycle(id, prevMember, result.snapshot, member.usagePercentHistory);
     } catch (e) {
       console.warn('[billing-cycles] 落库失败', id, e?.message || e);
+      const { writeAppLog } = await import('./app-log.js');
+      await writeAppLog('账单周期', {
+        步骤: '落库失败',
+        账号: id,
+        错误: e?.message || String(e),
+      }).catch(() => {});
     }
   }
   return toPublicMember(member);

@@ -93,6 +93,8 @@ async function appendLine(line) {
 export async function writeAppLog(action, fields = {}) {
   if (process.env.npm_lifecycle_event === 'test') return;
   const line = `[${formatTimestamp()}] [${action}]${formatFields(fields)}`;
+  // 同步打到 stdout：docker logs / 本机终端才能看到与 data/log 同一条运行轨迹
+  console.log(line);
   try {
     await insertAppLog(buildAppLogRow(action, fields, line));
   } catch (e) {

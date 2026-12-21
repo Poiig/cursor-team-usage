@@ -6,7 +6,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import * as vscode from 'vscode';
-import { ctuError } from './ctuLog';
+import { ctuError, ctuInfo } from './ctuLog';
 
 export type BridgeHandler = (ticketId: string) => void | Promise<void>;
 export type RestoreHandler = () => void | Promise<void>;
@@ -130,8 +130,13 @@ export function startLocalBridge(
     }
 
     if (req.method === 'POST' && !allowedOrigin) {
+      ctuError('bridge', `拒绝不受信任来源 origin=${origin || '(空)'} path=${url.pathname}`);
       writeCorsJson(res, cors, 403, { error: '不受信任的看板来源' });
       return;
+    }
+
+    if (req.method === 'POST') {
+      ctuInfo('bridge', `收到 ${url.pathname}`);
     }
 
     if (req.method === 'POST' && url.pathname === '/restore') {

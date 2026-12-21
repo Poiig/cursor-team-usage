@@ -1737,6 +1737,12 @@ const server = http.createServer(async (req, res) => {
         body?.operatorProof,
       );
       if (!operatorUsername) {
+        await writeAppLog('心跳', {
+          步骤: '拒绝',
+          使用人: body?.operatorUsername || undefined,
+          主机名: body?.hostname || undefined,
+          原因: reason,
+        });
         return sendJson(res, 401, {
           error: `插件使用人校验失败（${reason}），请在看板重新安装插件`,
           code: 'OPERATOR_PROOF',
@@ -1748,6 +1754,12 @@ const server = http.createServer(async (req, res) => {
         hostname: body?.hostname,
       });
       if (!view) {
+        await writeAppLog('心跳', {
+          步骤: '拒绝',
+          使用人: operatorUsername,
+          主机名: body?.hostname || undefined,
+          原因: '尚未安装个性化插件',
+        });
         return sendJson(res, 404, { error: '尚未安装个性化插件', code: 'PLUGIN_NOT_INSTALLED' });
       }
       const meta = await getExtensionBuildMeta();

@@ -418,9 +418,10 @@ function setupHeartbeat(context: vscode.ExtensionContext) {
         if (info.update) void autoUpdateAndReload(context.extensionPath);
       })
       .catch((e) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        ctuWarn('extension', `心跳失败 ${msg}`);
         // 网络抖动静默；签名无效会导致看板一直离线，必须让用户知道
         if (e instanceof OperatorProofError) {
-          ctuWarn('extension', `心跳被拒 ${e.message}`);
           updateStatus(`心跳被拒：${e.message}`);
           if (reporterInstallAwaitingReload(context.extensionPath)) {
             void promptReloadForNewSignature();

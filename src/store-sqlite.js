@@ -1228,6 +1228,12 @@ export async function saveSyncResult(id, result) {
       await persistMemberBillingCycle(id, member, result.snapshot, history);
     } catch (e) {
       console.warn('[billing-cycles] 落库失败', id, e?.message || e);
+      const { writeAppLog } = await import('./app-log.js');
+      await writeAppLog('账单周期', {
+        步骤: '落库失败',
+        账号: id,
+        错误: e?.message || String(e),
+      }).catch(() => {});
     }
   } else if (result.transient && member.lastSnapshot) {
     // 短暂网络失败：保留上次成功数据，不写红条；last_synced_at 不动以便扫描再刷

@@ -10,6 +10,7 @@ import path from 'node:path';
 import * as vscode from 'vscode';
 import type { LocalAuthPayload } from './authReader';
 import { writeCursorAuthPairs } from './cursorAuthDb';
+import { ctuInfo } from './ctuLog';
 
 export type { LocalAuthPayload };
 
@@ -53,6 +54,7 @@ export async function writeLocalCursorAuth(
   }
 
   const written = await writeCursorAuthPairs(dbPath, pairs);
+  ctuInfo('extension', `已写入本机登录态 keys=${written.join(',')}`);
   return { dbPath, written };
 }
 
@@ -280,6 +282,7 @@ function winSpawnViaSchtasks(cmdPath: string): void {
  * Windows 走 WMI，Mac 走 launchd；都要等旧进程退干净再启动，否则新实例会把自己交给旧进程然后退出。
  */
 export async function scheduleCursorRestart(): Promise<void> {
+  ctuInfo('restart', `准备重启 Grok Build platform=${process.platform}`);
   const delaySec = 2;
   const waitExitSec = 60;
   if (process.platform === 'win32') {
