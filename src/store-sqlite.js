@@ -749,6 +749,22 @@ export async function pruneSwitchLogs(max) {
 export async function prunePresenceBefore(isoCutoff) {
   return sideApi().prunePresenceBefore(isoCutoff);
 }
+/** @param {string} [memberId] */
+export async function listMemberSessions(memberId) {
+  return sideApi().listMemberSessions(memberId);
+}
+/** @param {string} id */
+export async function getMemberSession(id) {
+  return sideApi().getMemberSession(id);
+}
+/** @param {any} row */
+export async function saveMemberSession(row) {
+  return sideApi().saveMemberSession(row);
+}
+/** @param {string} memberId */
+export async function deleteMemberSessions(memberId) {
+  return sideApi().deleteMemberSessions(memberId);
+}
 
 export async function listMembers() {
   const rows = getAll('SELECT * FROM members ORDER BY created_at ASC');
@@ -887,6 +903,7 @@ export async function deleteMember(id) {
   if (!before) throw new Error('成员不存在');
   run('DELETE FROM usage_events WHERE member_id = ?', [id]);
   run('DELETE FROM member_billing_cycles WHERE member_id = ?', [id]);
+  await sideApi().deleteMemberSessions(id);
   run('DELETE FROM members WHERE id = ?', [id]);
   await persist();
 }

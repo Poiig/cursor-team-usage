@@ -44,6 +44,8 @@ export function setOAuthFetchForTests(fn) {
  *   verifier: string,
  *   displayName: string,
  *   memberId: string | null,
+ *   purpose: string,
+ *   batchId: string | null,
  *   createdAt: number,
  *   expiresAt: number,
  *   stage: 'pending' | 'done',
@@ -107,7 +109,7 @@ export function resetOAuthLoginsForTests() {
 
 /**
  * 开启一轮浏览器登录；返回授权 URL 供前端打开。
- * @param {{ displayName?: string, memberId?: string }} [input]
+ * @param {{ displayName?: string, memberId?: string, purpose?: string, batchId?: string }} [input]
  */
 export function startCursorOAuthLogin(input = {}) {
   pruneExpired();
@@ -122,6 +124,8 @@ export function startCursorOAuthLogin(input = {}) {
     verifier: pkce.verifier,
     displayName: String(input.displayName || '').trim(),
     memberId: String(input.memberId || '').trim() || null,
+    purpose: String(input.purpose || '').trim() || 'console',
+    batchId: String(input.batchId || '').trim() || null,
     createdAt: now,
     expiresAt: now + OAUTH_LOGIN_TTL_MS,
     stage: 'pending',
@@ -316,6 +320,8 @@ export async function pollCursorOAuthLogin(loginId) {
     displayName,
     typedDisplayName,
     memberId: session.memberId,
+    purpose: session.purpose,
+    batchId: session.batchId,
   };
   session.stage = 'done';
   session.result = result;

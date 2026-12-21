@@ -532,13 +532,31 @@
           <span class="switch-label">账号白名单（禁推送 / 禁切换）</span>
         </label>
         <p class="hint" id="oauthLoginHint">
-          将打开 Cursor 登录页；在浏览器完成登录后，看板会自动入池（约 5 分钟内有效）。
+          将打开多路 Cursor 登录页（默认 3 路，其中 1 路留给控制台）。请在同一账号下挨个确认，看板会校验票据有效期后入池。
         </p>
         <footer class="sheet-footer">
           <button type="button" class="btn hidden" id="btnSaveDisplayNameOnly">保存设置</button>
           <div class="sheet-footer-right">
             <button type="button" class="btn" id="btnDialogCancel">取消</button>
             <button type="button" class="btn primary" id="btnSaveMember">打开浏览器登录</button>
+          </div>
+        </footer>
+      </div>
+    </dialog>
+
+    <dialog id="slotDialog" class="sheet sheet-wide">
+      <div class="sheet-body">
+        <header>
+          <h3 id="slotDialogTitle">票据</h3>
+          <button type="button" class="icon-close" id="btnSlotDialogClose" aria-label="关闭">×</button>
+        </header>
+        <p class="hint" id="slotDialogHint">票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。</p>
+        <div id="slotDialogBody"></div>
+        <footer class="sheet-footer">
+          <button type="button" class="btn hidden" id="btnSlotDialogBack">返回</button>
+          <div class="sheet-footer-right">
+            <button type="button" class="btn" id="btnSlotDialogDismiss">关闭</button>
+            <button type="button" class="btn primary" id="btnSlotDialogAdd">添加票据</button>
           </div>
         </footer>
       </div>

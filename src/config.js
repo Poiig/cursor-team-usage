@@ -45,6 +45,7 @@ export const DEFAULT_ACCESS_KEY = 'ctu-change-me';
  *   expiringWithinDays: number,
  *   expiringWithinDaysWeekly: number,
  *   blockSpeedingSwitch: boolean,
+ *   sessionSlotCount: number,
  * }} AppConfig
  */
 
@@ -71,6 +72,7 @@ let runtime = {
   expiringWithinDays: 7,
   expiringWithinDaysWeekly: 4,
   blockSpeedingSwitch: false,
+  sessionSlotCount: 3,
 };
 
 /**
@@ -242,6 +244,10 @@ function configFromProcessEnv() {
   }
   if (process.env.BLOCK_SPEEDING_SWITCH != null && process.env.BLOCK_SPEEDING_SWITCH !== '') {
     next.blockSpeedingSwitch = parseBoolFlag(process.env.BLOCK_SPEEDING_SWITCH);
+  }
+  if (process.env.SESSION_SLOT_COUNT != null && process.env.SESSION_SLOT_COUNT !== '') {
+    const n = Number(process.env.SESSION_SLOT_COUNT);
+    if (Number.isFinite(n) && n >= 1) next.sessionSlotCount = Math.min(10, Math.floor(n));
   }
   if (process.env.NOTIFY_CHANNEL != null) {
     next.notifyChannel = String(process.env.NOTIFY_CHANNEL).trim().toLowerCase();
@@ -494,6 +500,12 @@ export function getAccountUserLimits() {
 /** 是否禁止切换到非临期的超速账号；临期号仍可切，管理员不受限。默认关闭。 */
 export function getBlockSpeedingSwitch() {
   return Boolean(getAppConfig().blockSpeedingSwitch);
+}
+
+/** 加号时默认开几路会话（含固定给控制台的 1 路）。 */
+export function getSessionSlotCount() {
+  const n = getAppConfig().sessionSlotCount;
+  return Number.isFinite(n) && n >= 1 ? Math.min(10, Math.floor(n)) : 3;
 }
 
 /** 额度重置「临期」阈值（天，含到期日）；月订 / 非周池；看板筛选与企微推送共用。 */

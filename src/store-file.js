@@ -67,6 +67,23 @@ function sideApi() {
   return side;
 }
 
+/** @param {string} [memberId] */
+export async function listMemberSessions(memberId) {
+  return sideApi().listMemberSessions(memberId);
+}
+/** @param {string} id */
+export async function getMemberSession(id) {
+  return sideApi().getMemberSession(id);
+}
+/** @param {any} row */
+export async function saveMemberSession(row) {
+  return sideApi().saveMemberSession(row);
+}
+/** @param {string} memberId */
+export async function deleteMemberSessions(memberId) {
+  return sideApi().deleteMemberSessions(memberId);
+}
+
 export async function loadPluginClientsMap() {
   return sideApi().loadPluginClientsMap();
 }
@@ -290,6 +307,7 @@ export async function deleteMember(id) {
   await writeStore(store);
   const cycles = await readBillingCycles();
   await writeBillingCycles(cycles.filter((r) => r.memberId !== id));
+  await sideApi().deleteMemberSessions(id);
 }
 
 /** file 驱动不持久化用量事件；接口保留以免门面报错。 */

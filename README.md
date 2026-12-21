@@ -82,7 +82,7 @@ DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/cursor_team_usage
 
 ### 部署机（Docker，GHCR / Docker Hub）
 
-直接拉取镜像，**不在本机构建**。每次推送 master 时 CI 会同时发布到 GHCR（`ghcr.io/poiig/cursor-team-usage`）和 Docker Hub（`poiigzhao/cursor-team-usage`），tag 为 `latest` 与 commit sha。`docker-compose.yml` 默认拉取 GHCR，想用 Docker Hub 时把 `image:` 改为 `poiigzhao/cursor-team-usage:latest`：
+直接拉取镜像，**不在本机构建**。推送 master 时 CI 发布 `latest` 与 commit sha；推送 `1.0` 分支时发布 `1.0`、`1.0-latest` 与 commit sha。镜像同时到 GHCR（`ghcr.io/poiig/cursor-team-usage`）和 Docker Hub（`poiigzhao/cursor-team-usage`）。`docker-compose.yml` 默认拉取 GHCR 的 `1.0-latest`，想用 Docker Hub 时把 `image:` 改为 `poiigzhao/cursor-team-usage:1.0-latest`：
 
 ```bash
 cp .env.example .env   # 按需填写 ACCESS_KEY 等
@@ -173,7 +173,7 @@ public/              列表 / 详情 / 登录页
 extension/           Reporter 扩展（打 VSIX）
 .env.example         配置模板 → 复制为 .env
 up.sh                本机 Node 启动（./up.sh / --dev）
-docker-compose.yml   拉取 ghcr.io/poiig/cursor-team-usage（部署机）
+docker-compose.yml   拉取 ghcr.io/poiig/cursor-team-usage:1.0-latest（部署机）
 scripts/             扩展安装脚本、本机读写 state.vscdb
 docs/screenshots/    README 截图
 data/                运行时数据（app.sqlite、log/ 操作日志，勿提交）

@@ -3,6 +3,8 @@
  * 多账号场景下每个账号各自一份 WorkosCursorSessionToken。
  */
 
+import { createHash } from 'node:crypto';
+
 /**
  * @typedef {{ cookieValue: string, userId: string }} CursorSession
  */
@@ -91,6 +93,17 @@ export function reportedUserId(body) {
 export function maskToken(cookieValue) {
   if (!cookieValue || cookieValue.length < 12) return '••••';
   return `••••${cookieValue.slice(-8)}`;
+}
+
+/**
+ * 把完整票据收成不可逆短 key，供控制台辨认各路，不回传 JWT。
+ * @param {string} cookieValue
+ */
+export function sessionDisplayKey(cookieValue) {
+  const jwt = jwtFromCookie(cookieValue) || String(cookieValue || '').trim();
+  if (!jwt) return '—';
+  const hex = createHash('sha256').update(jwt).digest('hex').slice(0, 16);
+  return `sk_${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}`;
 }
 
 /**

@@ -10,6 +10,7 @@ import {
   normalizeManualToken,
   sessionFromCookie,
   maskToken,
+  sessionDisplayKey,
   tokenExpiresAtIso,
 } from '../src/auth.js';
 import {
@@ -242,6 +243,10 @@ test('sessionFromCookie 抽出 userId', () => {
   const s = sessionFromCookie('user_xyz%3A%3Aabc');
   assert.equal(s?.userId, 'user_xyz');
   assert.ok(maskToken(s.cookieValue).includes('••••'));
+  const key = sessionDisplayKey('user_xyz%3A%3Aabc.def.ghi');
+  assert.match(key, /^sk_[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}$/);
+  assert.equal(key, sessionDisplayKey('user_xyz%3A%3Aabc.def.ghi'));
+  assert.notEqual(key, sessionDisplayKey('user_xyz%3A%3Aabc.def.other'));
 });
 
 test('parseSeatLimit 解析两档与单值', async () => {
@@ -1866,19 +1871,44 @@ test('切换报表汇总与 Total usage 快照', async () => {
   const { maxUsersForMember, resolvePresenceIdentity } = await import(
     '../src/account-presence.js'
   );
-  assert.equal(maxUsersForMember({ planName: 'Pro' }), 3);
-  assert.equal(maxUsersForMember({ planName: 'Pro+' }), 5);
-  assert.equal(maxUsersForMember({ planName: 'Free' }), null);
-  assert.equal(maxUsersForMember({ planName: 'Premium' }), 3);
-  assert.equal(maxUsersForMember({ membershipType: 'premium' }), 3);
-  assert.equal(maxUsersForMember({ planName: 'Plus' }), 3);
-  assert.equal(
-    maxUsersForMember({
-      planName: 'Ultra',
-      lastSnapshot: { plan: { includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY' } },
-    }),
-    3,
-  );
+  // 默认席位不受本机 .env 的 PRO_MAX_USERS 等影响，单独隔离再断言
+  {
+    const { loadAppConfig } = await import('../src/config.js');
+    const seatKeys = [
+      'PRO_MAX_USERS',
+      'PRO_PLUS_MAX_USERS',
+      'X_MAX_USERS',
+      'PREMIUM_MAX_USERS',
+      'X_PLUS_MAX_USERS',
+      'X_PREMIUM_MAX_USERS',
+      'X_SUPER_MAX_USERS',
+      'X_ULTRA_MAX_USERS',
+    ];
+    const prevSeat = Object.fromEntries(seatKeys.map((k) => [k, process.env[k]]));
+    for (const k of seatKeys) delete process.env[k];
+    try {
+      await loadAppConfig();
+      assert.equal(maxUsersForMember({ planName: 'Pro' }), 3);
+      assert.equal(maxUsersForMember({ planName: 'Pro+' }), 5);
+      assert.equal(maxUsersForMember({ planName: 'Free' }), null);
+      assert.equal(maxUsersForMember({ planName: 'Premium' }), 3);
+      assert.equal(maxUsersForMember({ membershipType: 'premium' }), 3);
+      assert.equal(maxUsersForMember({ planName: 'Plus' }), 3);
+      assert.equal(
+        maxUsersForMember({
+          planName: 'Ultra',
+          lastSnapshot: { plan: { includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY' } },
+        }),
+        3,
+      );
+    } finally {
+      for (const k of seatKeys) {
+        if (prevSeat[k] === undefined) delete process.env[k];
+        else process.env[k] = prevSeat[k];
+      }
+      await loadAppConfig();
+    }
+  }
   assert.deepEqual(
     resolvePresenceIdentity({
       username: '',
@@ -4168,4 +4198,130 @@ test('needsReauth：临期或服务端吊销会话都要更新票据', async () 
   assert.equal(needsReauth({ tokenExpiresAt: far, lastError: '会话已失效，需重新登录' }), true);
   assert.equal(needsReauth({ tokenExpiresAt: far, lastError: 'not_authenticated (HTTP 401)' }), true);
   assert.equal(needsReauth({ tokenExpiresAt: far, lastError: 'fetch failed' }), false);
-  assert.equal(needsReauth({ tokenExpiresAt: new Date(Date.now() + 86400000).toISOString() }), true);});
+  assert.equal(needsReauth({ tokenExpiresAt: new Date(Date.now() + 86400000).toISOString() }), true);
+});
+
+test('getSessionSlotCount 默认三路，含控制台一路', async () => {
+  const { getSessionSlotCount } = await import('../src/config.js');
+  const prev = process.env.SESSION_SLOT_COUNT;
+  delete process.env.SESSION_SLOT_COUNT;
+  try {
+    await loadAppConfig();
+    assert.equal(getSessionSlotCount(), 3);
+    process.env.SESSION_SLOT_COUNT = '5';
+    await loadAppConfig();
+    assert.equal(getSessionSlotCount(), 5);
+  } finally {
+    if (prev === undefined) delete process.env.SESSION_SLOT_COUNT;
+    else process.env.SESSION_SLOT_COUNT = prev;
+    await loadAppConfig();
+  }
+});
+
+test('localSessionExpiryState 与 summarizeSessions：过期路不算空闲', async () => {
+  const { localSessionExpiryState, summarizeSessions } = await import('../src/member-sessions.js');
+  const now = Date.parse('2026-12-21T00:00:00Z');
+  const liveJwt =
+    'eyJhbGciOiJub25lIn0.' +
+    Buffer.from(JSON.stringify({ sub: 'auth0|u1', exp: Math.floor(now / 1000) + 86400 })).toString(
+      'base64url',
+    ) +
+    '.x';
+  const deadJwt =
+    'eyJhbGciOiJub25lIn0.' +
+    Buffer.from(JSON.stringify({ sub: 'auth0|u1', exp: Math.floor(now / 1000) - 10 })).toString(
+      'base64url',
+    ) +
+    '.x';
+  const liveCookie = buildCookieValue('u1', liveJwt);
+  const deadCookie = buildCookieValue('u1', deadJwt);
+  assert.equal(localSessionExpiryState(liveCookie, now).ok, true);
+  assert.equal(localSessionExpiryState(deadCookie, now).ok, false);
+  const summary = summarizeSessions(
+    [
+      { role: 'console', cookieValue: liveCookie, status: 'idle' },
+      { id: 'a', role: 'seat', cookieValue: liveCookie, status: 'idle' },
+      { id: 'b', role: 'seat', cookieValue: liveCookie, status: 'occupied' },
+      { id: 'c', role: 'seat', cookieValue: deadCookie, status: 'idle' },
+    ],
+    now,
+  );
+  assert.equal(summary.switchableTotal, 3);
+  assert.equal(summary.switchableIdle, 1);
+  assert.equal(summary.switchableOccupied, 1);
+  assert.equal(summary.switchableDead, 1);
+  assert.match(summary.sessions[0].tokenKey, /^sk_/);
+  assert.equal(summary.sessions[0].tokenKey, sessionDisplayKey(liveCookie));
+});
+
+test('switchBlockReason：没有空闲可切换路时管理员也不能切', async () => {
+  const { switchBlockReason } = await import('../src/account-switch.js');
+  assert.match(
+    switchBlockReason({ switchableTotal: 0, switchableIdle: 0 }, { isAdmin: true }),
+    /请先添加票据/,
+  );
+  assert.match(
+    switchBlockReason({ switchableTotal: 2, switchableIdle: 0 }, { isAdmin: true }),
+    /没有空闲可切换路/,
+  );
+  assert.equal(
+    switchBlockReason(
+      {
+        switchableTotal: 2,
+        switchableIdle: 1,
+        lastSnapshot: { meters: { totalPercentUsed: 10 } },
+      },
+      { isAdmin: true },
+    ),
+    null,
+  );
+});
+
+test('member_sessions 可写入并按账号列出', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-sessions-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const now = new Date().toISOString();
+    await store.saveMemberSession({
+      id: 's1',
+      memberId: 'm1',
+      role: 'seat',
+      cookieValue: 'user_x%3A%3Atoken',
+      refreshToken: null,
+      tokenExpiresAt: now,
+      status: 'idle',
+      lastError: null,
+      occupiedHostname: null,
+      occupiedUsername: null,
+      reservedUntil: null,
+      ticketId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    const rows = await store.listMemberSessions('m1');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].role, 'seat');
+    await store.deleteMemberSessions('m1');
+    assert.equal((await store.listMemberSessions('m1')).length, 0);
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

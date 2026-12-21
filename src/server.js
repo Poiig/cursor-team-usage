@@ -3,6 +3,7 @@
  * 默认只监听 127.0.0.1，避免会话 Token 被局域网误访问。
  */
 
+import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import { copyFile, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -19,6 +20,7 @@ import {
   getNotifyConfig,
   getServerAutoRefreshSec,
   getBlockSpeedingSwitch,
+  getSessionSlotCount,
   getStoreDriver,
   loadAppConfig,
   parseEnvFile,
@@ -74,9 +76,11 @@ import {
   findMemberByUserId,
   getAllMembersInternal,
   getMemberInternal,
+  loadAccountPresenceMap,
   initStore,
   listAppLogs,
   listMembers,
+  listMemberSessions,
   listUsageEvents,
   pruneOperationalData,
   listBillingCycles,
@@ -91,6 +95,15 @@ import {
   archiveYesterdayPercents,
   msUntilNextLocalMidnight,
 } from './usage-percent-history.js';
+import {
+  addSeatSession,
+  enrichMemberSessions,
+  enrichMembersSessions,
+  recycleSeatForMemberHost,
+  recycleSeatsForHostname,
+  syncConsoleSessionFromMember,
+  renewMemberSessions,
+} from './member-sessions.js';
 import {
   claimAccountSwitch,
   createAccountSwitch,
@@ -127,7 +140,7 @@ import {
 } from './plugin-clients.js';
 import { recordPluginUpgrade } from './plugin-upgrade.js';
 import { listReportEvents, recordReportEvent } from './report-log.js';
-import { runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
+import { msUntilNextLocalTime, runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
 import { getPersonDetail } from './people.js';
 import {
   approveUser,
@@ -203,6 +216,10 @@ let logPruneTimer = null;
 let usagePercentArchiveTimer = null;
 /** @type {ReturnType<typeof setInterval> | null} */
 let usagePercentArchiveInterval = null;
+/** @type {ReturnType<typeof setTimeout> | null} */
+let dailyRenewTimer = null;
+/** @type {ReturnType<typeof setInterval> | null} */
+let dailyRenewInterval = null;
 /** 正在刷新的成员，避免上报与定时器重复拉同一账号。 */
 const refreshingIds = new Set();
 /** @type {Map<string, { untilMs: number, failCount: number }>} 账号级刷新 hold（进程内，重启清空） */
@@ -359,14 +376,14 @@ function buildTeamSummary(members) {
  * 临期/鉴权失败时换票并写回名册；每次真正打到换票（成功或失败）都落「续票」日志，冷却与未临期不记。
  * @param {string} id
  * @param {string} cookieValue
- * @param {{ force?: boolean }} [opts]
+ * @param {{ force?: boolean, trigger?: string }} [opts]
  */
 async function renewMemberCookie(id, cookieValue, opts = {}) {
   const member = await getMemberInternal(id);
   const force = opts.force === true;
   const logBase = {
     账号: memberLogLabel(member),
-    触发: force ? '鉴权失败强制续票' : '临期主动续票',
+    触发: opts.trigger || (force ? '鉴权失败强制续票' : '临期主动续票'),
     原有效期: tokenExpiresAtIso(cookieValue) || undefined,
     票型: isDeviceBoundRefreshToken(member?.refreshToken) ? '设备绑定(session_rt_)' : undefined,
   };
@@ -383,6 +400,7 @@ async function renewMemberCookie(id, cookieValue, opts = {}) {
   }
   if (!next?.cookieValue || next.cookieValue === cookieValue) return cookieValue;
   await updateMember(id, { sessionToken: next.cookieValue, refreshToken: next.refreshToken });
+  await syncConsoleSessionFromMember(id);
   await writeAppLog('续票', {
     ...logBase,
     结果: '成功',
@@ -726,6 +744,67 @@ function setupUsagePercentArchiveSchedule() {
       },
       24 * 3600 * 1000,
     );
+  }, delay);
+}
+
+/**
+ * 每天强制续一遍所有长票：IDE 在票龄约 7 天时会把长票转成设备绑定短票并吊销长票，
+ * 看板每天换出新票让票龄始终从 0 起算，到不了转换门槛。
+ * @param {{ trigger?: string }} [ctx]
+ */
+async function renewAllMemberCookies(ctx = {}) {
+  const members = await getAllMembersInternal();
+  let ok = 0;
+  let failed = 0;
+  let skipped = 0;
+  for (const m of members) {
+    // 设备绑定票看板换不了，续了也只会报 invalid_dpop_proof
+    if (!m.cookieValue || isDeviceBoundRefreshToken(m.refreshToken)) {
+      skipped += 1;
+      continue;
+    }
+    try {
+      const next = await renewMemberCookie(m.id, m.cookieValue, {
+        force: true,
+        trigger: ctx.trigger || '每日续票',
+      });
+      const seats = await renewMemberSessions(m.id, ctx.trigger || '每日续票');
+      if (next !== m.cookieValue || seats.ok > 0) ok += 1;
+      else failed += 1;
+    } catch {
+      // renewMemberCookie 已落日志，单个失败不影响其余账号
+      failed += 1;
+    }
+  }
+  await writeAppLog('每日续票', {
+    触发: ctx.trigger || '定时',
+    成功: ok,
+    失败: failed,
+    跳过: skipped,
+    更新: `完成：成功 ${ok} / 失败 ${failed} / 跳过 ${skipped}`,
+  });
+  return { ok, failed, skipped };
+}
+
+/** 每天本地 7:00 执行一次全员续票。 */
+function setupDailyRenewSchedule() {
+  if (dailyRenewTimer) {
+    clearTimeout(dailyRenewTimer);
+    dailyRenewTimer = null;
+  }
+  if (dailyRenewInterval) {
+    clearInterval(dailyRenewInterval);
+    dailyRenewInterval = null;
+  }
+  const run = () =>
+    renewAllMemberCookies({ trigger: '每日 07:00 续票' }).catch((e) =>
+      console.error('每日续票失败:', e?.message || e),
+    );
+  const delay = msUntilNextLocalTime(7, 0);
+  console.log(`每日续票：${Math.round(delay / 60000)} 分钟后（本地 07:00）`);
+  dailyRenewTimer = setTimeout(() => {
+    run();
+    dailyRenewInterval = setInterval(run, 24 * 3600 * 1000);
   }, delay);
 }
 
@@ -1641,6 +1720,13 @@ const server = http.createServer(async (req, res) => {
         body?.clientStartedAt,
       );
       if (applyPresence) {
+        const host = String(body?.hostname || '').trim();
+        if (host) {
+          const prev = (await loadAccountPresenceMap())[host.toLowerCase()];
+          if (prev?.memberId && prev.memberId !== member.id) {
+            await recycleSeatForMemberHost(prev.memberId, host);
+          }
+        }
         await recordAccountPresence({
           memberId: member.id,
           memberDisplayName: member.displayName,
@@ -1837,6 +1923,9 @@ const server = http.createServer(async (req, res) => {
           label: log.operatorUsername || log.hostname,
         });
       }
+      if (log.status === 'success' && log.hostname) {
+        await recycleSeatsForHostname(log.hostname, { exceptMemberId: log.memberId });
+      }
       await writeAppLog('恢复本机账号', {
         操作者: log.operatorUsername,
         账号: log.memberDisplayName || log.memberEmail || log.memberId,
@@ -1884,8 +1973,8 @@ const server = http.createServer(async (req, res) => {
         ),
       );
       // 列表也按本地事件校正今日用量（官方事件接口失败时快照可能被写成 0）
-      const members = await Promise.all(
-        named.map((m) => enrichPublicMemberFromEvents(m).then((row) => row || m)),
+      const members = await enrichMembersSessions(
+        await Promise.all(named.map((m) => enrichPublicMemberFromEvents(m).then((row) => row || m))),
       );
       const recommended = recommendSwitchMember(members);
       return sendJson(res, 200, {
@@ -1900,18 +1989,38 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 429, { error: '发起登录过于频繁，请稍后再试' });
       }
       const body = await readBody(req);
-      const started = startCursorOAuthLogin({
-        displayName: body?.displayName,
-        memberId: body?.memberId,
-      });
+      const memberId = String(body?.memberId || '').trim();
+      const purpose = String(body?.purpose || '').trim() || (memberId ? 'console' : 'batch');
+      const slotCount =
+        purpose === 'batch'
+          ? Math.min(10, Math.max(1, Number(body?.slotCount) || getSessionSlotCount()))
+          : 1;
+      const batchId = slotCount > 1 ? randomUUID() : null;
+      const logins = [];
+      for (let i = 0; i < slotCount; i++) {
+        logins.push(
+          startCursorOAuthLogin({
+            displayName: body?.displayName,
+            memberId: memberId || undefined,
+            purpose: slotCount > 1 ? (i === 0 ? 'console' : 'seat') : purpose,
+            batchId: batchId || undefined,
+          }),
+        );
+      }
       await writeAppLog('添加账号', {
         结果: '开始登录',
         来源: 'OAuth登录',
         操作者: req.consoleUser,
-        更新账号: body?.memberId ? String(body.memberId) : undefined,
+        更新账号: memberId || undefined,
         显示名: String(body?.displayName || '').trim() || undefined,
+        路数: slotCount,
       });
-      return sendJson(res, 200, started);
+      return sendJson(res, 200, {
+        ...logins[0],
+        batchId,
+        slotCount,
+        logins,
+      });
     }
 
     if (method === 'GET' && pathname === '/api/members/oauth/poll') {
@@ -1947,25 +2056,49 @@ const server = http.createServer(async (req, res) => {
         const displayName = String(got.displayName || '').trim() || got.email || 'Cursor';
         const typedName = String(got.typedDisplayName || '').trim();
         const session = sessionFromCookie(got.cookieValue);
+        const expiresAt = tokenExpiresAtIso(got.cookieValue);
+        if (!expiresAt || Date.parse(expiresAt) <= Date.now()) {
+          throw new Error('登录票据已过期，请重新确认登录');
+        }
+        if (isDeviceBoundRefreshToken(got.refreshToken)) {
+          throw new Error('拿到的是设备绑定票据，不能入池，请重新 OAuth 登录');
+        }
+        let purpose = String(got.purpose || 'console');
         const existing =
           (got.memberId && (await getMemberInternal(got.memberId))) ||
           (session?.userId ? await findMemberByUserId(session.userId) : null);
+        // 多路确认顺序不定：账号还没入池时，先到的一路当控制台票
+        if (got.batchId) purpose = existing?.id ? 'seat' : 'console';
         let member;
         let created = false;
         let source;
-        if (existing?.id) {
-          // 名册已有同一 Cursor 账号：续 Token；仅用户填了显示名才改名
+        if (purpose === 'seat') {
+          if (!existing?.id) throw new Error('请先添加账号再添加可切换票据');
+          if (session?.userId && existing.userId !== session.userId) {
+            throw new Error('添加票据时登录的不是当前账号');
+          }
+          member = existing;
+          await addSeatSession(
+            existing.id,
+            { cookieValue: got.cookieValue, refreshToken: got.refreshToken },
+            { replaceDead: true },
+          );
+          source = 'OAuth添加票据';
+        } else if (existing?.id) {
+          // 控制台路：更新名册主票；仅用户填了显示名才改名
           /** @type {{ sessionToken: string, displayName?: string, refreshToken?: string }} */
           const patch = { sessionToken: got.cookieValue, refreshToken: got.refreshToken };
           if (typedName) patch.displayName = typedName;
           member = await updateMember(existing.id, patch);
-          source = 'OAuth更新';
+          await syncConsoleSessionFromMember(existing.id);
+          source = purpose === 'console' && got.batchId ? 'OAuth登录' : 'OAuth更新';
         } else {
           member = await addMember({
             displayName,
             sessionToken: got.cookieValue,
             refreshToken: got.refreshToken,
           });
+          await syncConsoleSessionFromMember(member.id);
           created = true;
           source = 'OAuth登录';
         }
@@ -1975,22 +2108,25 @@ const server = http.createServer(async (req, res) => {
           来源: source,
           操作者: req.consoleUser,
           邮箱: got.email || undefined,
-          票据有效至: tokenExpiresAtIso(got.cookieValue) || undefined,
-          票型: isDeviceBoundRefreshToken(got.refreshToken) ? '设备绑定(session_rt_)' : '可续期',
+          票据有效至: expiresAt,
+          票型: '可续期',
         });
         claim.consume();
         // 用量拉取可能数分钟；先回 done 关掉「等待登录」，后台再刷
-        void refreshOne(member.id, {
-          source: '添加账号',
-          trigger: source,
-        }).catch((e) => {
-          console.warn('[oauth] 后台刷新失败', member.id, e?.message || e);
-        });
+        if (created || purpose !== 'seat') {
+          void refreshOne(member.id, {
+            source: '添加账号',
+            trigger: source,
+          }).catch((e) => {
+            console.warn('[oauth] 后台刷新失败', member.id, e?.message || e);
+          });
+        }
         return sendJson(res, created ? 201 : 200, {
           status: 'done',
-          member: toPublicMember(member),
+          member: await enrichMemberSessions(toPublicMember(member)),
           email: got.email || null,
           created,
+          purpose,
         });
       } catch (e) {
         claim.release();
@@ -2031,6 +2167,7 @@ const server = http.createServer(async (req, res) => {
           err.status = 404;
           throw err;
         }
+        await recycleSeatForMemberHost(id, hostname);
         await writeAppLog('移除使用人', {
           操作者: req.consoleUser,
           账号: id,
@@ -2042,7 +2179,7 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET' && !suffix) {
         const member = await getMemberInternal(id);
         if (!member) throw new Error('成员不存在');
-        const publicMember = await enrichPublicMemberFromEvents(member);
+        const publicMember = await enrichMemberSessions(await enrichPublicMemberFromEvents(member));
         try {
           const rows = await listBillingCycles(id, { limit: 2 });
           publicMember.billingCycles = await resolveDetailBillingCycles(member, rows);
@@ -2211,6 +2348,7 @@ setupServerAutoRefresh();
 setupPrevCyclePreloadSchedule();
 setupLogPruneSchedule();
 setupUsagePercentArchiveSchedule();
+setupDailyRenewSchedule();
 setupExpiringNotifySchedule();
 
 server.listen(PORT, HOST, async () => {

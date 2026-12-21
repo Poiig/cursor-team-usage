@@ -115,6 +115,25 @@ function createSqliteApi(ctx) {
         fields_json TEXT
       )
     `);
+    run(`
+      CREATE TABLE IF NOT EXISTS member_sessions (
+        id TEXT PRIMARY KEY,
+        member_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        cookie_value TEXT NOT NULL,
+        refresh_token TEXT,
+        token_expires_at TEXT,
+        status TEXT NOT NULL,
+        last_error TEXT,
+        occupied_hostname TEXT,
+        occupied_username TEXT,
+        reserved_until TEXT,
+        ticket_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    run('CREATE INDEX IF NOT EXISTS idx_member_sessions_member ON member_sessions (member_id)');
     ensureIndexes(run);
   }
 
@@ -417,6 +436,41 @@ function createSqliteApi(ctx) {
       run('DELETE FROM account_presence WHERE last_seen_at < ?', [isoCutoff]);
       await persist();
     },
+
+    async listMemberSessions(memberId) {
+      const rows = memberId
+        ? getAll('SELECT * FROM member_sessions WHERE member_id = ? ORDER BY created_at ASC', [memberId])
+        : getAll('SELECT * FROM member_sessions ORDER BY created_at ASC');
+      return rows.map(sessionRowFromDb);
+    },
+
+    async getMemberSession(id) {
+      const row = getOne('SELECT * FROM member_sessions WHERE id = ?', [id]);
+      return row ? sessionRowFromDb(row) : null;
+    },
+
+    async saveMemberSession(row) {
+      run(
+        `INSERT INTO member_sessions (
+           id, member_id, role, cookie_value, refresh_token, token_expires_at, status, last_error,
+           occupied_hostname, occupied_username, reserved_until, ticket_id, created_at, updated_at
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
+           member_id=excluded.member_id, role=excluded.role, cookie_value=excluded.cookie_value,
+           refresh_token=excluded.refresh_token, token_expires_at=excluded.token_expires_at,
+           status=excluded.status, last_error=excluded.last_error,
+           occupied_hostname=excluded.occupied_hostname, occupied_username=excluded.occupied_username,
+           reserved_until=excluded.reserved_until, ticket_id=excluded.ticket_id, updated_at=excluded.updated_at`,
+        sessionRowParams(row),
+      );
+      await persist();
+      return sessionRowFromDb(getOne('SELECT * FROM member_sessions WHERE id = ?', [row.id]));
+    },
+
+    async deleteMemberSessions(memberId) {
+      run('DELETE FROM member_sessions WHERE member_id = ?', [memberId]);
+      await persist();
+    },
   };
 }
 
@@ -485,6 +539,27 @@ function createPgApi(ctx) {
         fields_json JSONB
       )
     `);
+    await query(`
+      CREATE TABLE IF NOT EXISTS member_sessions (
+        id TEXT PRIMARY KEY,
+        member_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        cookie_value TEXT NOT NULL,
+        refresh_token TEXT,
+        token_expires_at TIMESTAMPTZ,
+        status TEXT NOT NULL,
+        last_error TEXT,
+        occupied_hostname TEXT,
+        occupied_username TEXT,
+        reserved_until TIMESTAMPTZ,
+        ticket_id TEXT,
+        created_at TIMESTAMPTZ NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+      )
+    `);
+    await query(
+      'CREATE INDEX IF NOT EXISTS idx_member_sessions_member ON member_sessions (member_id)',
+    );
     await ensureIndexesPg(query);
   }
 
@@ -766,6 +841,42 @@ function createPgApi(ctx) {
     async prunePresenceBefore(isoCutoff) {
       await query('DELETE FROM account_presence WHERE last_seen_at < $1', [isoCutoff]);
     },
+
+    async listMemberSessions(memberId) {
+      const { rows } = memberId
+        ? await query('SELECT * FROM member_sessions WHERE member_id = $1 ORDER BY created_at ASC', [
+            memberId,
+          ])
+        : await query('SELECT * FROM member_sessions ORDER BY created_at ASC');
+      return rows.map(sessionRowFromDb);
+    },
+
+    async getMemberSession(id) {
+      const { rows } = await query('SELECT * FROM member_sessions WHERE id = $1', [id]);
+      return rows[0] ? sessionRowFromDb(rows[0]) : null;
+    },
+
+    async saveMemberSession(row) {
+      await query(
+        `INSERT INTO member_sessions (
+           id, member_id, role, cookie_value, refresh_token, token_expires_at, status, last_error,
+           occupied_hostname, occupied_username, reserved_until, ticket_id, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         ON CONFLICT (id) DO UPDATE SET
+           member_id=EXCLUDED.member_id, role=EXCLUDED.role, cookie_value=EXCLUDED.cookie_value,
+           refresh_token=EXCLUDED.refresh_token, token_expires_at=EXCLUDED.token_expires_at,
+           status=EXCLUDED.status, last_error=EXCLUDED.last_error,
+           occupied_hostname=EXCLUDED.occupied_hostname, occupied_username=EXCLUDED.occupied_username,
+           reserved_until=EXCLUDED.reserved_until, ticket_id=EXCLUDED.ticket_id, updated_at=EXCLUDED.updated_at`,
+        sessionRowParams(row),
+      );
+      const { rows } = await query('SELECT * FROM member_sessions WHERE id = $1', [row.id]);
+      return rows[0] ? sessionRowFromDb(rows[0]) : row;
+    },
+
+    async deleteMemberSessions(memberId) {
+      await query('DELETE FROM member_sessions WHERE member_id = $1', [memberId]);
+    },
   };
 }
 
@@ -781,6 +892,7 @@ function createFileApi(ctx) {
     presence: path.join(dataDir, 'account-presence.json'),
     // 与 store-file 的 SWITCH_LOGS_PATH 对齐
     switchLogs: path.join(dataDir, 'switch-logs.json'),
+    sessions: path.join(dataDir, 'member-sessions.json'),
   };
 
   /** @param {string} file @param {any} fallback */
@@ -958,6 +1070,34 @@ function createFileApi(ctx) {
       }
       await writeJson(paths.presence, map);
     },
+
+    async listMemberSessions(memberId) {
+      const rows = await readJson(paths.sessions, []);
+      const list = Array.isArray(rows) ? rows : [];
+      return memberId ? list.filter((r) => r.memberId === memberId) : list;
+    },
+
+    async getMemberSession(id) {
+      const rows = await this.listMemberSessions();
+      return rows.find((r) => r.id === id) || null;
+    },
+
+    async saveMemberSession(row) {
+      const rows = await this.listMemberSessions();
+      const idx = rows.findIndex((r) => r.id === row.id);
+      if (idx >= 0) rows[idx] = row;
+      else rows.push(row);
+      await writeJson(paths.sessions, rows);
+      return row;
+    },
+
+    async deleteMemberSessions(memberId) {
+      const rows = await this.listMemberSessions();
+      await writeJson(
+        paths.sessions,
+        rows.filter((r) => r.memberId !== memberId),
+      );
+    },
   };
 }
 
@@ -1055,6 +1195,46 @@ async function renameLegacy(name) {
   } catch {
     /* 无文件或已迁过 */
   }
+}
+
+/** @param {any} row */
+function sessionRowFromDb(row) {
+  return {
+    id: String(row.id),
+    memberId: String(row.member_id || row.memberId || ''),
+    role: String(row.role || 'seat'),
+    cookieValue: String(row.cookie_value || row.cookieValue || ''),
+    refreshToken: row.refresh_token ?? row.refreshToken ?? null,
+    tokenExpiresAt: toIso(row.token_expires_at || row.tokenExpiresAt),
+    status: String(row.status || 'idle'),
+    lastError: row.last_error ?? row.lastError ?? null,
+    occupiedHostname: row.occupied_hostname ?? row.occupiedHostname ?? null,
+    occupiedUsername: row.occupied_username ?? row.occupiedUsername ?? null,
+    reservedUntil: toIso(row.reserved_until || row.reservedUntil),
+    ticketId: row.ticket_id ?? row.ticketId ?? null,
+    createdAt: toIso(row.created_at || row.createdAt) || new Date().toISOString(),
+    updatedAt: toIso(row.updated_at || row.updatedAt) || new Date().toISOString(),
+  };
+}
+
+/** @param {any} row */
+function sessionRowParams(row) {
+  return [
+    row.id,
+    row.memberId,
+    row.role,
+    row.cookieValue,
+    row.refreshToken ?? null,
+    row.tokenExpiresAt ?? null,
+    row.status,
+    row.lastError ?? null,
+    row.occupiedHostname ?? null,
+    row.occupiedUsername ?? null,
+    row.reservedUntil ?? null,
+    row.ticketId ?? null,
+    row.createdAt,
+    row.updatedAt,
+  ];
 }
 
 /** @param {any} row */

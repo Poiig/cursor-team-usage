@@ -11,6 +11,12 @@ import {
 } from './config.js';
 import { decodeJwtPayload, jwtFromCookie, sessionFromCookie } from './auth.js';
 import { getMemberCapacity } from './account-presence.js';
+import {
+  occupySeat,
+  recycleSeatsForHostname,
+  releaseSeatReservation,
+  reserveSeatForSwitch,
+} from './member-sessions.js';
 import { getPublicUser } from './users.js';
 import {
   getAllMembersInternal,
@@ -41,6 +47,8 @@ export const PENDING_STALE_MS = 10 * 60 * 1000;
  *   refreshToken?: string | null,
  *   email?: string | null,
  *   displayName?: string | null,
+ *   sessionId?: string | null,
+ *   reusedOccupied?: boolean,
  *   createdAt: number,
  *   expiresAt: number,
  *   claimed: boolean,
@@ -78,6 +86,9 @@ async function sweepExpiredTickets() {
   for (const [id, t] of tickets) {
     if (t.expiresAt > now) continue;
     tickets.delete(id);
+    if (t.sessionId && !t.reusedOccupied) {
+      releaseSeatReservation(t.sessionId).catch(() => {});
+    }
     if (t.claimed) continue;
     try {
       const log = await getSwitchLog(t.logId);
@@ -257,6 +268,10 @@ function isSpeedingMember(member, nowMs = Date.now()) {
  */
 export function switchBlockReason(member, opts = {}) {
   if (!member) return '成员不存在';
+  // 没有空闲且未过期的切换路时，管理员也不能把控制台票发出去
+  if (member.switchableTotal != null && !member.switchableIdle) {
+    return member.switchableTotal ? '没有空闲可切换路' : '没有可切换路，请先添加票据';
+  }
   if (opts.isAdmin) return null;
   // 与临期/推送同一白名单：入名单即不可切
   if (member.skipExpiring) return '该账号在白名单中，禁止切换';
@@ -383,7 +398,8 @@ export async function createAccountSwitch(input) {
   }
   const member = await getMemberInternal(input.memberId);
   const capacity = member ? await getMemberCapacity(member) : {};
-  const checkedMember = member ? { ...member, ...capacity } : null;
+  const { enrichMemberSessions } = await import('./member-sessions.js');
+  const checkedMember = member ? await enrichMemberSessions({ ...member, ...capacity }) : null;
   const blocked = switchBlockReason(checkedMember, {
     isAdmin: operator.role === 'admin',
   });
@@ -392,13 +408,17 @@ export async function createAccountSwitch(input) {
     err.status = 400;
     throw err;
   }
-  // 先校验 Token 能解析，避免发了票据却写不进本机
-  buildLocalAuthPayload(member.cookieValue, {
+  const ticketId = randomUUID();
+  // 只下发切换路，不下发控制台票；预留前会校验有效期并探活
+  const seat = await reserveSeatForSwitch(member.id, {
+    username: input.operatorUsername,
+    ticketId,
+  });
+  buildLocalAuthPayload(seat.cookieValue, {
     email: member.email,
-    refreshToken: member.refreshToken,
+    refreshToken: seat.refreshToken,
   });
 
-  const ticketId = randomUUID();
   const logId = randomUUID();
   const now = Date.now();
   const ticket = {
@@ -406,10 +426,12 @@ export async function createAccountSwitch(input) {
     logId,
     memberId: member.id,
     operatorUsername: input.operatorUsername,
-    cookieValue: member.cookieValue,
-    refreshToken: member.refreshToken ?? null,
+    cookieValue: seat.cookieValue,
+    refreshToken: seat.refreshToken ?? null,
     email: member.email ?? null,
     displayName: member.displayName,
+    sessionId: seat.id,
+    reusedOccupied: seat.status === 'occupied',
     createdAt: now,
     expiresAt: now + TICKET_TTL_MS,
     claimed: false,
@@ -487,6 +509,18 @@ export async function claimAccountSwitch(input) {
 
   ticket.claimed = true;
   const hostname = input.hostname ? String(input.hostname).trim() : null;
+  if (ticket.sessionId && hostname) {
+    const { getMemberSession, saveMemberSession } = await import('./store.js');
+    const seat = await getMemberSession(ticket.sessionId);
+    if (seat) {
+      await saveMemberSession({
+        ...seat,
+        occupiedHostname: hostname,
+        occupiedUsername: ticket.operatorUsername,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  }
   const claimedAt = new Date().toISOString();
   await updateSwitchLog(ticket.logId, {
     status: 'claimed',
@@ -577,12 +611,27 @@ export async function finishAccountSwitch(input) {
   }
   const finishedAt = new Date().toISOString();
   if (input.ok) {
+    const hostname = input.hostname ?? log.hostname;
+    const okTicket = [...tickets.values()].find((t) => t.logId === logId);
+    if (okTicket?.sessionId) {
+      await occupySeat(okTicket.sessionId, {
+        hostname,
+        username: log.operatorUsername,
+      });
+    }
+    if (hostname) {
+      await recycleSeatsForHostname(hostname, { exceptMemberId: log.memberId });
+    }
     return updateSwitchLog(logId, {
       status: 'success',
       error: null,
-      hostname: input.hostname ?? log.hostname,
+      hostname,
       finishedAt,
     });
+  }
+  const failedTicket = [...tickets.values()].find((t) => t.logId === logId);
+  if (failedTicket?.sessionId && !failedTicket.reusedOccupied) {
+    await releaseSeatReservation(failedTicket.sessionId);
   }
   return updateSwitchLog(logId, {
     status: 'failed',

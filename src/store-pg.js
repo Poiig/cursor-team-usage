@@ -338,6 +338,23 @@ function sideApi() {
   return side;
 }
 
+/** @param {string} [memberId] */
+export async function listMemberSessions(memberId) {
+  return sideApi().listMemberSessions(memberId);
+}
+/** @param {string} id */
+export async function getMemberSession(id) {
+  return sideApi().getMemberSession(id);
+}
+/** @param {any} row */
+export async function saveMemberSession(row) {
+  return sideApi().saveMemberSession(row);
+}
+/** @param {string} memberId */
+export async function deleteMemberSessions(memberId) {
+  return sideApi().deleteMemberSessions(memberId);
+}
+
 export async function loadPluginClientsMap() {
   return sideApi().loadPluginClientsMap();
 }
@@ -625,6 +642,7 @@ export async function updateMember(id, patch) {
 export async function deleteMember(id) {
   await db().query('DELETE FROM usage_events WHERE member_id = $1', [id]);
   await db().query('DELETE FROM member_billing_cycles WHERE member_id = $1', [id]);
+  await sideApi().deleteMemberSessions(id);
   const res = await db().query('DELETE FROM members WHERE id = $1', [id]);
   if (!res.rowCount) throw new Error('成员不存在');
 }

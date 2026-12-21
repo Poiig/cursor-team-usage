@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, '1.0']
   pull_request:
-    branches: [master, main]
+    branches: [master, main, '1.0']
 
 env:
   REGISTRY: ghcr.io
@@ -69,7 +69,9 @@ jobs:
             docker.io/${{ secrets.DOCKERHUB_USERNAME }}/cursor-team-usage
           tags: |
             type=raw,value=${{ github.sha }}
-            type=raw,value=latest,enable=${{ github.event_name != 'pull_request' }}
+            type=raw,value=latest,enable=${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}
+            type=raw,value=1.0,enable=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/1.0' }}
+            type=raw,value=1.0-latest,enable=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/1.0' }}
 
       - name: Build and push
         timeout-minutes: 15
@@ -77,7 +79,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          # PR 只构建校验；push 到 master/main 时同时写入 GHCR 与 Docker Hub
+          # PR 只构建校验；push 到 master/main 发 latest，push 到 1.0 发 1.0 与 1.0-latest
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

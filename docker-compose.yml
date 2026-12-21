@@ -12,7 +12,7 @@
 
 services:
   cursor-team-usage:
-    image: ghcr.io/poiig/cursor-team-usage:latest
+    image: ghcr.io/poiig/cursor-team-usage:1.0-latest
     pull_policy: always
     container_name: cursor-team-usage
     restart: unless-stopped

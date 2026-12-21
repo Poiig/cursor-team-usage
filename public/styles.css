@@ -588,6 +588,42 @@ h3 {
   font-weight: 600;
 }
 
+button.chip {
+  border: 0;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.slot-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.slot-table th,
+.slot-table td {
+  text-align: left;
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.slot-table th {
+  color: var(--muted, #8b93a7);
+  font-weight: 600;
+}
+
+.slot-key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+}
+
+.slot-empty,
+.slot-add-confirm {
+  margin: 12px 0 0;
+}
+
 .account {
   border: 1px solid var(--border);
   border-radius: var(--radius);

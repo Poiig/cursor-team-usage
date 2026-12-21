@@ -314,6 +314,26 @@ export async function prunePresenceBefore(isoCutoff) {
   return api().prunePresenceBefore(isoCutoff);
 }
 
+/** @param {string} [memberId] */
+export async function listMemberSessions(memberId) {
+  return api().listMemberSessions(memberId);
+}
+
+/** @param {string} id */
+export async function getMemberSession(id) {
+  return api().getMemberSession(id);
+}
+
+/** @param {any} row */
+export async function saveMemberSession(row) {
+  return api().saveMemberSession(row);
+}
+
+/** @param {string} memberId */
+export async function deleteMemberSessions(memberId) {
+  return api().deleteMemberSessions(memberId);
+}
+
 /**
  * 上报/切换后清理超额审计行，控制表体积。
  * 席位不按时间过期，只随上报/切换覆盖或管理员移除。

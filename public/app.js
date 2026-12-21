@@ -107,6 +107,14 @@ const els = {
   btnSaveDisplayNameOnly: document.getElementById('btnSaveDisplayNameOnly'),
   btnDialogClose: document.getElementById('btnDialogClose'),
   btnDialogCancel: document.getElementById('btnDialogCancel'),
+  slotDialog: document.getElementById('slotDialog'),
+  slotDialogTitle: document.getElementById('slotDialogTitle'),
+  slotDialogHint: document.getElementById('slotDialogHint'),
+  slotDialogBody: document.getElementById('slotDialogBody'),
+  btnSlotDialogClose: document.getElementById('btnSlotDialogClose'),
+  btnSlotDialogDismiss: document.getElementById('btnSlotDialogDismiss'),
+  btnSlotDialogAdd: document.getElementById('btnSlotDialogAdd'),
+  btnSlotDialogBack: document.getElementById('btnSlotDialogBack'),
   oauthResultDialog: document.getElementById('oauthResultDialog'),
   oauthResultTitle: document.getElementById('oauthResultTitle'),
   oauthResultBody: document.getElementById('oauthResultBody'),
@@ -586,12 +594,138 @@ function metaChips(member) {
   const skipExpiringChip = member.skipExpiring
     ? '<span class="chip neutral" title="不参与临期筛选、企微推送与席位第二档；禁止切换">白名单</span>'
     : '';
+  const slotTotal = Number(member.switchableTotal);
+  const slotIdle = Number(member.switchableIdle);
+  const slotDead = Number(member.switchableDead) || 0;
+  const slotChip = Number.isFinite(slotTotal)
+    ? `<button type="button" class="chip ${slotIdle > 0 ? 'ok' : 'warn'}" data-action="slots" title="查看各路占用与有效期">可切换 ${slotIdle}/${slotTotal}${
+        slotDead ? ` · 待补 ${slotDead}` : ''
+      }</button>`
+    : '';
   const syncedAgo = formatAgo(member.lastSyncedAt);
   const syncedChip =
     syncedAgo == null
       ? '<span class="chip neutral">额度尚未更新</span>'
       : `<span class="chip neutral" title="自动调用 API 获取额度的时间：${escapeHtml(syncedText)}">刷新于 ${escapeHtml(syncedAgo)}</span>`;
-  return `${remainChip}${resetChip}${tokenChip}${skipExpiringChip}${syncedChip}`;
+  return `${remainChip}${resetChip}${tokenChip}${slotChip}${skipExpiringChip}${syncedChip}`;
+}
+
+function slotStatusLabel(status) {
+  if (status === 'occupied') return '占用';
+  if (status === 'reserved') return '切换中';
+  if (status === 'dead') return '待补票';
+  return '空闲';
+}
+
+function slotOccupantLabel(member, session) {
+  const host = String(session.occupiedHostname || '').trim();
+  const username = String(session.occupiedUsername || '').trim();
+  if (!host && !username) return '—';
+  const user = (member?.activeUsers || []).find(
+    (u) => host && String(u.hostname || '').toLowerCase() === host.toLowerCase(),
+  );
+  const name = String(user?.label || username || '').trim();
+  if (name && host && name !== host) return `${name} · ${host}`;
+  return name || host || '—';
+}
+
+/** @type {string | null} */
+let slotDialogMemberId = null;
+let slotDialogAdding = false;
+
+function setSlotDialogAdding(adding) {
+  slotDialogAdding = Boolean(adding);
+  els.btnSlotDialogAdd?.classList.toggle('hidden', slotDialogAdding);
+  els.btnSlotDialogBack?.classList.toggle('hidden', !slotDialogAdding);
+  if (els.btnSlotDialogAdd) {
+    els.btnSlotDialogAdd.textContent = '添加票据';
+    els.btnSlotDialogAdd.classList.toggle('primary', !slotDialogAdding);
+  }
+}
+
+function renderSlotDialogTable(member) {
+  const consoleExp = formatDateTime(member.tokenExpiresAt) || '未知';
+  const consoleExpired =
+    member.tokenExpiresAt && Date.parse(member.tokenExpiresAt) <= Date.now();
+  if (els.slotDialogHint) {
+    els.slotDialogHint.textContent =
+      '票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。';
+  }
+  const seats = Array.isArray(member.sessions) ? member.sessions : [];
+  const rows = [
+    {
+      key: member.consoleTokenKey || '—',
+      role: '控制台',
+      status: consoleExpired ? '已过期' : '看板占用',
+      occupant: '看板',
+      exp: consoleExp,
+      expired: consoleExpired,
+    },
+    ...seats.map((session) => {
+      const exp = formatDateTime(session.tokenExpiresAt) || '未知';
+      const expired =
+        session.status === 'dead' ||
+        (session.tokenExpiresAt && Date.parse(session.tokenExpiresAt) <= Date.now());
+      const note = session.lastError ? ` · ${session.lastError}` : '';
+      return {
+        key: session.tokenKey || '—',
+        role: '可切换',
+        status: `${slotStatusLabel(session.status)}${note}`,
+        occupant: slotOccupantLabel(member, session),
+        exp,
+        expired,
+      };
+    }),
+  ];
+  if (!els.slotDialogBody) return;
+  els.slotDialogBody.innerHTML = `<table class="slot-table">
+      <thead><tr><th>票据</th><th>用途</th><th>状态</th><th>占用</th><th>有效期</th></tr></thead>
+      <tbody>
+        ${rows
+          .map(
+            (row) => `<tr>
+              <td><code class="slot-key">${escapeHtml(row.key)}</code></td>
+              <td>${escapeHtml(row.role)}</td>
+              <td>${escapeHtml(row.status)}</td>
+              <td>${escapeHtml(row.occupant)}</td>
+              <td>${row.expired ? '已过期 · ' : ''}${escapeHtml(row.exp)}</td>
+            </tr>`,
+          )
+          .join('')}
+      </tbody>
+    </table>${
+      seats.length
+        ? ''
+        : '<p class="muted slot-empty">还没有可切换票据。点「添加票据」后，用当前账号完成一次登录即可。</p>'
+    }`;
+}
+
+function openSlotDialog(member) {
+  if (!els.slotDialog || !member) return;
+  slotDialogMemberId = member.id || null;
+  const title = member.displayName || member.email || '账号';
+  if (els.slotDialogTitle) els.slotDialogTitle.textContent = `${title} · 票据`;
+  setSlotDialogAdding(false);
+  renderSlotDialogTable(member);
+  els.slotDialog.showModal();
+}
+
+function showSlotAddConfirm(member) {
+  if (!member) return;
+  setSlotDialogAdding(true);
+  if (els.slotDialogHint) {
+    els.slotDialogHint.textContent =
+      '将打开 Cursor 登录页。请确认登录的是当前账号；票据校验通过后新增一路可切换票据。';
+  }
+  if (els.slotDialogBody) {
+    const name = member.displayName || member.email || '当前账号';
+    els.slotDialogBody.innerHTML = `<p class="slot-add-confirm">为 <strong>${escapeHtml(name)}</strong> 添加一路可切换票据。请勿登录其他 Cursor 账号。</p>`;
+  }
+  if (els.btnSlotDialogAdd) {
+    els.btnSlotDialogAdd.classList.remove('hidden');
+    els.btnSlotDialogAdd.textContent = '打开登录页';
+    els.btnSlotDialogAdd.classList.add('primary');
+  }
 }
 
 function personDetailHref(username) {
@@ -3139,7 +3273,7 @@ function closeMemberDialog() {
   if (els.dialog.open) els.dialog.close();
   if (els.oauthLoginHint) {
     els.oauthLoginHint.textContent =
-      '将打开 Cursor 登录页；在浏览器完成登录后，看板会自动入池（约 5 分钟内有效）。';
+      '将打开多路 Cursor 登录页（默认 3 路，其中 1 路留给控制台）。请在同一账号下挨个确认，看板会校验票据有效期后入池。';
   }
 }
 
@@ -3150,8 +3284,9 @@ function openMemberDialog(member = null) {
   els.displayName.value = member?.displayName || '';
   if (els.skipExpiring) els.skipExpiring.checked = Boolean(member?.skipExpiring);
   if (els.oauthLoginHint) {
-    els.oauthLoginHint.textContent =
-      '将打开 Cursor 登录页；在浏览器完成登录后，看板会自动入池（约 5 分钟内有效）。';
+    els.oauthLoginHint.textContent = member
+      ? '将打开 Cursor 登录页，更新控制台这一路票据；会校验有效期。'
+      : '将打开多路 Cursor 登录页（默认 3 路，其中 1 路留给控制台）。请在同一账号下挨个确认，看板会校验票据有效期后入池。';
   }
   els.btnSaveDisplayNameOnly?.classList.toggle('hidden', !member?.id);
   els.skipExpiringRow?.classList.toggle('hidden', !member?.id);
@@ -3216,7 +3351,7 @@ function showOauthResultDialog(polled) {
 /**
  * 发起 OAuth：打开浏览器并轮询，成功后入池/更新。
  * 卡片上的「更新票据」不经过弹窗，直接传 memberId 与按钮，且不改显示名。
- * @param {{ memberId?: string, btn?: HTMLElement | null }} [quick]
+ * @param {{ memberId?: string, btn?: HTMLElement | null, purpose?: string }} [quick]
  */
 async function startOauthMemberLogin(quick = {}) {
   if (oauthBusy) return;
@@ -3224,24 +3359,31 @@ async function startOauthMemberLogin(quick = {}) {
   const btn = quick.btn || els.btnSaveMember;
   const memberId = quick.memberId || editing?.id;
   const displayName = quick.memberId ? '' : els.displayName.value.trim();
+  const purpose = quick.purpose || (memberId ? 'console' : 'batch');
   setBusy(btn, true, '等待登录…');
   if (els.oauthLoginHint) {
     els.oauthLoginHint.textContent = '正在打开浏览器，请在 Cursor 登录页完成登录…';
   }
   try {
-    const body = {};
+    const body = { purpose };
     if (displayName) body.displayName = displayName;
     if (memberId) body.memberId = memberId;
     const started = await api('/api/members/oauth/start', {
       method: 'POST',
       body: JSON.stringify(body),
     });
-    if (started?.authorizeUrl) {
-      window.open(started.authorizeUrl, '_blank', 'noopener,noreferrer');
+    const logins = Array.isArray(started?.logins) && started.logins.length
+      ? started.logins
+      : started?.loginId
+        ? [{ loginId: started.loginId, authorizeUrl: started.authorizeUrl }]
+        : [];
+    if (!logins.length) throw new Error('未能创建 OAuth 登录会话');
+    for (const login of logins) {
+      if (login.authorizeUrl) window.open(login.authorizeUrl, '_blank', 'noopener,noreferrer');
     }
-    const loginId = started?.loginId;
-    if (!loginId) throw new Error('未能创建 OAuth 登录会话');
     const deadline = started.expiresAt ? Date.parse(started.expiresAt) : Date.now() + 5 * 60 * 1000;
+    const doneIds = new Set();
+    let lastDone = null;
 
     const polled = await new Promise((resolve, reject) => {
       let settled = false;
@@ -3260,23 +3402,25 @@ async function startOauthMemberLogin(quick = {}) {
         }
         inFlight = true;
         try {
-          const row = await api(
-            `/api/members/oauth/poll?loginId=${encodeURIComponent(loginId)}`,
-          );
-          if (settled) return;
-          if (row?.status === 'pending') {
-            if (els.oauthLoginHint) {
-              els.oauthLoginHint.textContent = '等待浏览器完成登录…';
+          for (const login of logins) {
+            if (doneIds.has(login.loginId)) continue;
+            const row = await api(
+              `/api/members/oauth/poll?loginId=${encodeURIComponent(login.loginId)}`,
+            );
+            if (settled) return;
+            if (row?.status === 'expired' || row?.status === 'error') {
+              finish(reject, new Error(row.error || '登录失败'));
+              return;
             }
-            return;
+            if (row?.status === 'done') {
+              doneIds.add(login.loginId);
+              lastDone = row;
+            }
           }
-          if (row?.status === 'expired' || row?.status === 'error') {
-            finish(reject, new Error(row.error || '登录失败'));
-            return;
+          if (els.oauthLoginHint) {
+            els.oauthLoginHint.textContent = `等待浏览器完成登录… ${doneIds.size}/${logins.length}`;
           }
-          if (row?.status === 'done') {
-            finish(resolve, row);
-          }
+          if (doneIds.size >= logins.length) finish(resolve, lastDone);
         } catch (e) {
           finish(reject, e);
         } finally {
@@ -3287,11 +3431,19 @@ async function startOauthMemberLogin(quick = {}) {
       void tick();
     });
     closeMemberDialog();
-    showOauthResultDialog(polled);
-    // 用量在服务端后台刷新；稍后多刷几次列表
-    void load();
-    for (const ms of [3000, 8000, 20000]) {
-      setTimeout(() => void load(), ms);
+    if (purpose === 'seat' && memberId) {
+      els.slotDialog?.close();
+      toast('已添加可切换票据');
+      await load();
+      const added = membersCache.find((m) => m.id === memberId);
+      if (added) openSlotDialog(added);
+    } else {
+      showOauthResultDialog(polled);
+      // 用量在服务端后台刷新；稍后多刷几次列表
+      void load();
+      for (const ms of [3000, 8000, 20000]) {
+        setTimeout(() => void load(), ms);
+      }
     }
   } catch (e) {
     stopOauthPoll();
@@ -3765,6 +3917,30 @@ els.btnSaveMember.addEventListener('click', async () => {
   }
 });
 
+els.btnSlotDialogClose?.addEventListener('click', () => els.slotDialog?.close());
+els.btnSlotDialogDismiss?.addEventListener('click', () => els.slotDialog?.close());
+els.btnSlotDialogBack?.addEventListener('click', () => {
+  const member = membersCache.find((m) => m.id === slotDialogMemberId);
+  if (member) openSlotDialog(member);
+});
+els.btnSlotDialogAdd?.addEventListener('click', async () => {
+  const member = membersCache.find((m) => m.id === slotDialogMemberId);
+  if (!member) return;
+  if (!slotDialogAdding) {
+    showSlotAddConfirm(member);
+    return;
+  }
+  try {
+    await startOauthMemberLogin({
+      memberId: member.id,
+      btn: els.btnSlotDialogAdd,
+      purpose: 'seat',
+    });
+  } catch (e) {
+    toast(e.message || String(e));
+    showSlotAddConfirm(member);
+  }
+});
 els.btnRefreshAll.addEventListener('click', () => refreshAll(false));
 els.btnRestoreLocal?.addEventListener('click', () => restoreLastLocalAccount());
 els.btnSwitchRecommended?.addEventListener('click', () => switchRecommendedMember());
@@ -3792,6 +3968,11 @@ els.list.addEventListener('click', async (event) => {
     const action = btn.dataset.action;
     const member = membersCache.find((m) => m.id === id);
 
+    if (action === 'slots') {
+      openSlotDialog(member || { id });
+      return;
+    }
+
     if (action === 'switch') {
       await switchMember(id, btn);
       return;
@@ -3817,13 +3998,12 @@ els.list.addEventListener('click', async (event) => {
 
     if (action === 'reauth') {
       try {
-        await startOauthMemberLogin({ memberId: id, btn });
+        await startOauthMemberLogin({ memberId: id, btn, purpose: 'console' });
       } catch (e) {
         toast(e.message || String(e));
       }
       return;
     }
-
     if (action === 'rules') {
       await openRulesDialog(member || { id });
       return;
