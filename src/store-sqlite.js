@@ -20,11 +20,16 @@ import {
 import { recordSyncPercents } from './usage-percent-history.js';
 import { carryCycleHistory } from './billing-cycle.js';
 import {
+  SQL_EVENT_BILLED_CENTS,
+  SQL_EVENT_MODEL_TOKENS,
+  SQL_EVENT_TOKEN_PARTS,
   USAGE_EVENTS_RETENTION_DAYS,
   dedupeNormalizedUsageEvents,
+  emptyUsageRangeSummary,
   isSyntheticEventId,
   usageEventFromStoreRow,
   usageEventsRangeStartMs,
+  usageRangeSummaryFromSql,
 } from './usage-events.js';
 import { createSideDataApi } from './store-side-data.js';
 
@@ -508,6 +513,7 @@ function ensureUsageEventsSchema() {
   run(
     `CREATE INDEX IF NOT EXISTS idx_usage_events_member_model_ts ON usage_events (member_id, model, ts_ms DESC)`,
   );
+  run(`CREATE INDEX IF NOT EXISTS idx_usage_events_ts ON usage_events (ts_ms)`);
 }
 
 /** 旧库补齐切换日志的 IP / Total usage 列。 */
@@ -1098,6 +1104,73 @@ export async function listUsageEventsInRange(memberId, startMs, endMs) {
     'SELECT * FROM usage_events WHERE member_id = ? AND ts_ms >= ? AND ts_ms < ? ORDER BY ts_ms ASC',
     [memberId, startMs, endMs],
   ).map(usageEventFromStoreRow);
+}
+
+/**
+ * 窗口内事件库内汇总，避免列表/回填把整窗行拉进进程。
+ * @param {string} memberId
+ * @param {number} startMs
+ * @param {number} endMs
+ */
+export async function summarizeUsageEventsInRange(memberId, startMs, endMs) {
+  if (!memberId) return emptyUsageRangeSummary();
+  const totals = getOne(
+    `SELECT COUNT(*) AS request_count,
+            COALESCE(SUM(${SQL_EVENT_BILLED_CENTS}), 0) AS billed_cents,
+            COALESCE(SUM(CASE WHEN token_cents IS NOT NULL THEN token_cents ELSE 0 END), 0) AS token_value_cents,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+            COALESCE(SUM(${SQL_EVENT_TOKEN_PARTS}), 0) AS spend_tokens
+     FROM usage_events
+     WHERE member_id = ? AND ts_ms >= ? AND ts_ms < ?`,
+    [memberId, startMs, endMs],
+  );
+  const modelRows = getAll(
+    `SELECT COALESCE(NULLIF(model, ''), 'unknown') AS model,
+            COALESCE(SUM(${SQL_EVENT_MODEL_TOKENS}), 0) AS tokens
+     FROM usage_events
+     WHERE member_id = ? AND ts_ms >= ? AND ts_ms < ?
+     GROUP BY 1
+     HAVING COALESCE(SUM(${SQL_EVENT_MODEL_TOKENS}), 0) > 0
+     ORDER BY tokens DESC, model ASC`,
+    [memberId, startMs, endMs],
+  );
+  return usageRangeSummaryFromSql(totals || {}, modelRows);
+}
+
+/**
+ * 近 30 日本地日桶 + 今日模型，供官方今日为空时回填。
+ * @param {string} memberId
+ * @param {number} last30Start
+ * @param {number} endMs
+ * @param {number} todayStart
+ */
+export async function aggregateMemberSpendDays(memberId, last30Start, endMs, todayStart) {
+  if (!memberId) return { dayRows: [], todayModelRows: [] };
+  const dayRows = getAll(
+    `SELECT CAST((ts_ms - ?) / 86400000 AS INTEGER) AS day_offset,
+            COALESCE(SUM(${SQL_EVENT_BILLED_CENTS}), 0) AS billed_cents,
+            COALESCE(SUM(${SQL_EVENT_TOKEN_PARTS}), 0) AS tokens,
+            COUNT(*) AS requests
+     FROM usage_events
+     WHERE member_id = ? AND ts_ms >= ? AND ts_ms < ?
+     GROUP BY 1
+     ORDER BY 1 ASC`,
+    [last30Start, memberId, last30Start, endMs],
+  );
+  const todayModelRows = getAll(
+    `SELECT COALESCE(NULLIF(model, ''), 'unknown') AS model,
+            COALESCE(SUM(${SQL_EVENT_MODEL_TOKENS}), 0) AS tokens
+     FROM usage_events
+     WHERE member_id = ? AND ts_ms >= ? AND ts_ms < ?
+     GROUP BY 1
+     HAVING COALESCE(SUM(${SQL_EVENT_MODEL_TOKENS}), 0) > 0
+     ORDER BY tokens DESC, model ASC`,
+    [memberId, todayStart, endMs],
+  );
+  return { dayRows, todayModelRows };
 }
 
 /**

@@ -375,6 +375,28 @@ export async function listUsageEventsInRange() {
   return [];
 }
 
+/** 文件存储不落用量事件。 */
+export async function summarizeUsageEventsInRange() {
+  return {
+    requestCount: 0,
+    billedDollars: 0,
+    tokenValueDollars: 0,
+    totalTokens: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    topModels: [],
+    spendTokens: 0,
+    spendDollars: 0,
+  };
+}
+
+/** 文件存储不落用量事件。 */
+export async function aggregateMemberSpendDays() {
+  return { dayRows: [], todayModelRows: [] };
+}
+
 /** @param {string} id */
 export async function getMemberInternal(id) {
   const store = await readStore();

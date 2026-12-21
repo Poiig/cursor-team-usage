@@ -2067,7 +2067,7 @@ export async function fetchMemberSnapshotWithRetry(cookieValue, opts = {}) {
   let lastError;
   for (let attempt = 0; ; attempt++) {
     try {
-      return await fetchMemberSnapshot(cookieValue);
+      return await fetchMemberSnapshot(cookieValue, opts);
     } catch (e) {
       lastError = e;
       // Cursor 偶发对有效会话回 401，隔几秒再试一次，免得一次抖动就强制续票并标红
@@ -2098,8 +2098,9 @@ export async function fetchMemberSnapshotWithRetry(cookieValue, opts = {}) {
 /**
  * 对单个成员做完整刷新：面板指标 + 周期事件。
  * @param {string} cookieValue
+ * @param {{ eventsStartMs?: number }} [opts] 有本地 watermark 时从增量起点拉事件，避免每轮重扫 30/90 天。
  */
-export async function fetchMemberSnapshot(cookieValue) {
+export async function fetchMemberSnapshot(cookieValue, opts = {}) {
   const session = sessionFromCookie(cookieValue);
   if (!session) throw new Error('会话 Token 格式无效');
 
@@ -2204,7 +2205,13 @@ export async function fetchMemberSnapshot(cookieValue) {
   if (!window) {
     window = { start: last30Start, end: Date.now() + 1, inferred: true };
   }
-  const fetchStart = Math.min(window.start, last30Start);
+  const defaultStart = Math.min(window.start, last30Start);
+  const hintedStart = Number(opts.eventsStartMs);
+  // 有 watermark 时只拉增量；周期/近 30 日数字由落库后本地汇总回填。
+  const fetchStart =
+    Number.isFinite(hintedStart) && hintedStart > 0
+      ? Math.max(defaultStart, hintedStart)
+      : defaultStart;
   const fetchEnd = Math.max(Date.now(), Math.min(window.end, Date.now()));
   /** @type {any[]} */
   const allEvents = await optional(

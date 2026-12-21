@@ -54,6 +54,7 @@ import {
   shouldUseRequestBasedFallback,
   isUsageBasedCharge,
   eventBilledCents,
+  spendCellFromEvents,
 } from '../src/cursor-api.js';
 import {
   formatPlanLabel,
@@ -83,7 +84,10 @@ import {
   normalizeUsageEventForStore,
   dedupeNormalizedUsageEvents,
   usageEventsNeedSync,
+  spendPeriodsFromDayRows,
+  usageEventFromStoreRow,
 } from '../src/usage-events.js';
+import { fillSnapshotSpendFromLocalEvents } from '../src/usage-events-sync.js';
 
 test('用量事件去重保留同指纹的不同真实 UUID，仅删除对应伪 ID', () => {
   const base = { timestamp: 1762400000000, model: 'gpt-5', totalTokens: 100 };
@@ -4693,4 +4697,135 @@ test('录入人回填：上报号优先最早上报人，手工号优先创建�
     noSeatTicketReason({ addedByLabel: '梁萍' }),
     '暂时没有可使用票据，请联系管理员或录入人梁萍添加后再试',
   );
+});
+
+test('库内事件汇总与 JS 逐条加总同口径', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-agg-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const jwt =
+      'eyJhbGciOiJub25lIn0.' +
+      Buffer.from(JSON.stringify({ sub: 'auth0|user_agg' })).toString('base64url') +
+      '.x';
+    const added = await store.addMember({
+      displayName: '汇总测',
+      sessionToken: buildCookieValue('user_agg', jwt),
+    });
+    const todayStart = (() => {
+      const d = new Date();
+      d.setHours(0, 0, 0, 0);
+      return d.getTime();
+    })();
+    const events = [
+      {
+        id: 'e-included',
+        timestamp: todayStart + 3600000,
+        model: 'gpt-5',
+        kind: 'USAGE_EVENT_KIND_INCLUDED_IN_PRO',
+        chargedCents: 120,
+        tokenCents: 80,
+        inputTokens: 10,
+        outputTokens: 20,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      },
+      {
+        id: 'e-based',
+        timestamp: todayStart + 7200000,
+        model: 'claude-4',
+        kind: 'USAGE_EVENT_KIND_USAGE_BASED',
+        chargedCents: 250,
+        tokenCents: 40,
+        inputTokens: 5,
+        outputTokens: 5,
+        cacheReadTokens: 1,
+        cacheWriteTokens: 1,
+      },
+      {
+        id: 'e-free',
+        timestamp: todayStart - 3600000,
+        model: 'gpt-5',
+        kind: 'USAGE_EVENT_KIND_FREE_CREDIT',
+        chargedCents: 90,
+        tokenCents: 10,
+        inputTokens: 3,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      },
+    ];
+    await store.upsertUsageEvents(added.id, events);
+    const range = await store.summarizeUsageEventsInRange(added.id, todayStart - 86400000, todayStart + 86400000);
+    const jsEvents = events.map((e) =>
+      usageEventFromStoreRow({
+        event_id: e.id,
+        ts_ms: e.timestamp,
+        model: e.model,
+        kind: e.kind,
+        charged_cents: e.chargedCents,
+        token_cents: e.tokenCents,
+        input_tokens: e.inputTokens,
+        output_tokens: e.outputTokens,
+        cache_read_tokens: e.cacheReadTokens,
+        cache_write_tokens: e.cacheWriteTokens,
+        total_tokens: e.inputTokens + e.outputTokens + e.cacheReadTokens + e.cacheWriteTokens,
+      }),
+    );
+    const jsUsage = summarizeEvents(jsEvents);
+    const jsCell = spendCellFromEvents(jsEvents);
+    assert.equal(range.requestCount, jsUsage.requestCount);
+    assert.equal(range.billedDollars, jsUsage.billedDollars);
+    assert.equal(range.tokenValueDollars, jsUsage.tokenValueDollars);
+    assert.equal(range.totalTokens, jsUsage.totalTokens);
+    assert.equal(range.spendTokens, jsCell.tokens);
+    assert.equal(range.spendDollars, jsCell.dollars);
+    assert.deepEqual(range.topModels, jsUsage.topModels);
+
+    const last30Start = todayStart - 29 * 86400000;
+    const days = await store.aggregateMemberSpendDays(
+      added.id,
+      last30Start,
+      Date.now() + 1,
+      todayStart,
+    );
+    const fromSql = spendPeriodsFromDayRows(days.dayRows, days.todayModelRows, last30Start);
+    const fromJs = aggregateSpendPeriods(jsEvents);
+    assert.deepEqual(fromSql.today, fromJs.today);
+    assert.deepEqual(fromSql.yesterday, fromJs.yesterday);
+    assert.deepEqual(fromSql.last30, fromJs.last30);
+    assert.deepEqual(fromSql.todayModels, fromJs.todayModels);
+
+    const snap = {
+      window: {
+        startIso: new Date(todayStart - 86400000).toISOString(),
+        endIso: new Date(todayStart + 86400000).toISOString(),
+      },
+      usage: { totalTokens: 1, requestCount: 1, billedDollars: 0, tokenValueDollars: 0, topModels: [] },
+      spend: { today: { tokens: 0, dollars: 0, requests: 0 } },
+    };
+    const filled = await fillSnapshotSpendFromLocalEvents(added.id, snap, { force: true });
+    assert.equal(filled.filled, true);
+    assert.equal(snap.usage.totalTokens, jsUsage.totalTokens);
+    assert.equal(snap.spend.today.tokens, fromJs.today.tokens);
+    await sqlite.close();
+  } finally {
+    const store = await import('../src/store-sqlite.js');
+    await store.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await rm(dir, { recursive: true, force: true });
+  }
 });

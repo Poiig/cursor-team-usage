@@ -187,3 +187,151 @@ export function usageEventFromStoreRow(row) {
     costLabel: row.cost_label ?? row.costLabel ?? '',
   };
 }
+
+/** 与 summarizeEvents / spendCellFromEvents 同一套 token 加总（不含 total_tokens 回退）。 */
+export const SQL_EVENT_TOKEN_PARTS =
+  '(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0))';
+
+/** 模型分布：分项为 0 时回退 total_tokens，对齐 summarizeEvents。 */
+export const SQL_EVENT_MODEL_TOKENS = `CASE WHEN ${SQL_EVENT_TOKEN_PARTS} > 0 THEN ${SQL_EVENT_TOKEN_PARTS} ELSE COALESCE(total_tokens,0) END`;
+
+/**
+ * 与 eventBilledCents 同口径。FREE 会命中 FREE_CREDIT，INCLUDED 会命中 INCLUDED_IN_PRO。
+ */
+export const SQL_EVENT_BILLED_CENTS = `CASE
+  WHEN UPPER(COALESCE(kind, '')) LIKE '%ERRORED%'
+    OR UPPER(COALESCE(kind, '')) LIKE '%FREE%'
+    OR UPPER(COALESCE(kind, '')) LIKE '%INCLUDED%'
+    OR UPPER(COALESCE(kind, '')) LIKE '%CUSTOM_SUBSCRIPTION%'
+  THEN 0
+  WHEN UPPER(COALESCE(kind, '')) LIKE '%USAGE_BASED%'
+    OR UPPER(COALESCE(kind, '')) LIKE '%ON_DEMAND%'
+    OR UPPER(COALESCE(kind, '')) LIKE '%ONDEMAND%'
+  THEN CASE WHEN COALESCE(charged_cents, 0) > 0 THEN charged_cents ELSE 0 END
+  WHEN COALESCE(kind, '') = '' AND COALESCE(charged_cents, 0) > 0 THEN charged_cents
+  ELSE 0
+END`;
+
+const round2 = (n) => Math.round(n * 100) / 100;
+
+/**
+ * 把库内窗口汇总收成 summarizeEvents + spendCellFromEvents 的形状，供回填复用。
+ * @param {any} totals
+ * @param {Array<{ model?: string, tokens?: unknown }>} modelRows
+ */
+export function usageRangeSummaryFromSql(totals, modelRows) {
+  const requestCount = Number(totals?.request_count ?? totals?.requestCount) || 0;
+  const billedCents = Number(totals?.billed_cents ?? totals?.billedCents) || 0;
+  const tokenValueCents = Number(totals?.token_value_cents ?? totals?.tokenValueCents) || 0;
+  const inputTokens = Number(totals?.input_tokens ?? totals?.inputTokens) || 0;
+  const outputTokens = Number(totals?.output_tokens ?? totals?.outputTokens) || 0;
+  const cacheReadTokens = Number(totals?.cache_read_tokens ?? totals?.cacheReadTokens) || 0;
+  const cacheWriteTokens = Number(totals?.cache_write_tokens ?? totals?.cacheWriteTokens) || 0;
+  const spendTokens = Number(totals?.spend_tokens ?? totals?.spendTokens) || 0;
+  const topModels = (modelRows || [])
+    .map((r) => ({ model: String(r.model || 'unknown'), tokens: Number(r.tokens) || 0 }))
+    .filter((r) => r.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens);
+  return {
+    requestCount,
+    billedDollars: round2(billedCents / 100),
+    tokenValueDollars: round2(tokenValueCents / 100),
+    totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    topModels,
+    spendTokens,
+    spendDollars: round2(billedCents / 100),
+  };
+}
+
+/** 无事件时的空汇总。 */
+export function emptyUsageRangeSummary() {
+  return usageRangeSummaryFromSql({}, []);
+}
+
+/**
+ * 日桶行 → aggregateSpendPeriods 同款 today/yesterday/last30/daily。
+ * @param {Array<{ day_offset?: unknown, dayOffset?: unknown, billed_cents?: unknown, tokens?: unknown, requests?: unknown }>} dayRows
+ * @param {Array<{ model?: string, tokens?: unknown }>} todayModelRows
+ * @param {number} last30Start
+ * @param {number} [nowMs]
+ */
+export function spendPeriodsFromDayRows(dayRows, todayModelRows, last30Start, nowMs = Date.now()) {
+  const todayStart = localDayStartMs(nowMs);
+  const yesterdayStart = todayStart - 86400000;
+  /** @type {Record<string, { dollars: number, tokens: number, requests: number }>} */
+  const byDay = {};
+  for (const row of dayRows || []) {
+    const offset = Number(row.day_offset ?? row.dayOffset);
+    if (!Number.isFinite(offset) || offset < 0) continue;
+    const key = localDayKeyFromMs(last30Start + offset * 86400000);
+    byDay[key] = {
+      dollars: (Number(row.billed_cents ?? row.billedCents) || 0) / 100,
+      tokens: Number(row.tokens) || 0,
+      requests: Number(row.requests) || 0,
+    };
+  }
+  const todayKey = localDayKeyFromMs(todayStart);
+  const yesterdayKey = localDayKeyFromMs(yesterdayStart);
+  const pick = (key) => {
+    const row = byDay[key];
+    if (!row || (row.tokens <= 0 && row.dollars <= 0 && row.requests <= 0)) return null;
+    return {
+      dollars: round2(row.dollars),
+      tokens: row.tokens,
+      requests: row.requests,
+      estimated: true,
+    };
+  };
+  let last30Dollars = 0;
+  let last30Tokens = 0;
+  let last30Requests = 0;
+  for (const row of Object.values(byDay)) {
+    last30Dollars += row.dollars;
+    last30Tokens += row.tokens;
+    last30Requests += row.requests;
+  }
+  const daily = [];
+  for (let i = 29; i >= 0; i--) {
+    const ms = todayStart - i * 86400000;
+    const key = localDayKeyFromMs(ms);
+    const row = byDay[key];
+    daily.push({
+      date: key,
+      dollars: round2(row?.dollars || 0),
+      tokens: row?.tokens || 0,
+      requests: row?.requests || 0,
+    });
+  }
+  const todayModels = (todayModelRows || [])
+    .map((r) => ({ model: String(r.model || 'unknown'), tokens: Number(r.tokens) || 0 }))
+    .filter((r) => r.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens);
+  return {
+    today: pick(todayKey),
+    yesterday: pick(yesterdayKey),
+    last30:
+      last30Tokens > 0 || last30Dollars > 0
+        ? {
+            dollars: round2(last30Dollars),
+            tokens: last30Tokens,
+            requests: last30Requests,
+            estimated: true,
+          }
+        : null,
+    daily,
+    todayModels,
+  };
+}
+
+/** @param {number} ms */
+function localDayKeyFromMs(ms) {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}

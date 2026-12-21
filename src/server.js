@@ -75,6 +75,7 @@ import {
   findMemberByUserId,
   getAllMembersInternal,
   getMemberInternal,
+  getUsageEventsWatermark,
   loadAccountPresenceMap,
   initStore,
   listAppLogs,
@@ -90,7 +91,7 @@ import {
 } from './store.js';
 import { resolveDetailBillingCycles } from './member-billing-cycles.js';
 import { attachAddedByLabels, backfillMemberAddedBy } from './member-added-by.js';
-import { localDayStartMs } from './usage-events.js';
+import { computeUsageEventsSyncWindow, localDayStartMs } from './usage-events.js';
 import {
   archiveYesterdayPercents,
   msUntilNextLocalMidnight,
@@ -442,7 +443,8 @@ async function persistRefreshSnapshot(id, snapshot, logBase) {
   });
   // 落库后按本地事件校正周期（纠正分页截断）；官方今日为空时再回填今日。
   try {
-    const filled = await fillSnapshotSpendFromLocalEvents(id, snapshot);
+    // 增量拉事件后快照里的今日/周期可能偏低，强制用本地库重算。
+    const filled = await fillSnapshotSpendFromLocalEvents(id, snapshot, { force: true });
     if (filled.filled && fetchedEvents === 0) {
       console.warn(
         '[usage-events] 官方事件为空，已用本地库回填',
@@ -508,7 +510,9 @@ async function refreshOne(id, ctx = {}) {
     }
     try {
       await logAppStep('刷新', '拉取用量快照', logBase);
-      const snapshot = await fetchMemberSnapshotWithRetry(cookieValue);
+      const snapshot = await fetchMemberSnapshotWithRetry(cookieValue, {
+        eventsStartMs: computeUsageEventsSyncWindow(await getUsageEventsWatermark(id)).startMs,
+      });
       const persisted = await persistRefreshSnapshot(id, snapshot, logBase);
       const updateBits = ['用量快照'];
       if (tokenRenewed) updateBits.push('已续期 Token');
@@ -548,7 +552,9 @@ async function refreshOne(id, ctx = {}) {
           const renewed = await renewMemberCookie(id, cookieValue, { force: true });
           if (renewed && renewed !== cookieValue) {
             await logAppStep('刷新', '续票后重拉用量快照', logBase);
-            const snapshot = await fetchMemberSnapshotWithRetry(renewed);
+            const snapshot = await fetchMemberSnapshotWithRetry(renewed, {
+              eventsStartMs: computeUsageEventsSyncWindow(await getUsageEventsWatermark(id)).startMs,
+            });
             const persisted = await persistRefreshSnapshot(id, snapshot, logBase);
             await writeAppLog('刷新', {
               ...logBase,

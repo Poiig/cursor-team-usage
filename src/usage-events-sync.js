@@ -4,20 +4,17 @@
 
 import { sessionFromCookie } from './auth.js';
 import {
-  aggregateSpendPeriods,
   currentCycleSpendLabel,
   fetchUsageEventsMerged,
   isCursorAuthFailure,
-  localDayKey,
-  spendCellFromEvents,
-  summarizeEvents,
-  topModelsByTokens,
 } from './cursor-api.js';
 import {
+  aggregateMemberSpendDays,
   getUsageEventsMeta,
   getUsageEventsWatermark,
   listUsageEventsInRange,
   setPrevCycleSummary,
+  summarizeUsageEventsInRange,
   toPublicMember,
   upsertUsageEvents,
 } from './store.js';
@@ -32,6 +29,7 @@ import {
 import {
   computeUsageEventsSyncWindow,
   localDayStartMs,
+  spendPeriodsFromDayRows,
   usageEventsNeedSync,
 } from './usage-events.js';
 
@@ -352,13 +350,17 @@ export async function persistSnapshotUsageEvents(memberId, snapshot) {
  * 用落库 usage_events 覆盖快照的当前周期 spend / 模型。
  * 取「本地 vs 快照」更大者，纠正事件分页截断导致的偏低；模型列表全部保留。
  * @param {any} snapshot
- * @param {any[]} cycleEvents
+ * @param {any} localUsage
  * @param {boolean} weekly
  */
-function applyLocalCycleUsage(snapshot, cycleEvents, weekly) {
-  if (!cycleEvents.length) return false;
-  const localUsage = summarizeEvents(cycleEvents);
-  const cycleCell = spendCellFromEvents(cycleEvents);
+function applyLocalCycleUsage(snapshot, localUsage, weekly) {
+  if (!localUsage?.requestCount) return false;
+  const cycleCell = {
+    dollars: localUsage.spendDollars || 0,
+    tokens: localUsage.spendTokens || 0,
+    requests: localUsage.requestCount || 0,
+    estimated: true,
+  };
   const snapTokens = Number(snapshot.usage?.totalTokens) || 0;
   const snapReqs = Number(snapshot.usage?.requestCount) || 0;
   const snapModels = Array.isArray(snapshot.usage?.topModels) ? snapshot.usage.topModels : [];
@@ -421,8 +423,8 @@ export async function fillSnapshotSpendFromLocalEvents(memberId, snapshot, opts 
 
   let cycleFilled = false;
   if (Number.isFinite(start) && end > start) {
-    const cycleEvents = await listUsageEventsInRange(memberId, start, end + 1);
-    cycleFilled = applyLocalCycleUsage(snapshot, cycleEvents, weekly);
+    const cycleSummary = await summarizeUsageEventsInRange(memberId, start, end + 1);
+    cycleFilled = applyLocalCycleUsage(snapshot, cycleSummary, weekly);
   }
 
   const apiTodayTokens = Number(snapshot.spend?.today?.tokens) || 0;
@@ -434,18 +436,22 @@ export async function fillSnapshotSpendFromLocalEvents(memberId, snapshot, opts 
     };
   }
 
-  const rangeStart = localDayStartMs(now) - 29 * 86400000;
-  const events = await listUsageEventsInRange(memberId, rangeStart, now + 1);
-  if (!events.length) {
+  const todayStart = localDayStartMs(now);
+  const rangeStart = todayStart - 29 * 86400000;
+  const { dayRows, todayModelRows } = await aggregateMemberSpendDays(
+    memberId,
+    rangeStart,
+    now + 1,
+    todayStart,
+  );
+  if (!dayRows.length) {
     return {
       filled: cycleFilled,
       reason: cycleFilled ? 'cycle-local' : 'no-local',
     };
   }
 
-  const localSpend = aggregateSpendPeriods(events, now);
-  const todayKey = localDayKey(localDayStartMs(now));
-  const todayModels = topModelsByTokens(events, todayKey, 8);
+  const localSpend = spendPeriodsFromDayRows(dayRows, todayModelRows, rangeStart, now);
   snapshot.spend = {
     ...(snapshot.spend || {}),
     today: localSpend.today,
@@ -455,7 +461,7 @@ export async function fillSnapshotSpendFromLocalEvents(memberId, snapshot, opts 
     cycle: snapshot.spend?.cycle || null,
     cycleLabel: currentCycleSpendLabel(weekly),
     daily: localSpend.daily,
-    todayModels,
+    todayModels: localSpend.todayModels,
     todayModelsFallback: false,
   };
 
@@ -463,7 +469,7 @@ export async function fillSnapshotSpendFromLocalEvents(memberId, snapshot, opts 
     filled: true,
     reason: cycleFilled ? 'cycle+today-local' : 'today-local',
     todayTokens: Number(localSpend.today?.tokens) || 0,
-    eventCount: events.length,
+    eventCount: dayRows.reduce((n, row) => n + (Number(row.requests) || 0), 0),
   };
 }
 

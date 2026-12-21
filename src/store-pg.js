@@ -17,10 +17,15 @@ import {
 import { recordSyncPercents } from './usage-percent-history.js';
 import { carryCycleHistory } from './billing-cycle.js';
 import {
+  SQL_EVENT_BILLED_CENTS,
+  SQL_EVENT_MODEL_TOKENS,
+  SQL_EVENT_TOKEN_PARTS,
   USAGE_EVENTS_RETENTION_DAYS,
   dedupeNormalizedUsageEvents,
+  emptyUsageRangeSummary,
   usageEventFromStoreRow,
   usageEventsRangeStartMs,
+  usageRangeSummaryFromSql,
 } from './usage-events.js';
 import { createSideDataApi } from './store-side-data.js';
 
@@ -231,6 +236,8 @@ export async function init() {
   await db().query(
     `CREATE INDEX IF NOT EXISTS idx_usage_events_member_model_ts ON usage_events (member_id, model, ts_ms DESC)`,
   );
+  // 今日模型排行按全表时间窗扫，没有单列 ts_ms 会走偏大的顺序扫。
+  await db().query(`CREATE INDEX IF NOT EXISTS idx_usage_events_ts ON usage_events (ts_ms)`);
   await db().query(`
     CREATE TABLE IF NOT EXISTS member_billing_cycles (
       member_id TEXT NOT NULL,
@@ -858,6 +865,73 @@ export async function listUsageEventsInRange(memberId, startMs, endMs) {
     [memberId, startMs, endMs],
   );
   return rows.map(usageEventFromStoreRow);
+}
+
+/**
+ * 窗口内事件库内汇总，避免列表/回填把整窗行拉进进程。
+ * @param {string} memberId
+ * @param {number} startMs
+ * @param {number} endMs
+ */
+export async function summarizeUsageEventsInRange(memberId, startMs, endMs) {
+  if (!memberId) return emptyUsageRangeSummary();
+  const { rows } = await db().query(
+    `SELECT COUNT(*)::int AS request_count,
+            COALESCE(SUM(${SQL_EVENT_BILLED_CENTS}), 0)::bigint AS billed_cents,
+            COALESCE(SUM(CASE WHEN token_cents IS NOT NULL THEN token_cents ELSE 0 END), 0)::bigint AS token_value_cents,
+            COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+            COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+            COALESCE(SUM(cache_write_tokens), 0)::bigint AS cache_write_tokens,
+            COALESCE(SUM(${SQL_EVENT_TOKEN_PARTS}), 0)::bigint AS spend_tokens
+     FROM usage_events
+     WHERE member_id = $1 AND ts_ms >= $2 AND ts_ms < $3`,
+    [memberId, startMs, endMs],
+  );
+  const { rows: modelRows } = await db().query(
+    `SELECT COALESCE(NULLIF(model, ''), 'unknown') AS model,
+            COALESCE(SUM(${SQL_EVENT_MODEL_TOKENS}), 0)::bigint AS tokens
+     FROM usage_events
+     WHERE member_id = $1 AND ts_ms >= $2 AND ts_ms < $3
+     GROUP BY 1
+     HAVING COALESCE(SUM(${SQL_EVENT_MODEL_TOKENS}), 0) > 0
+     ORDER BY tokens DESC, model ASC`,
+    [memberId, startMs, endMs],
+  );
+  return usageRangeSummaryFromSql(rows[0] || {}, modelRows);
+}
+
+/**
+ * 近 30 日本地日桶 + 今日模型，供官方今日为空时回填。
+ * @param {string} memberId
+ * @param {number} last30Start
+ * @param {number} endMs
+ * @param {number} todayStart
+ */
+export async function aggregateMemberSpendDays(memberId, last30Start, endMs, todayStart) {
+  if (!memberId) return { dayRows: [], todayModelRows: [] };
+  const { rows: dayRows } = await db().query(
+    `SELECT FLOOR((ts_ms - $2)::numeric / 86400000)::int AS day_offset,
+            COALESCE(SUM(${SQL_EVENT_BILLED_CENTS}), 0)::bigint AS billed_cents,
+            COALESCE(SUM(${SQL_EVENT_TOKEN_PARTS}), 0)::bigint AS tokens,
+            COUNT(*)::int AS requests
+     FROM usage_events
+     WHERE member_id = $1 AND ts_ms >= $2 AND ts_ms < $3
+     GROUP BY 1
+     ORDER BY 1 ASC`,
+    [memberId, last30Start, endMs],
+  );
+  const { rows: todayModelRows } = await db().query(
+    `SELECT COALESCE(NULLIF(model, ''), 'unknown') AS model,
+            COALESCE(SUM(${SQL_EVENT_MODEL_TOKENS}), 0)::bigint AS tokens
+     FROM usage_events
+     WHERE member_id = $1 AND ts_ms >= $2 AND ts_ms < $3
+     GROUP BY 1
+     HAVING COALESCE(SUM(${SQL_EVENT_MODEL_TOKENS}), 0) > 0
+     ORDER BY tokens DESC, model ASC`,
+    [memberId, todayStart, endMs],
+  );
+  return { dayRows, todayModelRows };
 }
 
 /**
