@@ -250,11 +250,18 @@ export async function runExpiringNotify(opts = {}) {
     .replace(/\/+$/, '');
   const built = buildExpiringNotifyText({ members, panelUrl });
   if (!opts.force && built.count === 0 && built.tokenCount === 0) {
-    await writeAppLog('企微推送', { 结果: '跳过', 原因: '无临期可使用账号且票据正常' });
+    await writeAppLog('企微推送', { 步骤: '完成', 结果: '跳过', 原因: '无临期可使用账号且票据正常' });
     return { ok: true, skipped: true, count: 0, tokenCount: 0, text: built.text };
   }
+  await writeAppLog('企微推送', {
+    步骤: '发送',
+    账号数: built.count,
+    票据临期: built.tokenCount || undefined,
+    强制: Boolean(opts.force) || undefined,
+  });
   await sendNotify({ channel: cfg.channel, botId: cfg.botId, text: built.text });
   await writeAppLog('企微推送', {
+    步骤: '完成',
     结果: '成功',
     账号数: built.count,
     票据临期: built.tokenCount || undefined,
@@ -283,14 +290,16 @@ export function setupExpiringNotifySchedule() {
     `企微推送：已启用通道=${cfg.channel}，下次 ${String(cfg.hour).padStart(2, '0')}:${String(cfg.minute).padStart(2, '0')}（约 ${Math.round(delay / 60000)} 分钟后）`,
   );
   scheduleTimer = setTimeout(() => {
-    runExpiringNotify({ force: false }).catch((e) =>
-      console.error('企微定时推送失败:', e?.message || e),
-    );
+    runExpiringNotify({ force: false }).catch((e) => {
+      console.error('企微定时推送失败:', e?.message || e);
+      writeAppLog('企微推送', { 步骤: '失败', 错误: e?.message || String(e) }).catch(() => {});
+    });
     scheduleInterval = setInterval(
       () => {
-        runExpiringNotify({ force: false }).catch((e) =>
-          console.error('企微定时推送失败:', e?.message || e),
-        );
+        runExpiringNotify({ force: false }).catch((e) => {
+          console.error('企微定时推送失败:', e?.message || e);
+          writeAppLog('企微推送', { 步骤: '失败', 错误: e?.message || String(e) }).catch(() => {});
+        });
       },
       24 * 3600 * 1000,
     );

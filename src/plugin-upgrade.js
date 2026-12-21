@@ -52,7 +52,7 @@ export async function recordPluginUpgrade(input) {
     throw err;
   }
   const fields = pluginUpgradeLogFields({ ...input, operatorUsername: name });
-  await writeAppLog('插件升级', fields);
+  await writeAppLog('插件升级', { 步骤: '完成', ...fields });
   if (input.ok !== false) {
     const toVersion = normalizePluginVersion(input.toVersion);
     if (toVersion) {

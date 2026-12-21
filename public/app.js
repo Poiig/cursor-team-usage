@@ -149,6 +149,7 @@ const els = {
   loginLogBody: document.getElementById('loginLogBody'),
   refreshLogBody: document.getElementById('refreshLogBody'),
   accountLogBody: document.getElementById('accountLogBody'),
+  opsLogBody: document.getElementById('opsLogBody'),
   btnRefreshLogs: document.getElementById('btnRefreshLogs'),
   btnRefreshReports: document.getElementById('btnRefreshReports'),
   chartTeamUsage: document.getElementById('chartTeamUsage'),
@@ -1385,7 +1386,7 @@ function setAccountStatusFilter(next) {
  * #/accounts[/ok|speeding|expiring|error|token][?sort=&q=] · #/reports[/prev] · #/logs/<kind> · #/users · #/help
  */
 const ACCOUNT_FILTERS = new Set(['ok', 'speeding', 'expiring', 'error', 'token']);
-const LOG_KINDS = new Set(['switches', 'reports', 'upgrades', 'refreshes', 'accounts', 'logins']);
+const LOG_KINDS = new Set(['switches', 'reports', 'upgrades', 'refreshes', 'accounts', 'logins', 'ops']);
 const REPORT_KINDS = new Set(['overview', 'prev']);
 /** @type {'overview' | 'prev'} */
 let activeReportKind = 'overview';
@@ -1571,7 +1572,7 @@ function loadActiveReport() {
   return loadReports();
 }
 
-/** @param {'switches' | 'reports' | 'upgrades' | 'refreshes' | 'accounts' | 'logins'} kind */
+/** @param {'switches' | 'reports' | 'upgrades' | 'refreshes' | 'accounts' | 'logins' | 'ops'} kind */
 function setLogKind(kind) {
   const next =
     kind !== 'switches' && LOG_KINDS.has(kind)
@@ -2130,13 +2131,14 @@ async function loadLogs() {
         api('/api/report-logs?limit=200'),
         api('/api/upgrade-logs?limit=200'),
         api('/api/login-logs?limit=100'),
-        api('/api/refresh-logs?limit=300'),
-        api('/api/account-logs?limit=300'),
+        api('/api/refresh-logs?limit=1000'),
+        api('/api/account-logs?limit=1000'),
+        api('/api/app-logs?limit=1000'),
       );
     }
     // 「切换后新增」最新一段要用账号当前用量，直接打开日志页时账号列表可能还没加载
     const membersTask = membersCache.length ? null : api('/api/members').catch(() => null);
-    const [switchData, reportData, upgradeData, loginData, refreshData, accountData] =
+    const [switchData, reportData, upgradeData, loginData, refreshData, accountData, opsData] =
       await Promise.all(tasks);
     const mem = await membersTask;
     if (mem?.members) membersCache = mem.members;
@@ -2226,7 +2228,9 @@ async function loadLogs() {
               const f = log.fields || {};
               const result =
                 f['结果'] ||
-                (f['完成'] ? `成功 ${f['成功'] || 0} / 失败 ${f['失败'] || 0}` : '开始');
+                (f['完成'] ? `成功 ${f['成功'] || 0} / 失败 ${f['失败'] || 0}` : '') ||
+                f['步骤'] ||
+                '开始';
               const resultText = String(result || '');
               let badgeClass = 'muted';
               if (resultText === '成功' || /^成功\s/.test(resultText)) badgeClass = 'ok';
@@ -2236,6 +2240,7 @@ async function loadLogs() {
               const account = String(accountRaw).split(/\s+id=/)[0].trim() || '—';
               const update =
                 f['更新'] ||
+                f['步骤'] ||
                 [
                   f['拉取记录数'] != null ? `拉取 ${f['拉取记录数']}` : '',
                   f['落库记录数'] != null ? `落库 ${f['落库记录数']}` : '',
@@ -2265,16 +2270,21 @@ async function loadLogs() {
         ? logs
             .map((log) => {
               const f = log.fields || {};
-              const resultText = String(f['结果'] || '—');
+              const resultText = String(f['结果'] || f['步骤'] || '—');
               const badgeClass =
                 resultText === '成功' ? 'ok' : resultText === '失败' ? 'danger' : 'muted';
               const account = String(f['账号'] || f['显示名'] || '').split(/\s+id=/)[0].trim() || '—';
               const detail =
-                log.action === '续票'
-                  ? [fmt(f['原有效期']), fmt(f['新有效期'])].filter(Boolean).join(' → ')
-                  : [f['邮箱'], f['票据有效至'] ? `有效至 ${fmt(f['票据有效至'])}` : '']
-                      .filter(Boolean)
-                      .join(' · ');
+                [
+                  f['步骤'],
+                  log.action === '续票'
+                    ? [fmt(f['原有效期']), fmt(f['新有效期'])].filter(Boolean).join(' → ')
+                    : [f['邮箱'], f['票据有效至'] ? `有效至 ${fmt(f['票据有效至'])}` : '']
+                        .filter(Boolean)
+                        .join(' · '),
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
               return `<tr>
               <td>${escapeHtml(formatDateTime(log.createdAt) || log.createdAt || '—')}</td>
               <td>${escapeHtml(log.action || '—')}</td>
@@ -2288,6 +2298,26 @@ async function loadLogs() {
             })
             .join('')
         : '<tr><td colspan="6" class="muted">暂无添加账号 / 续票记录</td></tr>';
+    }
+
+    if (isAdmin() && els.opsLogBody) {
+      const logs = opsData?.logs || [];
+      els.opsLogBody.innerHTML = logs.length
+        ? logs
+            .map((log) => {
+              const f = log.fields || {};
+              const detail = String(log.line || '')
+                .replace(/^\[[^\]]+\]\s*\[[^\]]+\]\s*/, '')
+                .trim();
+              return `<tr>
+              <td>${escapeHtml(formatDateTime(log.createdAt) || log.createdAt || '—')}</td>
+              <td>${escapeHtml(log.action || '—')}</td>
+              <td>${escapeHtml(f['步骤'] || '—')}</td>
+              <td class="muted">${escapeHtml(detail || '—')}</td>
+            </tr>`;
+            })
+            .join('')
+        : '<tr><td colspan="4" class="muted">暂无操作记录</td></tr>';
     }
   } catch (e) {
     toast(e.message || String(e));

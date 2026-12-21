@@ -135,33 +135,49 @@ async function doReport(
   force = false,
 ) {
   if (switching) {
+    ctuInfo('extension', '上报跳过：正在切换账号');
     updateStatus('正在切换账号，已跳过上报');
     return;
   }
   if (shouldSkipPresenceReport({ force })) {
-    if (!silent) updateStatus('近期已上报（IDE 备份节流），已跳过');
+    if (!silent) {
+      ctuInfo('extension', '上报跳过：IDE 备份节流');
+      updateStatus('近期已上报（IDE 备份节流），已跳过');
+    }
     return;
   }
   const gen = switchGeneration;
   const clientStartedAt = new Date().toISOString();
   const config = readReporterConfig();
+  ctuInfo('extension', `上报开始 force=${force} silent=${silent}`);
   try {
     const session = await resolveLocalCursorSession();
     if (!session) {
       // logout / 未登录：不上报；成员端只记状态，不弹窗
+      ctuInfo('extension', '上报跳过：本机未登录');
       updateStatus('本机未登录，已跳过上报');
       return;
     }
+    ctuInfo('extension', `上报读到本机会话 ${session.email || session.userId}`);
     const authOk = await probeLocalSessionAuth(session);
     if (authOk === false) {
+      ctuWarn('extension', '上报跳过：本机会话已失效');
       updateStatus('本机会话已失效，已跳过上报');
       return;
     }
     // 读完会话后若已开始切换，勿用旧会话上报席位
-    if (switching || gen !== switchGeneration) return;
+    if (switching || gen !== switchGeneration) {
+      ctuInfo('extension', '上报中止：切换已开始');
+      return;
+    }
+    ctuInfo('extension', '上报请求看板 /api/agent/report');
     const result = await reportSession(config, session, { clientStartedAt });
     // 服务端业务拒收（探活/吊销等）：已送达看板，由服务端落日志，插件不打扰
     if (result.rejected) {
+      ctuWarn(
+        'extension',
+        `上报被服务端拒绝 ${result.rejectCode || ''} ${result.rejectReason || ''}`,
+      );
       updateStatus(`已上报（服务端未写入：${result.rejectReason || result.rejectCode || '业务拒绝'}）`);
       return;
     }
@@ -171,10 +187,12 @@ async function doReport(
       : '未知';
     const msg = `${result.created ? '已注册' : '已更新'} ${session.email || session.userId} · Token 至 ${exp}`;
     if (result.operatorError) {
+      ctuWarn('extension', `上报未关联看板用户 ${result.operatorError}`);
       updateStatus(`${msg}，但未关联到看板用户（${result.operatorError}）`);
       warnOperatorProof(`上报未关联到你的看板用户（${result.operatorError}）`);
       return;
     }
+    ctuInfo('extension', `上报完成 ${msg}`);
     updateStatus(`${msg} · ${new Date().toLocaleString('zh-CN')}`);
     if (!silent) {
       void vscode.window.showInformationMessage(`Grok Build Team Usage：${msg}`);
@@ -182,6 +200,7 @@ async function doReport(
   } catch (e) {
     // 仅「连不上看板 / 通信异常」提示；Token 决策错误不会进到这里
     const msg = e instanceof Error ? e.message : String(e);
+    ctuWarn('extension', `上报通信失败 ${msg}`);
     updateStatus(`通信失败：${msg}`);
     if (!silent) {
       void vscode.window.showErrorMessage(`Grok Build Team Usage 无法连接看板：${msg}`);
@@ -222,28 +241,36 @@ async function handleAccountSwitch(context: vscode.ExtensionContext, ticketId: s
   switchGeneration += 1;
   const config = readReporterConfig();
   let logId: string | undefined;
+  ctuInfo('extension', `切换开始 ticket=${ticketId}`);
   try {
     updateStatus('正在切换账号…');
+    ctuInfo('extension', '切换：领取票据');
     const claimed = await claimSwitchTicket(config, ticketId);
     logId = claimed.logId;
     const label = claimed.displayName || claimed.auth.cachedEmail || claimed.memberId;
+    ctuInfo('extension', `切换：已领取 ${label} logId=${logId}`);
     updateStatus(`正在切换到 ${label}…`);
 
     // 无本地备份时先按 hostname 查号池原注册账号，再退回抓当前登录态
+    ctuInfo('extension', '切换：备份本机账号');
     const home = await resolveOrCaptureHomeAccount(
       context,
       `本机账号（首次切换 → ${label}）`,
     );
     if (home) {
+      ctuInfo('extension', `切换：本机账号 ${home.email || home.userId || '已备份'}`);
       updateStatus(`本机账号 ${home.email || home.userId || '已备份'}，正在写入…`);
     }
 
+    ctuInfo('extension', '切换：写入本机登录态');
     await writeLocalCursorAuth(claimed.auth);
     // 本机已写入即算成功；席位回报尽量完成后再重启，失败也不挡重启
+    ctuInfo('extension', '切换：回报看板结果');
     const reported = await reportSwitchResultBestEffort(config, { logId, ok: true });
     if (!reported) {
       ctuWarn('extension', 'switch/result 未送达，重启后首次上报会纠正席位');
     }
+    ctuInfo('extension', `切换：准备重启 → ${label}`);
     updateStatus(`已写入 ${label}，正在重启 Grok Build…`);
     void vscode.window.showInformationMessage(
       `Grok Build Team Usage：已切换到 ${label}${home ? '（本机账号已保留）' : ''}，即将重启 Grok Build`,
@@ -251,6 +278,7 @@ async function handleAccountSwitch(context: vscode.ExtensionContext, ticketId: s
     await scheduleCursorRestart();
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    ctuWarn('extension', `切换失败 ${msg}`);
     if (logId) {
       await reportSwitchResultBestEffort(config, { logId, ok: false, error: msg });
     }
@@ -334,8 +362,11 @@ async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
   switchGeneration += 1;
   try {
     const label = home.email || home.userId || '本机账号';
+    ctuInfo('extension', `恢复本机账号开始 ${label}`);
     updateStatus(`正在恢复本机账号 ${label}…`);
+    ctuInfo('extension', '恢复：写入本机登录态');
     await writeLocalCursorAuth(home.auth);
+    ctuInfo('extension', '恢复：回报看板结果');
     const reported = await reportRestoreResultBestEffort(config, {
       ok: true,
       email: home.email,
@@ -344,6 +375,7 @@ async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
     if (!reported) {
       ctuWarn('extension', 'switch/restore 未送达，重启后首次上报会纠正席位');
     }
+    ctuInfo('extension', `恢复：准备重启 ${label}`);
     updateStatus(`已恢复本机账号 ${label}，正在重启 Grok Build…`);
     void vscode.window.showInformationMessage(
       `Grok Build Team Usage：已恢复本机账号 ${label}，即将重启 Grok Build`,
@@ -351,6 +383,7 @@ async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
     await scheduleCursorRestart();
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    ctuWarn('extension', `恢复失败 ${msg}`);
     await reportRestoreResultBestEffort(config, {
       ok: false,
       error: msg,
@@ -387,6 +420,7 @@ function setupHeartbeat(context: vscode.ExtensionContext) {
       .catch((e) => {
         // 网络抖动静默；签名无效会导致看板一直离线，必须让用户知道
         if (e instanceof OperatorProofError) {
+          ctuWarn('extension', `心跳被拒 ${e.message}`);
           updateStatus(`心跳被拒：${e.message}`);
           if (reporterInstallAwaitingReload(context.extensionPath)) {
             void promptReloadForNewSignature();
@@ -434,11 +468,13 @@ async function handleEnsureUpdateAndReport(context: vscode.ExtensionContext) {
     const config = readReporterConfig();
     const local = await readLocalBuildInfo(context.extensionPath);
     const remote = await fetchRemoteBuildMeta(config.apiBaseUrl);
+    ctuInfo('extension', `门禁检查版本 本地=${local.version} 远端=${remote.version || '?'}`);
     if (
       remote.version &&
       remote.available !== false &&
       isNewerVersion(remote.version, local.version)
     ) {
+      ctuInfo('extension', `门禁开始更新到 ${remote.version}`);
       updateStatus(`正在更新到 ${remote.version}…`);
       await installFromBoardWithAccessKey({
         source: 'gate',
@@ -449,10 +485,12 @@ async function handleEnsureUpdateAndReport(context: vscode.ExtensionContext) {
       }, 800);
       return;
     }
+    ctuInfo('extension', '门禁无需更新，强制上报');
     await doReport(context, true, true);
     void vscode.window.showInformationMessage('Grok Build Team Usage：已强制上报本机账号');
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    ctuWarn('extension', `门禁更新/上报失败 ${msg}`);
     updateStatus(`门禁更新/上报失败：${msg}`);
     if (e instanceof OperatorProofError) {
       await promptReinstallFromBoard(msg);
@@ -553,9 +591,11 @@ async function setupLocalBridge(context: vscode.ExtensionContext) {
         if (bridgeServer === server) bridgeServer = undefined;
       },
     });
+    ctuInfo('extension', `本地桥已监听 :${bound}`);
     updateStatus(`就绪 · 本地桥 :${bound}（Agent 模式可用）`);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    ctuWarn('extension', `本地桥启动失败 ${msg}`);
     updateStatus(`本地桥启动失败：${msg}`);
     void vscode.window.showWarningMessage(
       `Grok Build Team Usage：本机切换桥 :${port} 启动失败（${msg}）。Agent 模式下可能无法自动切换，可改 localBridgePort 或用命令「粘贴切换票据」。`,
@@ -646,6 +686,7 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   pruneCtuLogsOnActivate();
+  ctuInfo('extension', '插件启动');
   setupAutoReport(context);
   setupHeartbeat(context);
   void setupLocalBridge(context);

@@ -1151,6 +1151,17 @@ tr.cycle-usage-selected td {
   overflow: auto;
 }
 
+.logs-ops-table td:nth-child(2),
+.logs-ops-table td:nth-child(3),
+.logs-ops-table th:nth-child(2),
+.logs-ops-table th:nth-child(3) {
+  white-space: nowrap;
+}
+
+.logs-ops-table td:last-child {
+  word-break: break-word;
+}
+
 @media (max-width: 900px) {
   .report-charts {
     grid-template-columns: 1fr;

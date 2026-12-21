@@ -241,6 +241,7 @@
             <button type="button" class="logs-nav-item admin-only hidden" data-log="refreshes">刷新用量</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="accounts">添加账号 / 续票</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="logins">登录</button>
+            <button type="button" class="logs-nav-item admin-only hidden" data-log="ops">全部操作</button>
           </nav>
           <div class="logs-main">
             <div class="logs-pane" data-log-pane="switches">
@@ -326,6 +327,14 @@
                 <table class="rank-table">
                   <thead><tr><th>时间</th><th>类型</th><th>账号</th><th>票据</th><th>操作者 / 触发</th><th>结果</th></tr></thead>
                   <tbody id="accountLogBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="logs-pane hidden" data-log-pane="ops">
+              <div class="rank-table-wrap logs-table-wrap">
+                <table class="rank-table logs-ops-table">
+                  <thead><tr><th>时间</th><th>类型</th><th>步骤</th><th>详情</th></tr></thead>
+                  <tbody id="opsLogBody"></tbody>
                 </table>
               </div>
             </div>

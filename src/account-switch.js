@@ -18,6 +18,7 @@ import {
   reserveSeatForSwitch,
 } from './member-sessions.js';
 import { getPublicUser } from './users.js';
+import { memberLogLabel, writeAppLog } from './app-log.js';
 import {
   getAllMembersInternal,
   getMemberInternal,
@@ -417,11 +418,22 @@ export async function createAccountSwitch(input) {
     err.status = 400;
     throw err;
   }
+  await writeAppLog('切换发起', {
+    步骤: '预留席位票',
+    操作者: input.operatorUsername,
+    账号: memberLogLabel(member),
+  });
   const ticketId = randomUUID();
   // 只下发切换路，不下发控制台票；预留前会校验有效期并探活
   const seat = await reserveSeatForSwitch(member.id, {
     username: input.operatorUsername,
     ticketId,
+  });
+  await writeAppLog('切换发起', {
+    步骤: '席位票已预留',
+    操作者: input.operatorUsername,
+    账号: memberLogLabel(member),
+    复用占用: seat.status === 'occupied' || undefined,
   });
   buildLocalAuthPayload(seat.cookieValue, {
     email: member.email,
@@ -483,11 +495,13 @@ export async function claimAccountSwitch(input) {
   const ticketId = String(input.ticketId || '').trim();
   const ticket = tickets.get(ticketId);
   if (!ticket) {
+    await writeAppLog('切换领取', { 步骤: '失败', 票据: ticketId, 错误: '切换票据无效或已过期' });
     const err = new Error('切换票据无效或已过期');
     err.status = 410;
     throw err;
   }
   if (ticket.claimed) {
+    await writeAppLog('切换领取', { 步骤: '失败', 票据: ticketId, 错误: '切换票据已被领取' });
     const err = new Error('切换票据已被领取');
     err.status = 409;
     throw err;
@@ -518,6 +532,12 @@ export async function claimAccountSwitch(input) {
 
   ticket.claimed = true;
   const hostname = input.hostname ? String(input.hostname).trim() : null;
+  await writeAppLog('切换领取', {
+    步骤: '绑定主机',
+    操作者: ticket.operatorUsername,
+    账号: ticket.displayName,
+    主机名: hostname || undefined,
+  });
   if (ticket.sessionId && hostname) {
     const { getMemberSession, saveMemberSession } = await import('./store.js');
     const seat = await getMemberSession(ticket.sessionId);
@@ -623,12 +643,23 @@ export async function finishAccountSwitch(input) {
     const hostname = input.hostname ?? log.hostname;
     const okTicket = [...tickets.values()].find((t) => t.logId === logId);
     if (okTicket?.sessionId) {
+      await writeAppLog('切换结果', {
+        步骤: '占用席位票',
+        操作者: log.operatorUsername,
+        账号: log.memberDisplayName || log.memberId,
+        主机名: hostname || undefined,
+      });
       await occupySeat(okTicket.sessionId, {
         hostname,
         username: log.operatorUsername,
       });
     }
     if (hostname) {
+      await writeAppLog('切换结果', {
+        步骤: '回收其它账号席位票',
+        操作者: log.operatorUsername,
+        主机名: hostname,
+      });
       await recycleSeatsForHostname(hostname, { exceptMemberId: log.memberId });
     }
     return updateSwitchLog(logId, {
@@ -640,6 +671,11 @@ export async function finishAccountSwitch(input) {
   }
   const failedTicket = [...tickets.values()].find((t) => t.logId === logId);
   if (failedTicket?.sessionId && !failedTicket.reusedOccupied) {
+    await writeAppLog('切换结果', {
+      步骤: '释放预留席位',
+      操作者: log.operatorUsername,
+      账号: log.memberDisplayName || log.memberId,
+    });
     await releaseSeatReservation(failedTicket.sessionId);
   }
   return updateSwitchLog(logId, {

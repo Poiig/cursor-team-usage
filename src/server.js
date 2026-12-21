@@ -176,6 +176,16 @@ import {
   startCursorOAuthLogin,
 } from './cursor-oauth-login.js';
 
+/**
+ * 同一操作拆成多条时用 步骤 区分，便于按时间线追查卡在哪一步。
+ * @param {string} action
+ * @param {string} step
+ * @param {Record<string, unknown>} [fields]
+ */
+async function logAppStep(action, step, fields = {}) {
+  await writeAppLog(action, { 步骤: step, ...fields });
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 let HOST;
@@ -386,87 +396,137 @@ async function renewMemberCookie(id, cookieValue, opts = {}) {
   try {
     next = await renewCookieIfNeeded(cookieValue, { force, refreshToken: member?.refreshToken });
   } catch (e) {
-    await writeAppLog('续票', { ...logBase, 结果: '失败', 错误: e?.message || String(e) });
+    await logAppStep('续票', '请求换票', logBase);
+    await writeAppLog('续票', { ...logBase, 步骤: '完成', 结果: '失败', 错误: e?.message || String(e) });
     throw e;
   }
-  if (next && 'error' in next) {
-    await writeAppLog('续票', { ...logBase, 结果: '失败', 错误: next.error.message });
+  // 冷却与未临期不打日志：刷新路径每次都会进来，记了会刷屏。
+  if (!next) return cookieValue;
+  await logAppStep('续票', '请求换票', logBase);
+  if ('error' in next) {
+    await writeAppLog('续票', { ...logBase, 步骤: '完成', 结果: '失败', 错误: next.error.message });
     return cookieValue;
   }
-  if (!next?.cookieValue || next.cookieValue === cookieValue) return cookieValue;
+  if (!next.cookieValue || next.cookieValue === cookieValue) {
+    await writeAppLog('续票', { ...logBase, 步骤: '完成', 结果: '未换票' });
+    return cookieValue;
+  }
+  await logAppStep('续票', '写回名册', logBase);
   await updateMember(id, { sessionToken: next.cookieValue, refreshToken: next.refreshToken });
+  await logAppStep('续票', '同步控制台票', logBase);
   await syncConsoleSessionFromMember(id);
   await writeAppLog('续票', {
     ...logBase,
+    步骤: '完成',
     结果: '成功',
     新有效期: tokenExpiresAtIso(next.cookieValue) || undefined,
   });
   return next.cookieValue;
 }
 
+/**
+ * 拉到快照后：落事件、本地校正、写同步结果。步骤日志跟刷新同一条时间线。
+ * @param {string} id
+ * @param {any} snapshot
+ * @param {{ 账号: string, 来源: string, 触发?: string }} logBase
+ */
+async function persistRefreshSnapshot(id, snapshot, logBase) {
+  const fetchedEvents = Array.isArray(snapshot._usageEvents) ? snapshot._usageEvents.length : 0;
+  await logAppStep('刷新', '落库用量事件', { ...logBase, 拉取记录数: fetchedEvents });
+  // 先落事件再存快照，避免 _usageEvents 进 last_snapshot。
+  const persistedEvents = await persistSnapshotUsageEvents(id, snapshot);
+  await logAppStep('刷新', '本地校正用量', {
+    ...logBase,
+    落库记录数: persistedEvents.upserted,
+  });
+  // 落库后按本地事件校正周期（纠正分页截断）；官方今日为空时再回填今日。
+  try {
+    const filled = await fillSnapshotSpendFromLocalEvents(id, snapshot);
+    if (filled.filled && fetchedEvents === 0) {
+      console.warn(
+        '[usage-events] 官方事件为空，已用本地库回填',
+        id,
+        filled.reason,
+        filled.todayTokens != null ? `tokens=${filled.todayTokens}` : '',
+      );
+    }
+    await logAppStep('刷新', '本地回填完成', {
+      ...logBase,
+      回填: filled.filled ? filled.reason || '是' : '否',
+    });
+  } catch (fillErr) {
+    console.warn('[usage-events] 本地回填失败', id, fillErr?.message || fillErr);
+    await logAppStep('刷新', '本地回填失败', {
+      ...logBase,
+      错误: fillErr?.message || String(fillErr),
+    });
+  }
+  await logAppStep('刷新', '保存用量快照', logBase);
+  const result = await saveSyncResult(id, { snapshot });
+  refreshHoldById.delete(id);
+  return { fetchedEvents, persistedEvents, result };
+}
+
 /** @param {string} id @param {{ source?: string, trigger?: string }} [ctx] */
 async function refreshOne(id, ctx = {}) {
   if (refreshingIds.has(id)) {
     const current = await getMemberInternal(id);
+    await logAppStep('刷新', '跳过', {
+      账号: current ? memberLogLabel(current) : id,
+      来源: ctx.source || '未知',
+      触发: ctx.trigger || undefined,
+      原因: '同一账号正在刷新',
+    });
     return current ? toPublicMember(current) : null;
   }
   refreshingIds.add(id);
   const source = ctx.source || '未知';
   const trigger = ctx.trigger || '';
+  let label = id;
   try {
     const member = await getMemberInternal(id);
     if (!member) throw new Error('成员不存在');
-    const label = memberLogLabel(member);
+    label = memberLogLabel(member);
+    const logBase = { 账号: label, 来源: source, 触发: trigger || undefined };
+    await logAppStep('刷新', '开始', logBase);
     let cookieValue = member.cookieValue;
     let tokenRenewed = false;
     try {
       // 临期一周内主动换票，避免休眠跨过 exp 后整批鉴权失败。
       const before = cookieValue;
+      await logAppStep('刷新', '检查临期续票', logBase);
       cookieValue = await renewMemberCookie(id, cookieValue);
       tokenRenewed = cookieValue !== before;
-    } catch {
+      if (tokenRenewed) await logAppStep('刷新', '临期续票成功', logBase);
+    } catch (renewErr) {
       // 主动换票失败不阻断：仍用旧票拉一次，鉴权失败再强制换。
+      await logAppStep('刷新', '临期续票失败(继续用旧票)', {
+        ...logBase,
+        错误: renewErr?.message || String(renewErr),
+      });
     }
     try {
+      await logAppStep('刷新', '拉取用量快照', logBase);
       const snapshot = await fetchMemberSnapshotWithRetry(cookieValue);
-      const fetchedEvents = Array.isArray(snapshot._usageEvents)
-        ? snapshot._usageEvents.length
-        : 0;
-      // 先落事件再存快照，避免 _usageEvents 进 last_snapshot。
-      const persistedEvents = await persistSnapshotUsageEvents(id, snapshot);
-      // 落库后按本地事件校正周期（纠正分页截断）；官方今日为空时再回填今日。
-      try {
-        const filled = await fillSnapshotSpendFromLocalEvents(id, snapshot);
-        if (filled.filled && fetchedEvents === 0) {
-          console.warn(
-            '[usage-events] 官方事件为空，已用本地库回填',
-            id,
-            filled.reason,
-            filled.todayTokens != null ? `tokens=${filled.todayTokens}` : '',
-          );
-        }
-      } catch (fillErr) {
-        console.warn('[usage-events] 本地回填失败', id, fillErr?.message || fillErr);
-      }
-      const result = await saveSyncResult(id, { snapshot });
-      refreshHoldById.delete(id);
+      const persisted = await persistRefreshSnapshot(id, snapshot, logBase);
       const updateBits = ['用量快照'];
       if (tokenRenewed) updateBits.push('已续期 Token');
-      if (fetchedEvents > 0 || persistedEvents.upserted > 0) {
-        updateBits.push(`事件拉取 ${fetchedEvents} / 落库 ${persistedEvents.upserted}`);
+      if (persisted.fetchedEvents > 0 || persisted.persistedEvents.upserted > 0) {
+        updateBits.push(
+          `事件拉取 ${persisted.fetchedEvents} / 落库 ${persisted.persistedEvents.upserted}`,
+        );
       }
       if (Array.isArray(snapshot?.warnings) && snapshot.warnings.length) {
         updateBits.push(`警告 ${snapshot.warnings.length} 项`);
       }
       await writeAppLog('刷新', {
-        账号: label,
-        来源: source,
-        触发: trigger || undefined,
+        ...logBase,
+        步骤: '完成',
         结果: '成功',
         更新: updateBits.join('；'),
-        拉取记录数: fetchedEvents,
-        落库记录数: persistedEvents.upserted,
-        同步时间: result?.lastSyncedAt || snapshot?.syncedAt,
+        拉取记录数: persisted.fetchedEvents,
+        落库记录数: persisted.persistedEvents.upserted,
+        同步时间: persisted.result?.lastSyncedAt || snapshot?.syncedAt,
         可选接口警告:
           Array.isArray(snapshot?.warnings) && snapshot.warnings.length
             ? snapshot.warnings.join(' | ')
@@ -476,44 +536,37 @@ async function refreshOne(id, ctx = {}) {
       queueMicrotask(() => {
         preloadPrevCycleForMemberId(id).catch(() => {});
       });
-      return result;
+      return persisted.result;
     } catch (e) {
       if (isCursorAuthFailure(e)) {
+        await logAppStep('刷新', '鉴权失败，强制续票', {
+          ...logBase,
+          错误: e?.message || String(e),
+        });
         try {
           const renewed = await renewMemberCookie(id, cookieValue, { force: true });
           if (renewed && renewed !== cookieValue) {
+            await logAppStep('刷新', '续票后重拉用量快照', logBase);
             const snapshot = await fetchMemberSnapshotWithRetry(renewed);
-            const fetchedEvents = Array.isArray(snapshot._usageEvents)
-              ? snapshot._usageEvents.length
-              : 0;
-            const persistedEvents = await persistSnapshotUsageEvents(id, snapshot);
-            try {
-              await fillSnapshotSpendFromLocalEvents(id, snapshot);
-            } catch {
-              // 回填失败不影响续期后的主路径
-            }
-            const result = await saveSyncResult(id, { snapshot });
-            refreshHoldById.delete(id);
+            const persisted = await persistRefreshSnapshot(id, snapshot, logBase);
             await writeAppLog('刷新', {
-              账号: label,
-              来源: source,
-              触发: trigger || undefined,
+              ...logBase,
+              步骤: '完成',
               结果: '成功',
-              更新: `鉴权失败后已续期 Token；用量快照；事件拉取 ${fetchedEvents} / 落库 ${persistedEvents.upserted}`,
-              拉取记录数: fetchedEvents,
-              落库记录数: persistedEvents.upserted,
-              同步时间: result?.lastSyncedAt || snapshot?.syncedAt,
+              更新: `鉴权失败后已续期 Token；用量快照；事件拉取 ${persisted.fetchedEvents} / 落库 ${persisted.persistedEvents.upserted}`,
+              拉取记录数: persisted.fetchedEvents,
+              落库记录数: persisted.persistedEvents.upserted,
+              同步时间: persisted.result?.lastSyncedAt || snapshot?.syncedAt,
             });
-            return result;
+            return persisted.result;
           }
         } catch (renewErr) {
           const msg = renewErr?.message || e?.message || String(e);
           noteRefreshFailure(id, renewErr || e, { auth: true });
           const result = await saveSyncResult(id, { error: msg });
           await writeAppLog('刷新', {
-            账号: label,
-            来源: source,
-            触发: trigger || undefined,
+            ...logBase,
+            步骤: '完成',
             结果: '失败',
             更新: 'Token 续期失败',
             错误: msg,
@@ -526,9 +579,8 @@ async function refreshOne(id, ctx = {}) {
       noteRefreshFailure(id, e, { auth: isCursorAuthFailure(e) });
       const result = await saveSyncResult(id, { error: msg, transient: keepSnapshot });
       await writeAppLog('刷新', {
-        账号: label,
-        来源: source,
-        触发: trigger || undefined,
+        ...logBase,
+        步骤: '完成',
         结果: keepSnapshot ? '网络抖动(保留上次)' : '失败',
         更新: keepSnapshot ? '保留上次快照' : '未更新',
         错误: msg,
@@ -537,7 +589,24 @@ async function refreshOne(id, ctx = {}) {
     }
   } finally {
     // 席位票跟用量刷新同周期探活，吊销能在下一轮显示待补；失败不挡刷新结果
-    await probeMemberSeatTickets(id).catch(() => {});
+    try {
+      await logAppStep('刷新', '探活席位票', { 账号: label, 来源: source, 触发: trigger || undefined });
+      const probe = await probeMemberSeatTickets(id);
+      await logAppStep('刷新', '探活席位完成', {
+        账号: label,
+        来源: source,
+        触发: trigger || undefined,
+        探活: probe?.probed ?? 0,
+        失效: probe?.dead ?? 0,
+      });
+    } catch (probeErr) {
+      await logAppStep('刷新', '探活席位失败', {
+        账号: label,
+        来源: source,
+        触发: trigger || undefined,
+        错误: probeErr?.message || String(probeErr),
+      });
+    }
     refreshingIds.delete(id);
   }
 }
@@ -593,6 +662,7 @@ async function refreshDueMembers(concurrency = 2, ctx = {}) {
   if (!due.length) return [];
 
   await writeAppLog('自动刷新', {
+    步骤: '开始',
     触发: ctx.trigger || '定时扫描',
     到期账号数: due.length,
     总账号数: members.length,
@@ -618,6 +688,7 @@ async function refreshDueMembers(concurrency = 2, ctx = {}) {
   const ok = results.filter((r) => r && !r.lastError).length;
   const fail = results.length - ok;
   await writeAppLog('自动刷新', {
+    步骤: '完成',
     触发: ctx.trigger || '定时扫描',
     完成: true,
     成功: ok,
@@ -635,6 +706,7 @@ async function refreshAll(concurrency = 3, ctx = {}) {
     return aTime - bTime;
   });
   await writeAppLog('全量刷新', {
+    步骤: '开始',
     来源: ctx.source || '控制台',
     触发: ctx.trigger || '手动',
     账号数: members.length,
@@ -665,6 +737,7 @@ async function refreshAll(concurrency = 3, ctx = {}) {
 
   const ok = results.filter((r) => r && !r.lastError).length;
   await writeAppLog('全量刷新', {
+    步骤: '完成',
     完成: true,
     成功: ok,
     失败: results.length - ok,
@@ -687,11 +760,16 @@ function setupLogPruneSchedule() {
     () => {
       Promise.all([pruneOldAppLogs(days), pruneOldLogFiles(days)])
         .then(([, n]) => {
-          if (n > 0) {
-            writeAppLog('日志清理', { 删除文件数: n, 保留天数: days }).catch(() => {});
-          }
+          writeAppLog('日志清理', {
+            步骤: '完成',
+            删除文件数: n,
+            保留天数: days,
+          }).catch(() => {});
         })
-        .catch((e) => console.error('日志清理失败:', e?.message || e));
+        .catch((e) => {
+          console.error('日志清理失败:', e?.message || e);
+          writeAppLog('日志清理', { 步骤: '失败', 错误: e?.message || String(e) }).catch(() => {});
+        });
     },
     24 * 3600 * 1000,
   );
@@ -702,6 +780,7 @@ function setupLogPruneSchedule() {
  */
 async function archiveAllYesterdayUsagePercents() {
   const members = await getAllMembersInternal();
+  await writeAppLog('额度日归档', { 步骤: '开始', 账号数: members.length });
   let n = 0;
   for (const m of members) {
     if (!m.lastSnapshot) continue;
@@ -709,9 +788,7 @@ async function archiveAllYesterdayUsagePercents() {
     await setUsagePercentHistory(m.id, next);
     n += 1;
   }
-  if (n > 0) {
-    await writeAppLog('额度日归档', { 账号数: n });
-  }
+  await writeAppLog('额度日归档', { 步骤: '完成', 账号数: n });
   return n;
 }
 
@@ -730,14 +807,16 @@ function setupUsagePercentArchiveSchedule() {
   const delay = msUntilNextLocalMidnight();
   console.log(`额度日归档：${Math.round(delay / 60000)} 分钟后对齐本地零点`);
   usagePercentArchiveTimer = setTimeout(() => {
-    archiveAllYesterdayUsagePercents().catch((e) =>
-      console.error('额度日归档失败:', e?.message || e),
-    );
+    archiveAllYesterdayUsagePercents().catch((e) => {
+      console.error('额度日归档失败:', e?.message || e);
+      writeAppLog('额度日归档', { 步骤: '失败', 错误: e?.message || String(e) }).catch(() => {});
+    });
     usagePercentArchiveInterval = setInterval(
       () => {
-        archiveAllYesterdayUsagePercents().catch((e) =>
-          console.error('额度日归档失败:', e?.message || e),
-        );
+        archiveAllYesterdayUsagePercents().catch((e) => {
+          console.error('额度日归档失败:', e?.message || e);
+          writeAppLog('额度日归档', { 步骤: '失败', 错误: e?.message || String(e) }).catch(() => {});
+        });
       },
       24 * 3600 * 1000,
     );
@@ -759,8 +838,10 @@ async function preloadPrevCycleForMemberId(id) {
   if (!member || !prevCycleNeedsPreload(member)) return null;
   prevCyclePreloadingIds.add(id);
   try {
+    await logAppStep('上个周期预加载', '开始', { 账号: memberLogLabel(member) });
     const data = await loadPreviousCycle(member);
     await writeAppLog('上个周期预加载', {
+      步骤: '完成',
       账号: memberLogLabel(member),
       结果: data.source === 'cursor' || data.source === 'stored' ? '成功' : '本地兜底',
       来源: data.source,
@@ -770,6 +851,7 @@ async function preloadPrevCycleForMemberId(id) {
     return data;
   } catch (e) {
     await writeAppLog('上个周期预加载', {
+      步骤: '完成',
       账号: memberLogLabel(member),
       结果: '失败',
       错误: e?.message || String(e),
@@ -792,6 +874,7 @@ async function runPrevCyclePreloadPass(ctx = {}) {
   if (!due.length) return { due: 0, done: 0, results: [] };
   const batch = due.slice(0, 8);
   await writeAppLog('上个周期预加载', {
+    步骤: '开始',
     触发: ctx.trigger || '定时扫描',
     到期账号数: due.length,
     更新: `开始预加载 ${batch.length} 个账号`,
@@ -801,6 +884,7 @@ async function runPrevCyclePreloadPass(ctx = {}) {
     const result = await preloadDuePrevCycles(batch, { concurrency: 1, limit: batch.length });
     const ok = result.results.filter((r) => r.ok).length;
     await writeAppLog('上个周期预加载', {
+      步骤: '完成',
       触发: ctx.trigger || '定时扫描',
       结果: '完成',
       成功: ok,
@@ -822,15 +906,19 @@ function setupPrevCyclePreloadSchedule() {
     `上个周期预加载：每 ${Math.round(PREV_CYCLE_PRELOAD_SCAN_MS / 60000)} 分钟扫描缺缓存账号`,
   );
   prevCyclePreloadTimer = setInterval(() => {
-    runPrevCyclePreloadPass({ trigger: '定时扫描' }).catch((e) =>
-      console.error('上个周期预加载失败:', e?.message || e),
-    );
+    runPrevCyclePreloadPass({ trigger: '定时扫描' }).catch((e) => {
+      console.error('上个周期预加载失败:', e?.message || e);
+      writeAppLog('上个周期预加载', { 步骤: '失败', 错误: e?.message || String(e) }).catch(() => {});
+    });
   }, PREV_CYCLE_PRELOAD_SCAN_MS);
   // 启动后稍晚跑一轮，避开与自动刷新抢 Cursor
   setTimeout(() => {
-    runPrevCyclePreloadPass({ trigger: '启动补载' }).catch((e) =>
-      console.error('上个周期预加载启动失败:', e?.message || e),
-    );
+    runPrevCyclePreloadPass({ trigger: '启动补载' }).catch((e) => {
+      console.error('上个周期预加载启动失败:', e?.message || e);
+      writeAppLog('上个周期预加载', { 步骤: '失败', 触发: '启动补载', 错误: e?.message || String(e) }).catch(
+        () => {},
+      );
+    });
   }, 90_000);
 }
 
@@ -926,6 +1014,7 @@ function requiresAdmin(pathname, method) {
   if (pathname === '/api/report-logs') return true;
   if (pathname === '/api/upgrade-logs') return true;
   if (pathname === '/api/account-logs') return true;
+  if (pathname === '/api/app-logs') return true;
   if (pathname === '/api/refresh-all' && method === 'POST') return true;
   const memberWrite = pathname.match(/^\/api\/members\/[^/]+$/);
   if (memberWrite && (method === 'PUT' || method === 'DELETE')) return true;
@@ -1069,6 +1158,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && pathname === '/api/extension/install-link') {
+      await logAppStep('签发插件安装链', '开始', { 操作者: req.consoleUser });
       const apiBaseUrl = getConfiguredPublicBaseUrl();
       const meta = await getExtensionBuildMeta();
       if (!meta.available) {
@@ -1086,6 +1176,7 @@ const server = http.createServer(async (req, res) => {
       const vsixPath = `/api/extension/reporter.vsix?token=${encodeURIComponent(token)}`;
       const ps1Path = `/api/extension/install.ps1?token=${encodeURIComponent(token)}`;
       await writeAppLog('签发插件安装链', {
+        步骤: '完成',
         操作者: req.consoleUser,
         看板地址: apiBaseUrl,
         版本: meta.version,
@@ -1111,14 +1202,22 @@ const server = http.createServer(async (req, res) => {
         // 已登录管理员也可直接拉（面板调试）
         const session = readSessionFromRequest(req);
         if (!session || !(await isAdminUsername(session.username))) {
+          await writeAppLog('下载插件', { 步骤: '拒绝', 原因: '安装令牌无效或已过期' });
           return sendJson(res, 401, { error: '安装令牌无效或已过期', code: 'INSTALL_TOKEN' });
         }
         const apiBaseUrl = getConfiguredPublicBaseUrl();
+        await logAppStep('下载插件', '打包', { 操作者: session.username, 来源: '管理员会话' });
         const packed = await buildPatchedVsix({
           apiBaseUrl,
           operatorUsername: session.username,
         });
         await recordPluginInstall(session.username, packed);
+        await writeAppLog('下载插件', {
+          步骤: '完成',
+          操作者: session.username,
+          来源: '管理员会话',
+          版本: packed.version,
+        });
         return sendDownload(
           res,
           packed.buffer,
@@ -1126,11 +1225,18 @@ const server = http.createServer(async (req, res) => {
           'application/octet-stream',
         );
       }
+      await logAppStep('下载插件', '打包', { 操作者: row.operatorUsername, 来源: '安装令牌' });
       const packed = await buildPatchedVsix({
         apiBaseUrl: row.apiBaseUrl,
         operatorUsername: row.operatorUsername,
       });
       await recordPluginInstall(row.operatorUsername, packed);
+      await writeAppLog('下载插件', {
+        步骤: '完成',
+        操作者: row.operatorUsername,
+        来源: '安装令牌',
+        版本: packed.version,
+      });
       return sendDownload(res, packed.buffer, packed.fileName, 'application/octet-stream');
     }
 
@@ -1138,6 +1244,7 @@ const server = http.createServer(async (req, res) => {
       const token = String(url.searchParams.get('token') || '');
       const row = getInstallToken(token);
       if (!row) {
+        await writeAppLog('下载安装脚本', { 步骤: '拒绝', 原因: '安装令牌无效或已过期' });
         return sendJson(res, 401, { error: '安装令牌无效或已过期', code: 'INSTALL_TOKEN' });
       }
       const meta = await getExtensionBuildMeta();
@@ -1148,6 +1255,11 @@ const server = http.createServer(async (req, res) => {
         build: meta.build,
       });
       const buf = Buffer.from(ps1, 'utf8');
+      await writeAppLog('下载安装脚本', {
+        步骤: '完成',
+        操作者: row.operatorUsername,
+        版本: meta.version,
+      });
       return sendDownload(res, buf, 'install-cursor-team-usage-reporter.ps1', 'text/plain; charset=utf-8');
     }
 
@@ -1166,13 +1278,23 @@ const server = http.createServer(async (req, res) => {
           ip: clientIpOf(req),
           userAgent: req.headers['user-agent'],
         });
+        await writeAppLog('登录', {
+          步骤: '完成',
+          结果: '失败',
+          用户: body?.username || undefined,
+          IP: clientIpOf(req) || undefined,
+          错误: '用户名或密码错误',
+        });
         const err = new Error('用户名或密码错误');
         err.status = 401;
         throw err;
       }
+      await logAppStep('登录', '签发会话', { 用户: user.username });
       const token = issueSessionToken(user.username);
       setSessionCookie(res, token);
       await writeAppLog('登录', {
+        步骤: '完成',
+        结果: '成功',
         用户: user.username,
         角色: user.role,
         IP: clientIpOf(req) || undefined,
@@ -1199,12 +1321,15 @@ const server = http.createServer(async (req, res) => {
         throw err;
       }
       const body = await readBody(req);
+      await logAppStep('注册申请', '创建用户', { 用户: body?.username || undefined });
       const user = await registerUser({
         username: body?.username,
         password: body?.password,
       });
+      await logAppStep('注册申请', '写入申请', { 用户: user.username });
       const application = await createApplication(user.username);
       await writeAppLog('注册申请', {
+        步骤: '完成',
         用户: user.username,
         IP: clientIpOf(req) || undefined,
       });
@@ -1224,7 +1349,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && pathname === '/api/auth/logout') {
+      const session = readSessionFromRequest(req);
       clearSessionCookie(res);
+      await writeAppLog('退出', { 用户: session?.username || req.consoleUser || undefined });
       return sendJson(res, 200, { ok: true });
     }
 
@@ -1286,17 +1413,20 @@ const server = http.createServer(async (req, res) => {
         /* 首次尚无 .env */
       }
       const restartKeys = restartRequiredKeys(beforeText, text);
+      await logAppStep('更新配置', '备份并写入', { 操作者: req.consoleUser, 文件: configPath });
       try {
         await copyFile(configPath, `${configPath}.bak`);
       } catch {
         /* 无旧文件可备份时忽略 */
       }
       await writeFile(configPath, text, 'utf8');
+      await logAppStep('更新配置', '热重载', { 操作者: req.consoleUser });
       await reloadAppConfig();
       setupServerAutoRefresh();
       setupLogPruneSchedule();
       setupExpiringNotifySchedule();
       await writeAppLog('更新配置', {
+        步骤: '完成',
         操作者: req.consoleUser,
         文件: configPath,
         需重启: restartKeys.length ? restartKeys.join('、') : undefined,
@@ -1319,8 +1449,9 @@ const server = http.createServer(async (req, res) => {
         throw err;
       }
       const body = await readBody(req);
+      await logAppStep('改密', '开始', { 用户: session.username });
       const user = await changeOwnPassword(session.username, String(body?.password || ''));
-      await writeAppLog('改密', { 用户: session.username });
+      await writeAppLog('改密', { 步骤: '完成', 用户: session.username });
       return sendJson(res, 200, { ok: true, user });
     }
 
@@ -1332,6 +1463,7 @@ const server = http.createServer(async (req, res) => {
         throw err;
       }
       const user = await completeGuideFor(session.username);
+      await writeAppLog('完成引导', { 用户: session.username });
       return sendJson(res, 200, { ok: true, user });
     }
 
@@ -1387,8 +1519,10 @@ const server = http.createServer(async (req, res) => {
     // 管理员手动测企微推送（无候选也会发一条说明）
     if (method === 'POST' && pathname === '/api/notify/test') {
       await assertAdmin(req);
+      await logAppStep('企微推送测试', '开始', { 操作者: req.consoleUser });
       const result = await runExpiringNotify({ force: true });
       await writeAppLog('企微推送测试', {
+        步骤: '完成',
         操作者: req.consoleUser,
         账号数: result.count,
         跳过: result.skipped || undefined,
@@ -1399,12 +1533,17 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/users') {
       await assertAdmin(req);
       const body = await readBody(req);
+      await logAppStep('创建用户', '开始', {
+        操作者: req.consoleUser,
+        用户: body?.username || undefined,
+      });
       const user = await createUser({
         username: body?.username,
         password: body?.password,
         role: body?.role,
       });
       await writeAppLog('创建用户', {
+        步骤: '完成',
         操作者: req.consoleUser,
         用户: user.username,
         角色: user.role,
@@ -1421,21 +1560,24 @@ const server = http.createServer(async (req, res) => {
       const suffix = userMatch[2] || '';
       if (method === 'POST' && suffix === '/reset-password') {
         const body = await readBody(req);
+        await logAppStep('重置密码', '开始', { 操作者: req.consoleUser, 用户: username });
         const user = await resetUserPassword(username, String(body?.password || ''));
-        await writeAppLog('重置密码', { 操作者: req.consoleUser, 用户: user.username });
+        await writeAppLog('重置密码', { 步骤: '完成', 操作者: req.consoleUser, 用户: user.username });
         return sendJson(res, 200, { user });
       }
       if (method === 'POST' && suffix === '/approve') {
+        await logAppStep('同意注册', '开始', { 操作者: req.consoleUser, 用户: username });
         const user = await approveUser(username);
         await markApplication(user.username, 'approved');
-        await writeAppLog('同意注册', { 操作者: req.consoleUser, 用户: user.username });
+        await writeAppLog('同意注册', { 步骤: '完成', 操作者: req.consoleUser, 用户: user.username });
         return sendJson(res, 200, { user });
       }
       if (method === 'POST' && suffix === '/reject') {
+        await logAppStep('拒绝注册', '开始', { 操作者: req.consoleUser, 用户: username });
         await markApplication(username, 'rejected');
         await forgetPluginClient(username);
         await rejectUser(username);
-        await writeAppLog('拒绝注册', { 操作者: req.consoleUser, 用户: username });
+        await writeAppLog('拒绝注册', { 步骤: '完成', 操作者: req.consoleUser, 用户: username });
         return sendJson(res, 200, { ok: true });
       }
       if (method === 'PUT' && !suffix) {
@@ -1444,8 +1586,10 @@ const server = http.createServer(async (req, res) => {
         if (body?.role != null) patch.role = body.role;
         if (body?.disabled != null) patch.disabled = body.disabled;
         if (body?.alias != null) patch.alias = body.alias;
+        await logAppStep('更新用户', '开始', { 操作者: req.consoleUser, 用户: username });
         const user = await updateUser(username, patch);
         await writeAppLog('更新用户', {
+          步骤: '完成',
           操作者: req.consoleUser,
           用户: user.username,
           角色: user.role,
@@ -1454,10 +1598,11 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { user });
       }
       if (method === 'DELETE' && !suffix) {
+        await logAppStep('删除用户', '开始', { 操作者: req.consoleUser, 用户: username });
         await markApplication(username, 'removed');
         await forgetPluginClient(username);
         await removeUser(username);
-        await writeAppLog('删除用户', { 操作者: req.consoleUser, 用户: username });
+        await writeAppLog('删除用户', { 步骤: '完成', 操作者: req.consoleUser, 用户: username });
         return sendJson(res, 200, { ok: true });
       }
     }
@@ -1498,6 +1643,13 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { logs });
     }
 
+    if (method === 'GET' && pathname === '/api/app-logs') {
+      await assertAdmin(req);
+      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 500)));
+      const logs = await listAppLogs(limit);
+      return sendJson(res, 200, { logs });
+    }
+
     if (method === 'GET' && pathname === '/api/upgrade-logs') {
       await assertAdmin(req);
       const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
@@ -1524,6 +1676,7 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && pathname === '/api/reports/previous-cycle/preload') {
       await assertAdmin(req);
+      await logAppStep('上个周期预加载', '手动触发', { 操作者: req.consoleUser });
       const result = await runPrevCyclePreloadPass({ trigger: '报表手动预加载' });
       const members = await getAllMembersInternal();
       await Promise.all(
@@ -1614,14 +1767,27 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/agent/report') {
       assertAccessKey(req);
       const body = await readBody(req);
+      await logAppStep('上报', '开始', {
+        使用人: body?.operatorUsername || undefined,
+        主机名: body?.hostname || undefined,
+        userId: body?.userId || undefined,
+      });
       // 号池 Token 只来自看板 OAuth：上报只认人续席位，旧插件带上来的 sessionToken / refreshToken 一律丢弃
       const userId = reportedUserId(body);
       if (!userId) throw new Error('缺少 userId');
+      await logAppStep('上报', '校验使用人', { 使用人: body?.operatorUsername || undefined });
       const { username: operatorUsername, reason: operatorReason } = await checkOperator(
         body?.operatorUsername,
         body?.operatorProof,
       );
       if (!operatorUsername) {
+        await writeAppLog('上报', {
+          步骤: '完成',
+          结果: '失败',
+          操作: '使用人校验失败',
+          原因: operatorReason,
+          主机名: body?.hostname || undefined,
+        });
         return sendJson(res, 401, {
           error: `插件使用人校验失败（${operatorReason}），请在看板重新安装插件`,
           code: 'OPERATOR_PROOF',
@@ -1638,10 +1804,21 @@ const server = http.createServer(async (req, res) => {
       const applyPresence = host
         ? await shouldApplyReportPresence(host, body?.clientStartedAt)
         : false;
+      await logAppStep('上报', '判断席位是否可改', {
+        使用人: operatorUsername,
+        主机名: host || undefined,
+        可改席位: applyPresence,
+      });
       const member = await findMemberByUserId(userId);
       // 上报已不在该号上：收回此主机占用的席位票，先探活再空闲或待补
       if (applyPresence && host) {
-        await recycleSeatsForHostname(host, member ? { exceptMemberId: member.id } : {});
+        await logAppStep('上报', '回收旧席位票', { 使用人: operatorUsername, 主机名: host });
+        const recycled = await recycleSeatsForHostname(host, member ? { exceptMemberId: member.id } : {});
+        await logAppStep('上报', '回收旧席位完成', {
+          使用人: operatorUsername,
+          主机名: host,
+          回收数: recycled.length,
+        });
       }
       if (!member) {
         if (applyPresence && host) {
@@ -1649,6 +1826,7 @@ const server = http.createServer(async (req, res) => {
           if (prev?.memberId) await removeMemberPresence(prev.memberId, host);
         }
         await writeAppLog('上报', {
+          步骤: '完成',
           账号: body?.email || userId,
           操作: '拒绝未入池账号',
           原因: '该 Grok Build 账号未在看板 OAuth 入池',
@@ -1664,6 +1842,11 @@ const server = http.createServer(async (req, res) => {
         });
       }
       if (applyPresence) {
+        await logAppStep('上报', '写入席位', {
+          账号: memberLogLabel(member),
+          使用人: operatorUsername,
+          主机名: body?.hostname || undefined,
+        });
         await recordAccountPresence({
           memberId: member.id,
           memberDisplayName: member.displayName,
@@ -1673,6 +1856,7 @@ const server = http.createServer(async (req, res) => {
         });
       }
       await writeAppLog('上报', {
+        步骤: '席位已处理',
         账号: memberLogLabel(member),
         操作: '续席位',
         携带Token: droppedToken,
@@ -1686,8 +1870,16 @@ const server = http.createServer(async (req, res) => {
       });
       let refreshed = toPublicMember(member);
       if (body?.refresh !== false) {
+        await logAppStep('上报', '上报后刷新用量', { 账号: memberLogLabel(member) });
         refreshed = (await refreshOne(member.id, { source: '上报', trigger: '上报后刷新' })) || refreshed;
       }
+      await writeAppLog('上报', {
+        步骤: '完成',
+        账号: memberLogLabel(member),
+        使用人: operatorUsername,
+        结果: refreshed?.lastError ? '刷新失败' : '成功',
+        错误: refreshed?.lastError || undefined,
+      });
       await recordReportEvent({
         operatorUsername,
         memberId: member.id,
@@ -1721,10 +1913,18 @@ const server = http.createServer(async (req, res) => {
         err.status = 400;
         throw err;
       }
+      await logAppStep('查询本机账号', '开始', { 主机名: hostname });
       const home = await resolveHomeAccountForHostname(hostname);
       if (!home) {
+        await writeAppLog('查询本机账号', { 步骤: '完成', 主机名: hostname, 结果: '未找到' });
         return sendJson(res, 200, { ok: true, found: false, hostname });
       }
+      await writeAppLog('查询本机账号', {
+        步骤: '完成',
+        主机名: hostname,
+        结果: '找到',
+        账号: home.displayName || home.email || home.memberId,
+      });
       return sendJson(res, 200, {
         ok: true,
         found: true,
@@ -1739,11 +1939,16 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/agent/switch/claim') {
       assertAccessKey(req);
       const body = await readBody(req);
+      await logAppStep('切换领取', '开始', {
+        主机名: body?.hostname || undefined,
+        票据: body?.ticketId || undefined,
+      });
       const claimed = await claimAccountSwitch({
         ticketId: body?.ticketId,
         hostname: body?.hostname,
       });
       await writeAppLog('切换领取', {
+        步骤: '完成',
         操作者: claimed.operatorUsername,
         账号: claimed.displayName,
         主机名: body?.hostname || undefined,
@@ -1760,13 +1965,20 @@ const server = http.createServer(async (req, res) => {
         req.headers['x-operator-proof'],
       );
       if (!operatorUsername) {
+        await writeAppLog('插件自更新下载', { 步骤: '拒绝', 原因: '插件使用人签名无效' });
         return sendJson(res, 401, { error: '插件使用人签名无效', code: 'OPERATOR_PROOF' });
       }
+      await logAppStep('插件自更新下载', '打包', { 操作者: operatorUsername });
       const packed = await buildPatchedVsix({
         apiBaseUrl,
         operatorUsername,
       });
       await recordPluginInstall(operatorUsername, packed);
+      await writeAppLog('插件自更新下载', {
+        步骤: '完成',
+        操作者: operatorUsername,
+        版本: packed.version,
+      });
       return sendDownload(res, packed.buffer, packed.fileName, 'application/octet-stream');
     }
 
@@ -1779,6 +1991,7 @@ const server = http.createServer(async (req, res) => {
         body?.operatorProof,
       );
       if (!operatorUsername) {
+        await writeAppLog('插件升级', { 步骤: '拒绝', 原因: '插件使用人签名无效' });
         return sendJson(res, 401, { error: '插件使用人签名无效', code: 'OPERATOR_PROOF' });
       }
       const sourceRaw = String(body?.source || '').trim();
@@ -1805,6 +2018,11 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/agent/switch/result') {
       assertAccessKey(req);
       const body = await readBody(req);
+      await logAppStep('切换结果', '开始', {
+        记录: body?.logId || undefined,
+        主机名: body?.hostname || undefined,
+        上报成功: body?.ok !== false,
+      });
       const log = await finishAccountSwitch({
         logId: body?.logId,
         ok: body?.ok !== false,
@@ -1812,6 +2030,11 @@ const server = http.createServer(async (req, res) => {
         hostname: body?.hostname,
       });
       if (log.status === 'success') {
+        await logAppStep('切换结果', '写入席位', {
+          操作者: log.operatorUsername,
+          账号: log.memberDisplayName || log.memberId,
+          主机名: log.hostname || undefined,
+        });
         await recordAccountPresence({
           memberId: log.memberId,
           memberDisplayName: log.memberDisplayName,
@@ -1821,6 +2044,7 @@ const server = http.createServer(async (req, res) => {
         });
       }
       await writeAppLog('切换结果', {
+        步骤: '完成',
         操作者: log.operatorUsername,
         账号: log.memberDisplayName || log.memberEmail || log.memberId,
         主机名: log.hostname || undefined,
@@ -1840,8 +2064,13 @@ const server = http.createServer(async (req, res) => {
         body?.operatorProof,
       );
       if (!operatorUsername) {
+        await writeAppLog('恢复本机账号', { 步骤: '拒绝', 原因: '插件使用人签名无效' });
         return sendJson(res, 401, { error: '插件使用人签名无效', code: 'OPERATOR_PROOF' });
       }
+      await logAppStep('恢复本机账号', '开始', {
+        操作者: operatorUsername,
+        主机名: body?.hostname || undefined,
+      });
       const log = await recordHomeAccountRestore({
         operatorUsername,
         hostname: body?.hostname,
@@ -1852,6 +2081,10 @@ const server = http.createServer(async (req, res) => {
         error: body?.error,
       });
       if (log.status === 'success' && log.memberId) {
+        await logAppStep('恢复本机账号', '写入席位', {
+          操作者: log.operatorUsername,
+          账号: log.memberDisplayName || log.memberId,
+        });
         await recordAccountPresence({
           memberId: log.memberId,
           memberDisplayName: log.memberDisplayName,
@@ -1861,9 +2094,11 @@ const server = http.createServer(async (req, res) => {
         });
       }
       if (log.status === 'success' && log.hostname) {
+        await logAppStep('恢复本机账号', '回收旧席位票', { 主机名: log.hostname });
         await recycleSeatsForHostname(log.hostname, { exceptMemberId: log.memberId });
       }
       await writeAppLog('恢复本机账号', {
+        步骤: '完成',
         操作者: log.operatorUsername,
         账号: log.memberDisplayName || log.memberEmail || log.memberId,
         主机名: log.hostname || undefined,
@@ -1927,6 +2162,11 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && pathname === '/api/members/oauth/start') {
       if (!allowAttempt(`oauth-start:${peerIp(req)}`, 20, 10 * 60 * 1000)) {
+        await writeAppLog('添加账号', {
+          步骤: '拒绝',
+          操作者: req.consoleUser,
+          错误: '发起登录过于频繁',
+        });
         return sendJson(res, 429, { error: '发起登录过于频繁，请稍后再试' });
       }
       const body = await readBody(req);
@@ -1934,12 +2174,18 @@ const server = http.createServer(async (req, res) => {
       const rawPurpose = String(body?.purpose || '').trim();
       // 旧前端会传 batch；添加账号现在只开控制台这一路，席位之后逐路补
       const purpose = rawPurpose === 'seat' ? 'seat' : 'console';
+      await logAppStep('添加账号', '发起 OAuth', {
+        操作者: req.consoleUser,
+        用途: purpose === 'seat' ? '添加票据' : '控制台登录',
+        更新账号: memberId || undefined,
+      });
       const login = startCursorOAuthLogin({
         displayName: body?.displayName,
         memberId: memberId || undefined,
         purpose,
       });
       await writeAppLog('添加账号', {
+        步骤: '等待浏览器确认',
         结果: '开始登录',
         来源: 'OAuth登录',
         操作者: req.consoleUser,
@@ -1964,6 +2210,7 @@ const server = http.createServer(async (req, res) => {
       // pending 每 2 秒一次不记；只记终态失败，便于排查「点了登录却没入池」
       if (polled.status === 'error' || polled.status === 'expired') {
         await writeAppLog('添加账号', {
+          步骤: '完成',
           结果: '失败',
           来源: 'OAuth登录',
           操作者: req.consoleUser,
@@ -1983,6 +2230,10 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         const got = claim.result;
+        await logAppStep('添加账号', '登录完成，开始入池', {
+          操作者: req.consoleUser,
+          邮箱: got.email || undefined,
+        });
         const displayName = String(got.displayName || '').trim() || got.email || 'Grok Build';
         const typedName = String(got.typedDisplayName || '').trim();
         const session = sessionFromCookie(got.cookieValue);
@@ -2008,6 +2259,10 @@ const server = http.createServer(async (req, res) => {
             throw new Error('添加票据时登录的不是当前账号');
           }
           member = existing;
+          await logAppStep('添加账号', '探活并写入席位票', {
+            操作者: req.consoleUser,
+            账号: memberLogLabel(existing),
+          });
           await addSeatSession(
             existing.id,
             { cookieValue: got.cookieValue, refreshToken: got.refreshToken },
@@ -2016,6 +2271,10 @@ const server = http.createServer(async (req, res) => {
           source = 'OAuth添加票据';
         } else if (existing?.id) {
           // 控制台路：更新名册主票；仅用户填了显示名才改名
+          await logAppStep('添加账号', '更新控制台票', {
+            操作者: req.consoleUser,
+            账号: memberLogLabel(existing),
+          });
           /** @type {{ sessionToken: string, displayName?: string, refreshToken?: string }} */
           const patch = { sessionToken: got.cookieValue, refreshToken: got.refreshToken };
           if (typedName) patch.displayName = typedName;
@@ -2023,6 +2282,7 @@ const server = http.createServer(async (req, res) => {
           await syncConsoleSessionFromMember(existing.id);
           source = purpose === 'console' && got.batchId ? 'OAuth登录' : 'OAuth更新';
         } else {
+          await logAppStep('添加账号', '新建名册', { 操作者: req.consoleUser, 显示名: displayName });
           member = await addMember({
             displayName,
             sessionToken: got.cookieValue,
@@ -2034,6 +2294,7 @@ const server = http.createServer(async (req, res) => {
           source = 'OAuth登录';
         }
         await writeAppLog('添加账号', {
+          步骤: '完成',
           账号: memberLogLabel(member),
           结果: '成功',
           来源: source,
@@ -2045,11 +2306,20 @@ const server = http.createServer(async (req, res) => {
         claim.consume();
         // 用量拉取可能数分钟；先回 done 关掉「等待登录」，后台再刷
         if (created || purpose !== 'seat') {
+          await logAppStep('添加账号', '后台刷新用量', {
+            账号: memberLogLabel(member),
+            来源: source,
+          });
           void refreshOne(member.id, {
             source: '添加账号',
             trigger: source,
           }).catch((e) => {
             console.warn('[oauth] 后台刷新失败', member.id, e?.message || e);
+            writeAppLog('添加账号', {
+              步骤: '后台刷新失败',
+              账号: memberLogLabel(member),
+              错误: e?.message || String(e),
+            }).catch(() => {});
           });
         }
         return sendJson(res, created ? 201 : 200, {
@@ -2061,12 +2331,19 @@ const server = http.createServer(async (req, res) => {
         });
       } catch (e) {
         claim.release();
+        await writeAppLog('添加账号', {
+          步骤: '入池失败',
+          结果: '失败',
+          操作者: req.consoleUser,
+          错误: e?.message || String(e),
+        });
         throw e;
       }
     }
 
     if (method === 'GET' && pathname === '/api/export/accounts') {
       const members = await getAllMembersInternal();
+      await writeAppLog('导出账号', { 操作者: req.consoleUser, 账号数: members.length });
       return sendJson(res, 200, {
         app: 'cursor-team-usage',
         exportedAt: new Date().toISOString(),
@@ -2092,14 +2369,21 @@ const server = http.createServer(async (req, res) => {
         await assertAdmin(req);
         const hostname = String(url.searchParams.get('hostname') || '').trim();
         if (!hostname) throw new Error('缺少 hostname');
+        await logAppStep('移除使用人', '开始', {
+          操作者: req.consoleUser,
+          账号: id,
+          主机名: hostname,
+        });
         const removed = await removeMemberPresence(id, hostname);
         if (!removed) {
           const err = new Error('该使用人不在此账号席位上');
           err.status = 404;
           throw err;
         }
+        await logAppStep('移除使用人', '回收席位票', { 账号: id, 主机名: hostname });
         await recycleSeatForMemberHost(id, hostname);
         await writeAppLog('移除使用人', {
+          步骤: '完成',
           操作者: req.consoleUser,
           账号: id,
           主机名: hostname,
@@ -2134,11 +2418,31 @@ const server = http.createServer(async (req, res) => {
           url.searchParams.get('sync') === '1' || url.searchParams.get('sync') === 'true';
         let syncError = null;
         try {
-          await ensureMemberUsageEventsSynced(id, member.cookieValue, { force: forceSync });
+          if (forceSync) {
+            await logAppStep('同步用量事件', '强制同步', {
+              账号: memberLogLabel(member),
+              操作者: req.consoleUser,
+            });
+          }
+          const synced = await ensureMemberUsageEventsSynced(id, member.cookieValue, { force: forceSync });
+          if (forceSync || !synced.skipped) {
+            await writeAppLog('同步用量事件', {
+              步骤: '完成',
+              账号: memberLogLabel(member),
+              跳过: synced.skipped || undefined,
+              拉取记录数: synced.fetched,
+              落库记录数: synced.upserted,
+            });
+          }
         } catch (syncErr) {
           // 上游 401 不能抛出去，否则详情页会把看板登录态清掉。
           console.warn('[usage-events] sync 失败', id, syncErr?.message || syncErr);
           syncError = syncErr?.message || String(syncErr);
+          await writeAppLog('同步用量事件', {
+            步骤: '失败',
+            账号: memberLogLabel(member),
+            错误: syncError,
+          });
         }
         const data = await listUsageEvents(id, { days, model, page, pageSize });
         return sendJson(res, 200, { ...data, fromCache: true, syncError });
@@ -2164,24 +2468,35 @@ const server = http.createServer(async (req, res) => {
         const member = await getMemberInternal(id);
         if (!member) throw new Error('成员不存在');
         try {
-          return sendJson(res, 200, { rules: await fetchUserRules(member.cookieValue) });
+          await logAppStep('拉取用户规则', '开始', { 账号: memberLogLabel(member) });
+          const rules = await fetchUserRules(member.cookieValue);
+          await writeAppLog('拉取用户规则', { 步骤: '完成', 账号: memberLogLabel(member) });
+          return sendJson(res, 200, { rules });
         } catch (e) {
+          await writeAppLog('拉取用户规则', {
+            步骤: '失败',
+            账号: memberLogLabel(member),
+            错误: e?.message || String(e),
+          });
           // 上游 401 原样透传会被前端当成看板登录失效而跳登录页
           throw new Error(`拉取用户规则失败：${e?.message || e}`);
         }
       }
 
       if (method === 'POST' && suffix === '/refresh') {
+        await logAppStep('刷新', '控制台单账号', { 账号: id, 操作者: req.consoleUser });
         const member = await refreshOne(id, { source: '控制台', trigger: '单账号刷新' });
         return sendJson(res, 200, { member });
       }
       if (method === 'POST' && suffix === '/switch') {
+        await logAppStep('切换发起', '开始', { 操作者: req.consoleUser, 账号: id });
         const result = await createAccountSwitch({
           memberId: id,
           operatorUsername: String(req.consoleUser || ''),
           clientIp: clientIpOf(req),
         });
         await writeAppLog('切换发起', {
+          步骤: '完成',
           操作者: req.consoleUser,
           账号: result.member.displayName || result.member.email || result.member.id,
           票据: result.ticketId,
@@ -2192,17 +2507,33 @@ const server = http.createServer(async (req, res) => {
       if (method === 'PUT' && !suffix) {
         await assertAdmin(req);
         const body = await readBody(req);
+        const fields = Object.keys(body || {}).filter(
+          (k) => !/token|cookie|password|secret/i.test(k),
+        );
+        await logAppStep('更新账号', '开始', { 操作者: req.consoleUser, 账号: id });
         const member = await updateMember(id, body);
+        await writeAppLog('更新账号', {
+          步骤: '完成',
+          操作者: req.consoleUser,
+          账号: memberLogLabel(member),
+          字段: fields.length ? fields.join('、') : undefined,
+        });
         return sendJson(res, 200, { member });
       }
       if (method === 'DELETE' && !suffix) {
         await assertAdmin(req);
+        const existing = await getMemberInternal(id);
+        await logAppStep('删除账号', '开始', {
+          操作者: req.consoleUser,
+          账号: existing ? memberLogLabel(existing) : id,
+        });
         // 只从号池摘掉；席位一并清，不碰 Cursor/插件本机授权
         const cleared = await clearPresenceForMember(id);
         await deleteMember(id);
         await writeAppLog('删除账号', {
+          步骤: '完成',
           操作者: req.consoleUser,
-          账号: id,
+          账号: existing ? memberLogLabel(existing) : id,
           清席位: cleared || undefined,
         });
         return sendJson(res, 200, { ok: true, clearedPresence: cleared });
@@ -2210,6 +2541,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && pathname === '/api/refresh-all') {
+      await logAppStep('全量刷新', '控制台触发', { 操作者: req.consoleUser });
       const members = await refreshAll(1, { source: '控制台', trigger: '刷新用量' });
       return sendJson(res, 200, {
         members,
@@ -2250,7 +2582,19 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 405, { error: 'Method not allowed' });
   } catch (e) {
-    sendJson(res, caughtHttpStatus(e), { error: e?.message || String(e), code: e?.code });
+    const status = caughtHttpStatus(e);
+    const urlPath = String(req.url || '').split('?')[0];
+    if (urlPath.startsWith('/api/') && urlPath !== '/api/health') {
+      await writeAppLog('接口失败', {
+        方法: req.method || 'GET',
+        路径: urlPath,
+        状态: status,
+        操作者: req.consoleUser || undefined,
+        IP: clientIpOf(req) || undefined,
+        错误: e?.message || String(e),
+      }).catch(() => {});
+    }
+    sendJson(res, status, { error: e?.message || String(e), code: e?.code });
   }
 });
 
@@ -2268,20 +2612,29 @@ if (
 // 控制台账号、席位与审计侧表同库，须先开库再写应用日志。
 await initStore();
 await initAppLog();
+await logAppStep('启动', '存储已打开', { 存储: getStoreDriver() });
 await initUsers();
+await logAppStep('启动', '控制台账号已就绪');
 const addedByFilled = await backfillMemberAddedBy().catch((e) => {
   console.warn('[members] 回填录入人失败:', e?.message || e);
+  writeAppLog('启动', { 步骤: '回填录入人失败', 错误: e?.message || String(e) }).catch(() => {});
   return 0;
 });
-if (addedByFilled) console.log(`[members] 已回填录入人 ${addedByFilled} 个`);
+if (addedByFilled) {
+  console.log(`[members] 已回填录入人 ${addedByFilled} 个`);
+  await logAppStep('启动', '回填录入人', { 账号数: addedByFilled });
+}
 await hydratePresenceFromAppLog();
+await logAppStep('启动', '席位日志回填完成');
 // 席位以库为准：启动时用切换/上报审计把归属纠正写回，之后靠插件上报与人工维护
 const presenceReconciled = await reconcilePresenceFromActivity().catch((e) => {
   console.warn('[presence] 纠正写库失败:', e?.message || e);
+  writeAppLog('启动', { 步骤: '纠正席位失败', 错误: e?.message || String(e) }).catch(() => {});
   return 0;
 });
 if (presenceReconciled) {
   console.log(`[presence] 已纠正写库 ${presenceReconciled} 条席位`);
+  await logAppStep('启动', '纠正席位', { 条数: presenceReconciled });
 }
 setupServerAutoRefresh();
 setupPrevCyclePreloadSchedule();
@@ -2305,6 +2658,7 @@ server.listen(PORT, HOST, async () => {
   );
   console.log('控制台登录：支持多用户；默认 admin / admin（首次登录须改密）');
   await writeAppLog('启动', {
+    步骤: '完成',
     地址: `http://${HOST}:${PORT}`,
     存储: getStoreDriver(),
     出站代理: httpProxyInfo.enabled
