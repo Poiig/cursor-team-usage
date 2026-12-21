@@ -55,13 +55,21 @@ import {
   isUsageBasedCharge,
   eventBilledCents,
 } from '../src/cursor-api.js';
-import { formatPlanLabel, planBadgeClass, resolveSpendRow, formatSpendPart } from '../public/shared.js';
+import {
+  formatPlanLabel,
+  planBadgeClass,
+  resolveSpendRow,
+  formatSpendPart,
+  formatSeatTicketCatalog,
+  formatMemberSeatAdvice,
+} from '../public/shared.js';
 import {
   archiveYesterdayPercents,
   dailyPercentDeltas,
   deltaVsYesterday,
   recordSyncPercents,
   yesterdayDayKey,
+  fieldForProgressLabel,
 } from '../src/usage-percent-history.js';
 import {
   USAGE_EVENTS_OVERLAP_MS,
@@ -168,7 +176,7 @@ test('macOS 安装命令下载 VSIX 后自动寻找 Cursor CLI 并启动', () =>
   assert.match(command, /"\$cli" --uninstall-extension poiig\.cursor-team-usage-reporter/);
   assert.match(command, /"\$cli" --install-extension "\$vsix" --force/);
   assert.match(command, /open -a Cursor/);
-  assert.match(command, /Reload the Cursor window/);
+  assert.match(command, /Reload the Grok Build window/);
 });
 
 test('Windows 安装脚本先卸载本地插件再强制安装', async () => {
@@ -787,7 +795,7 @@ test('统一账号：Complat Credits + Additional usage；套餐名与请求兜�
   });
   assert.equal(mergedLines.some((l) => l.label === 'Total usage'), true);
   assert.equal(mergedLines.some((l) => l.label === 'Weekly usage'), false);
-  assert.equal(mergedLines.some((l) => l.label === 'Cursor Models'), false);
+  assert.equal(mergedLines.some((l) => l.label === 'Grok Build Models'), false);
   assert.equal(mergedLines.some((l) => l.label === 'Grok Bot usage'), false);
   assert.equal(mergedLines.find((l) => l.label === 'On-demand')?.type, 'values');
   assert.equal(mergedLines.find((l) => l.label === 'Credits')?.text, '$58.11 left');
@@ -1212,7 +1220,7 @@ test('buildOpenUsagePanelLines 含百分比与花费块', () => {
   const labels = lines.map((l) => l.label);
   assert.deepEqual(
     labels.slice(0, 4),
-    ['Total usage', 'Cursor Models', 'Other Models', 'Grok Bot usage'],
+    ['Total usage', 'Grok Build Models', 'Other Models', 'Grok Bot usage'],
   );
   assert.equal(lines.some((l) => l.type === 'spend-row'), true);
 });
@@ -2683,6 +2691,8 @@ test('额度日历史：同步写入今天、凌晨归档昨天、日差与对�
   assert.deepEqual(dailyPercentDeltas(resetHist, 'total'), [
     { date: '2026-11-01', value: 7.2 },
   ]);
+  assert.equal(fieldForProgressLabel('Grok Build Models'), 'auto');
+  assert.equal(fieldForProgressLabel('Cursor Models'), 'auto');
 });
 
 test('usage events 增量窗口与过期判断', () => {
@@ -3122,13 +3132,16 @@ test('wecom expiring notify: filter and body', async () => {
   assert.equal(built.count, 2);
   assert.doesNotMatch(built.text, /expiring-ok/);
   assert.doesNotMatch(built.text, /剩余 100%/);
-  assert.match(built.text, /Cursor订阅 · 剩余 60%/);
-  assert.match(built.text, /XAI统一订阅 · 剩余 70%/);
-  assert.match(built.text, /http:\/\/192\.168\.1\.1:3780/);
-  assert.match(built.text, /Cursor Team Usage/);
-  assert.match(built.text, /切换后按需使用额度和模型。/);
+  assert.match(built.text, /\*\*Grok Build订阅\*\*/);
+  assert.match(built.text, /<font color="info">60%<\/font>/);
+  assert.match(built.text, /\*\*XAI统一订阅\*\*/);
+  assert.match(built.text, /<font color="info">70%<\/font>/);
+  assert.match(built.text, /\[打开看板\]\(http:\/\/192\.168\.1\.1:3780\)/);
+  assert.match(built.text, /# Grok Build Team Usage/);
+  assert.match(built.text, /## 可使用账号 <font color="info">2<\/font>/);
+  assert.match(built.text, /<font color="comment">切换后按需使用额度和模型。<\/font>/);
   assert.equal(built.tokenCount, 0);
-  assert.doesNotMatch(built.text, /登录票据/);
+  assert.doesNotMatch(built.text, /需要换票据/);
 
   const tokenBuilt = buildExpiringNotifyText({
     members: [
@@ -3148,10 +3161,12 @@ test('wecom expiring notify: filter and body', async () => {
   });
   assert.equal(tokenBuilt.count, 0);
   assert.equal(tokenBuilt.tokenCount, 3);
-  assert.match(tokenBuilt.text, /需要登录换票据的账号（3，票据 3 天内过期、已过期或被吊销）/);
-  assert.match(tokenBuilt.text, /· 张三 · 即将过期/);
-  assert.match(tokenBuilt.text, /· li@x\.com · 已过期/);
-  assert.match(tokenBuilt.text, /· 王五 · 已过期/);
+  assert.match(tokenBuilt.text, /## 需要换票据 <font color="warning">3<\/font>/);
+  assert.match(tokenBuilt.text, /票据 3 天内过期、已过期或被吊销/);
+  assert.match(tokenBuilt.text, /> 张三 · <font color="warning">即将过期<\/font>/);
+  assert.match(tokenBuilt.text, /> li@x\.com · <font color="warning">已过期<\/font>/);
+  assert.match(tokenBuilt.text, /> 王五 · <font color="warning">已过期<\/font>/);
+  assert.match(tokenBuilt.text, /<font color="comment">当前暂无符合条件的可使用账号。<\/font>/);
   assert.doesNotMatch(tokenBuilt.text, /t3|t4/);
 
   const delay = msUntilNextLocalTime(9, 30, Date.parse('2026-10-14T08:00:00'));
@@ -3679,7 +3694,7 @@ test('上个账单周期：拉全后落库，同周期再进不请求 Cursor；�
   }
 });
 
-test('详情双槽：缺 closed 时用 prevCycleSummary / 推算上个窗补 previous', async () => {
+test('详情周期：缺 closed 时用真实 prevCycleSummary；不推算上个窗', async () => {
   const { resolveDetailBillingCycles, viewRowFromPrevSummary } = await import(
     '../src/member-billing-cycles.js'
   );
@@ -3767,6 +3782,94 @@ test('详情双槽：缺 closed 时用 prevCycleSummary / 推算上个窗补 pre
   const filled = await resolveDetailBillingCycles(eventsOnly, onlyCurrent);
   assert.equal(filled.previous.total, 100);
   assert.equal(filled.previous.planName, 'Pro+');
+  assert.equal(filled.cycles.length, 2);
+
+  // 新订阅只有本周期：不得按当前窗往前推一期
+  const fresh = {
+    id: 'm-new',
+    createdAt: '2026-12-21T01:33:14.653Z',
+    planName: 'Ultra',
+    usagePercentHistory: [{ date: '2026-12-21', total: 0.6 }],
+    lastSnapshot: {
+      window: {
+        startIso: '2026-12-21T01:31:05.023Z',
+        endIso: '2026-12-28T01:31:05.023Z',
+        source: 'billing',
+      },
+      plan: {
+        planName: 'Ultra',
+        membershipType: 'unified_ultra',
+        includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY',
+      },
+      meters: { totalPercentUsed: 0.6, autoPercentUsed: 0, apiPercentUsed: 0 },
+    },
+    prevCycleSummary: {
+      startIso: '2026-12-14T01:31:05.023Z',
+      endIso: '2026-12-21T01:31:05.023Z',
+      cycleKind: 'weekly',
+      planName: 'Ultra',
+      total: null,
+      totals: { requests: 0 },
+    },
+  };
+  const onlyFresh = [
+    {
+      memberId: 'm-new',
+      startIso: fresh.lastSnapshot.window.startIso,
+      endIso: fresh.lastSnapshot.window.endIso,
+      cycleKind: 'weekly',
+      planName: 'Ultra',
+      status: 'current',
+      totalPct: 0.6,
+      autoPct: 0,
+      apiPct: 0,
+      peakTotal: 0.6,
+    },
+    {
+      memberId: 'm-new',
+      startIso: '2026-12-14T01:31:05.023Z',
+      endIso: '2026-12-21T01:31:05.023Z',
+      cycleKind: 'weekly',
+      planName: 'Ultra',
+      status: 'closed',
+      totalPct: null,
+      peakTotal: 0.2,
+    },
+  ];
+  const freshResolved = await resolveDetailBillingCycles(fresh, onlyFresh);
+  assert.equal(freshResolved.previous, null);
+  assert.equal(freshResolved.cycles.length, 1);
+  assert.equal(freshResolved.cycles[0].current, true);
+
+  // 已落库的多期都要返回，不能只留最近一期
+  const many = await resolveDetailBillingCycles(
+    { id: 'm-many', usagePercentHistory: [] },
+    [
+      {
+        startIso: '2026-12-15T00:00:00.000Z',
+        endIso: '2026-12-22T00:00:00.000Z',
+        status: 'current',
+        cycleKind: 'weekly',
+        totalPct: 10,
+      },
+      {
+        startIso: '2026-12-08T00:00:00.000Z',
+        endIso: '2026-12-15T00:00:00.000Z',
+        status: 'closed',
+        cycleKind: 'weekly',
+        totalPct: 100,
+      },
+      {
+        startIso: '2026-12-01T00:00:00.000Z',
+        endIso: '2026-12-08T00:00:00.000Z',
+        status: 'closed',
+        cycleKind: 'weekly',
+        totalPct: 90,
+      },
+    ],
+  );
+  assert.equal(many.cycles.length, 3);
+  assert.equal(many.cycles[2].total, 90);
 });
 
 test('账单周期落库：假窗拒绝、换期双槽、list 最多取本+上', async () => {
@@ -4201,21 +4304,20 @@ test('needsReauth：临期或服务端吊销会话都要更新票据', async () 
   assert.equal(needsReauth({ tokenExpiresAt: new Date(Date.now() + 86400000).toISOString() }), true);
 });
 
-test('getSessionSlotCount 默认三路，含控制台一路', async () => {
-  const { getSessionSlotCount } = await import('../src/config.js');
-  const prev = process.env.SESSION_SLOT_COUNT;
-  delete process.env.SESSION_SLOT_COUNT;
-  try {
-    await loadAppConfig();
-    assert.equal(getSessionSlotCount(), 3);
-    process.env.SESSION_SLOT_COUNT = '5';
-    await loadAppConfig();
-    assert.equal(getSessionSlotCount(), 5);
-  } finally {
-    if (prev === undefined) delete process.env.SESSION_SLOT_COUNT;
-    else process.env.SESSION_SLOT_COUNT = prev;
-    await loadAppConfig();
-  }
+test('可使用票据建议跟套餐人数上限走', () => {
+  const catalog = formatSeatTicketCatalog({
+    pro: { normal: 2, expiring: 3 },
+    proPlus: { normal: 2, expiring: 4 },
+    xPlus: { normal: 2, expiring: 3 },
+    xPremium: { normal: 2, expiring: 3 },
+    xSuper: { normal: 2, expiring: 3 },
+    xUltra: { normal: 2, expiring: 3 },
+  });
+  assert.match(catalog, /Pro 2 路（临期 3 路）/);
+  assert.match(catalog, /Pro\+ 2 路（临期 4 路）/);
+  assert.match(catalog, /The X 各档 2 路（临期 3 路）/);
+  assert.equal(formatMemberSeatAdvice({ maxUsers: 2, switchableTotal: 0 }), '当前套餐建议可使用票据 2 路，当前 0 路，还可再添加 2 路。');
+  assert.equal(formatMemberSeatAdvice({ maxUsers: 2, switchableTotal: 2 }), '当前套餐建议可使用票据 2 路，当前 2 路，已够用。');
 });
 
 test('localSessionExpiryState 与 summarizeSessions：过期路不算空闲', async () => {
@@ -4254,15 +4356,37 @@ test('localSessionExpiryState 与 summarizeSessions：过期路不算空闲', as
   assert.equal(summary.sessions[0].tokenKey, sessionDisplayKey(liveCookie));
 });
 
-test('switchBlockReason：没有空闲可切换路时管理员也不能切', async () => {
+test('seatsNeedingProbe：只探未待补的席位路，不探控制台', async () => {
+  const { seatsNeedingProbe } = await import('../src/member-sessions.js');
+  const rows = seatsNeedingProbe([
+    { id: 'c', role: 'console', status: 'idle' },
+    { id: 'a', role: 'seat', status: 'idle' },
+    { id: 'b', role: 'seat', status: 'occupied' },
+    { id: 'd', role: 'seat', status: 'dead' },
+    { id: 'e', role: 'seat', status: 'reserved' },
+  ]);
+  assert.deepEqual(
+    rows.map((r) => r.id),
+    ['a', 'b', 'e'],
+  );
+});
+
+test('switchBlockReason：没有空闲可使用票据时管理员也不能切', async () => {
   const { switchBlockReason } = await import('../src/account-switch.js');
   assert.match(
     switchBlockReason({ switchableTotal: 0, switchableIdle: 0 }, { isAdmin: true }),
-    /请先添加票据/,
+    /联系管理员添加后再试/,
+  );
+  assert.match(
+    switchBlockReason(
+      { switchableTotal: 0, switchableIdle: 0, addedByLabel: '梁萍' },
+      { isAdmin: true },
+    ),
+    /联系管理员或录入人梁萍添加后再试/,
   );
   assert.match(
     switchBlockReason({ switchableTotal: 2, switchableIdle: 0 }, { isAdmin: true }),
-    /没有空闲可切换路/,
+    /没有空闲可使用票据/,
   );
   assert.equal(
     switchBlockReason(
@@ -4275,6 +4399,109 @@ test('switchBlockReason：没有空闲可切换路时管理员也不能切', asy
     ),
     null,
   );
+});
+
+test('switchBlockReason：人数未满仍要有空闲票据，人数满了普通用户不能用', async () => {
+  const { switchBlockReason } = await import('../src/account-switch.js');
+  const base = {
+    lastSnapshot: { meters: { totalPercentUsed: 10 } },
+    maxUsers: 2,
+    activeUserCount: 1,
+  };
+  assert.match(
+    switchBlockReason({ ...base, switchableTotal: 2, switchableIdle: 0 }),
+    /没有空闲可使用票据/,
+  );
+  assert.equal(
+    switchBlockReason({ ...base, switchableTotal: 2, switchableIdle: 1 }),
+    null,
+  );
+  assert.match(
+    switchBlockReason({
+      ...base,
+      activeUserCount: 2,
+      switchableTotal: 4,
+      switchableIdle: 2,
+    }),
+    /人数已满/,
+  );
+});
+
+test('主机上报离开后回收席位：活票回空闲，死票待补', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-recycle-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const liveJwt =
+    'eyJhbGciOiJub25lIn0.' +
+    Buffer.from(JSON.stringify({ sub: 'auth0|u1', exp: Math.floor(Date.now() / 1000) + 86400 })).toString(
+      'base64url',
+    ) +
+    '.x';
+  const liveCookie = buildCookieValue('u1', liveJwt);
+  const realFetch = globalThis.fetch;
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const now = new Date().toISOString();
+    const seat = (id, memberId) => ({
+      id,
+      memberId,
+      role: 'seat',
+      cookieValue: liveCookie,
+      refreshToken: null,
+      tokenExpiresAt: now,
+      status: 'occupied',
+      lastError: null,
+      occupiedHostname: 'Host-A',
+      occupiedUsername: 'alice',
+      reservedUntil: null,
+      ticketId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await store.saveMemberSession(seat('s-leave', 'm-old'));
+    await store.saveMemberSession(seat('s-stay', 'm-new'));
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/api/auth/me')) {
+        return new Response(JSON.stringify({ email: 'a@example.com' }), { status: 200 });
+      }
+      return realFetch(url);
+    };
+    const { recycleSeatsForHostname } = await import('../src/member-sessions.js');
+    await recycleSeatsForHostname('host-a', { exceptMemberId: 'm-new' });
+    assert.equal((await store.getMemberSession('s-leave')).status, 'idle');
+    assert.equal((await store.getMemberSession('s-stay')).status, 'occupied');
+
+    await store.saveMemberSession(seat('s-dead', 'm-old'));
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/api/auth/me')) {
+        return new Response(JSON.stringify({ error: 'not_authenticated' }), { status: 401 });
+      }
+      return realFetch(url);
+    };
+    await recycleSeatsForHostname('host-a', { exceptMemberId: 'm-new' });
+    assert.equal((await store.getMemberSession('s-dead')).status, 'dead');
+    await store.deleteMemberSessions('m-old');
+    await store.deleteMemberSessions('m-new');
+  } finally {
+    globalThis.fetch = realFetch;
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('member_sessions 可写入并按账号列出', async () => {
@@ -4324,4 +4551,39 @@ test('member_sessions 可写入并按账号列出', async () => {
     await loadAppConfig();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('录入人回填：上报号优先最早上报人，手工号优先创建人', async () => {
+  const { pickMemberAddedBy } = await import('../src/member-added-by.js');
+  const { accountToastTitle, noSeatTicketReason } = await import('../public/shared.js');
+  assert.equal(
+    pickMemberAddedBy({
+      source: 'report',
+      reportOperator: 'doraliang',
+      createOperator: 'admin',
+      hostOperator: 'admin',
+    }),
+    'doraliang',
+  );
+  assert.equal(
+    pickMemberAddedBy({
+      source: 'manual',
+      reportOperator: 'doraliang',
+      createOperator: 'admin',
+      hostOperator: 'allengao',
+    }),
+    'admin',
+  );
+  assert.equal(
+    pickMemberAddedBy({ source: 'manual', hostOperator: 'irisliu', hostnameUser: 'pattyhu' }),
+    'irisliu',
+  );
+  assert.equal(
+    accountToastTitle({ email: 'liangping951230@gmail.com', displayName: '梁萍' }, false),
+    '账号：liangping951230@gmail.com（梁萍）',
+  );
+  assert.equal(
+    noSeatTicketReason({ addedByLabel: '梁萍' }),
+    '暂时没有可使用票据，请联系管理员或录入人梁萍添加后再试',
+  );
 });

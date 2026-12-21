@@ -117,7 +117,7 @@ async function promptReloadForNewSignature(): Promise<void> {
   if (operatorWarned) return;
   operatorWarned = true;
   const choice = await vscode.window.showWarningMessage(
-    'Cursor Team Usage：新插件已安装，当前窗口仍在用旧签名。请重载窗口。',
+    'Grok Build Team Usage：新插件已安装，当前窗口仍在用旧签名。请重载窗口。',
     '重载窗口',
   );
   if (choice === '重载窗口') {
@@ -177,14 +177,14 @@ async function doReport(
     }
     updateStatus(`${msg} · ${new Date().toLocaleString('zh-CN')}`);
     if (!silent) {
-      void vscode.window.showInformationMessage(`Cursor Team Usage：${msg}`);
+      void vscode.window.showInformationMessage(`Grok Build Team Usage：${msg}`);
     }
   } catch (e) {
     // 仅「连不上看板 / 通信异常」提示；Token 决策错误不会进到这里
     const msg = e instanceof Error ? e.message : String(e);
     updateStatus(`通信失败：${msg}`);
     if (!silent) {
-      void vscode.window.showErrorMessage(`Cursor Team Usage 无法连接看板：${msg}`);
+      void vscode.window.showErrorMessage(`Grok Build Team Usage 无法连接看板：${msg}`);
     }
   }
 }
@@ -215,7 +215,7 @@ async function reportSwitchResultBestEffort(
  */
 async function handleAccountSwitch(context: vscode.ExtensionContext, ticketId: string) {
   if (switching) {
-    void vscode.window.showWarningMessage('Cursor Team Usage：已有切换正在进行');
+    void vscode.window.showWarningMessage('Grok Build Team Usage：已有切换正在进行');
     return;
   }
   switching = true;
@@ -244,9 +244,9 @@ async function handleAccountSwitch(context: vscode.ExtensionContext, ticketId: s
     if (!reported) {
       ctuWarn('extension', 'switch/result 未送达，重启后首次上报会纠正席位');
     }
-    updateStatus(`已写入 ${label}，正在重启 Cursor…`);
+    updateStatus(`已写入 ${label}，正在重启 Grok Build…`);
     void vscode.window.showInformationMessage(
-      `Cursor Team Usage：已切换到 ${label}${home ? '（本机账号已保留）' : ''}，即将重启 Cursor`,
+      `Grok Build Team Usage：已切换到 ${label}${home ? '（本机账号已保留）' : ''}，即将重启 Grok Build`,
     );
     await scheduleCursorRestart();
   } catch (e) {
@@ -255,7 +255,7 @@ async function handleAccountSwitch(context: vscode.ExtensionContext, ticketId: s
       await reportSwitchResultBestEffort(config, { logId, ok: false, error: msg });
     }
     updateStatus(`切换失败：${msg}`);
-    void vscode.window.showErrorMessage(`Cursor Team Usage 切换失败：${msg}`);
+    void vscode.window.showErrorMessage(`Grok Build Team Usage 切换失败：${msg}`);
   } finally {
     switching = false;
   }
@@ -310,7 +310,7 @@ async function reportRestoreResultBestEffort(
  */
 async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
   if (switching) {
-    void vscode.window.showWarningMessage('Cursor Team Usage：已有切换正在进行');
+    void vscode.window.showWarningMessage('Grok Build Team Usage：已有切换正在进行');
     return;
   }
   const config = readReporterConfig();
@@ -325,7 +325,7 @@ async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
   }
   if (!home) {
     void vscode.window.showWarningMessage(
-      'Cursor Team Usage：找不到本机账号。请确认号池里有本机首次上报的账号，或先在原账号下切换一次以生成备份。',
+      'Grok Build Team Usage：找不到本机账号。请确认号池里有本机首次上报的账号，或先在原账号下切换一次以生成备份。',
     );
     return;
   }
@@ -344,9 +344,9 @@ async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
     if (!reported) {
       ctuWarn('extension', 'switch/restore 未送达，重启后首次上报会纠正席位');
     }
-    updateStatus(`已恢复本机账号 ${label}，正在重启 Cursor…`);
+    updateStatus(`已恢复本机账号 ${label}，正在重启 Grok Build…`);
     void vscode.window.showInformationMessage(
-      `Cursor Team Usage：已恢复本机账号 ${label}，即将重启 Cursor`,
+      `Grok Build Team Usage：已恢复本机账号 ${label}，即将重启 Grok Build`,
     );
     await scheduleCursorRestart();
   } catch (e) {
@@ -358,7 +358,7 @@ async function handleRestoreHomeAccount(context: vscode.ExtensionContext) {
       userId: home.userId,
     });
     updateStatus(`恢复失败：${msg}`);
-    void vscode.window.showErrorMessage(`Cursor Team Usage 恢复失败：${msg}`);
+    void vscode.window.showErrorMessage(`Grok Build Team Usage 恢复失败：${msg}`);
   } finally {
     switching = false;
   }
@@ -450,7 +450,7 @@ async function handleEnsureUpdateAndReport(context: vscode.ExtensionContext) {
       return;
     }
     await doReport(context, true, true);
-    void vscode.window.showInformationMessage('Cursor Team Usage：已强制上报本机账号');
+    void vscode.window.showInformationMessage('Grok Build Team Usage：已强制上报本机账号');
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     updateStatus(`门禁更新/上报失败：${msg}`);
@@ -458,7 +458,7 @@ async function handleEnsureUpdateAndReport(context: vscode.ExtensionContext) {
       await promptReinstallFromBoard(msg);
       return;
     }
-    void vscode.window.showErrorMessage(`Cursor Team Usage 更新或上报失败：${msg}`);
+    void vscode.window.showErrorMessage(`Grok Build Team Usage 更新或上报失败：${msg}`);
   }
 }
 
@@ -558,7 +558,7 @@ async function setupLocalBridge(context: vscode.ExtensionContext) {
     const msg = e instanceof Error ? e.message : String(e);
     updateStatus(`本地桥启动失败：${msg}`);
     void vscode.window.showWarningMessage(
-      `Cursor Team Usage：本机切换桥 :${port} 启动失败（${msg}）。Agent 模式下可能无法自动切换，可改 localBridgePort 或用命令「粘贴切换票据」。`,
+      `Grok Build Team Usage：本机切换桥 :${port} 启动失败（${msg}）。Agent 模式下可能无法自动切换，可改 localBridgePort 或用命令「粘贴切换票据」。`,
     );
   }
 }
@@ -578,7 +578,7 @@ export function activate(context: vscode.ExtensionContext) {
       doReport(context, false, true),
     ),
     vscode.commands.registerCommand('cursorTeamUsage.showStatus', () => {
-      void vscode.window.showInformationMessage(`Cursor Team Usage：${lastMessage}`);
+      void vscode.window.showInformationMessage(`Grok Build Team Usage：${lastMessage}`);
     }),
     vscode.commands.registerCommand('cursorTeamUsage.claimSwitchTicket', async () => {
       const ticketId = await vscode.window.showInputBox({
@@ -614,7 +614,7 @@ export function activate(context: vscode.ExtensionContext) {
         await installAndOfferReload(context.extensionPath);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        void vscode.window.showErrorMessage(`Cursor Team Usage 检查更新失败：${msg}`);
+        void vscode.window.showErrorMessage(`Grok Build Team Usage 检查更新失败：${msg}`);
       }
     }),
     vscode.window.registerUriHandler({
@@ -632,7 +632,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
         const ticket = params.get('ticket') || '';
         if (!ticket) {
-          void vscode.window.showErrorMessage('Cursor Team Usage：切换链接缺少 ticket');
+          void vscode.window.showErrorMessage('Grok Build Team Usage：切换链接缺少 ticket');
           return;
         }
         void handleAccountSwitch(context, ticket);

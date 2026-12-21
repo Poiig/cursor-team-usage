@@ -1,5 +1,5 @@
 /**
- * 把看板下发的会话写入本机 Cursor state.vscdb，并安排重启以加载新登录态。
+ * 把看板下发的会话写入本机 Grok Build state.vscdb，并安排重启以加载新登录态。
  */
 
 import { execFileSync, spawn } from 'node:child_process';
@@ -36,7 +36,7 @@ export async function writeLocalCursorAuth(
   auth: LocalAuthPayload,
 ): Promise<{ dbPath: string; written: string[] }> {
   const dbPath = candidateDbPaths()[0];
-  if (!dbPath) throw new Error('未找到本机 Cursor state.vscdb，请确认已安装并启动过 Cursor');
+  if (!dbPath) throw new Error('未找到本机 Grok Build state.vscdb，请确认已安装并启动过 Grok Build');
 
   const allowed: Array<[string, string | null | undefined]> = [
     ['cursorAuth/accessToken', auth.accessToken],
@@ -119,7 +119,7 @@ async function waitRestartChildLog(runId: string, ms: number): Promise<boolean> 
 }
 
 /**
- * 经 WMI 创建进程（父进程是 WmiPrvSE，不在 Cursor Job 里）。
+ * 经 WMI 创建进程（父进程是 WmiPrvSE，不在 Grok Build Job 里）。
  * Node spawn 的 creationFlags 根本不会传给 CreateProcess；子进程会被 Quit 一起杀掉。
  * powershell -File 在无控制台时会静默退出，必须用 -Command "& 'script.ps1'"。
  */
@@ -256,7 +256,7 @@ async function scheduleMacRestart(delaySec: number, waitExitSec: number): Promis
   }
 }
 
-/** WMI 不可用时由任务计划程序拉起，同样不在 Cursor Job 里。 */
+/** WMI 不可用时由任务计划程序拉起，同样不在 Grok Build Job 里。 */
 function winSpawnViaSchtasks(cmdPath: string): void {
   const tn = `CTU-Restart-${Date.now()}`;
   execFileSync(
@@ -276,7 +276,7 @@ function winSpawnViaSchtasks(cmdPath: string): void {
 }
 
 /**
- * 后台强杀当前 Cursor 再拉起，绕过 Quit 确认框。
+ * 后台强杀当前 Grok Build 再拉起，绕过 Quit 确认框。
  * Windows 走 WMI，Mac 走 launchd；都要等旧进程退干净再启动，否则新实例会把自己交给旧进程然后退出。
  */
 export async function scheduleCursorRestart(): Promise<void> {

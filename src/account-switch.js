@@ -4,7 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { computeUsagePace } from '../public/shared.js';
+import { computeUsagePace, noSeatTicketReason } from '../public/shared.js';
 import {
   getBlockSpeedingSwitch,
   getExpiringWithinDaysForSnapshot,
@@ -30,7 +30,7 @@ import {
 /** 剩余额度低于此比例（%）时不推荐切换。 */
 export const RECOMMEND_MIN_REMAINING_PERCENT = 5;
 
-/** 票据有效期：2 分钟，够打开 Cursor 并领取。 */
+/** 票据有效期：2 分钟，够打开 Grok Build 并领取。 */
 const TICKET_TTL_MS = 2 * 60 * 1000;
 /** 领取后插件确认框最多等 2 分钟，再留余量；超过仍无回报多半是 Cursor 卡住或被关掉。 */
 export const CLAIMED_STALE_MS = 5 * 60 * 1000;
@@ -68,7 +68,7 @@ export function staleSwitchReason(log, nowMs = Date.now()) {
   if (log?.status === 'claimed') {
     const at = Date.parse(log.claimedAt || log.createdAt || '');
     if (Number.isFinite(at) && nowMs - at > CLAIMED_STALE_MS) {
-      return '本机已领取但 5 分钟内未回报结果（疑似 Cursor 卡住或被关闭）';
+      return '本机已领取但 5 分钟内未回报结果（疑似 Grok Build 卡住或被关闭）';
     }
   }
   if (log?.status === 'pending') {
@@ -95,7 +95,7 @@ async function sweepExpiredTickets() {
       if (log && log.status === 'pending') {
         await updateSwitchLog(t.logId, {
           status: 'expired',
-          error: '切换票据已过期（未在本机 Cursor 领取）',
+          error: '切换票据已过期（未在本机 Grok Build 领取）',
           finishedAt: new Date().toISOString(),
         });
       }
@@ -261,7 +261,7 @@ function isSpeedingMember(member, nowMs = Date.now()) {
  * 切换前的统一可用性检查。额度已用完、尚无额度数据、同步异常或 Free 都不能切换。
  * 开启 BLOCK_SPEEDING_SWITCH 时，非临期的超速账号不可切换；
  * 临期账号即使超速仍可切换，避免重置前浪费剩余额度。
- * 管理员不受以上任何限制，需要时可手动把人切到任意号。
+ * 没有空闲可使用票据时管理员也不能切；其余策略管理员不受限。
  * @param {any} member
  * @param {{ isAdmin?: boolean, nowMs?: number }} [opts]
  * @returns {string | null}
@@ -270,7 +270,9 @@ export function switchBlockReason(member, opts = {}) {
   if (!member) return '成员不存在';
   // 没有空闲且未过期的切换路时，管理员也不能把控制台票发出去
   if (member.switchableTotal != null && !member.switchableIdle) {
-    return member.switchableTotal ? '没有空闲可切换路' : '没有可切换路，请先添加票据';
+    return member.switchableTotal
+      ? '当前没有空闲可使用票据，请稍后再试，或联系管理员'
+      : noSeatTicketReason(member);
   }
   if (opts.isAdmin) return null;
   // 与临期/推送同一白名单：入名单即不可切
@@ -399,7 +401,14 @@ export async function createAccountSwitch(input) {
   const member = await getMemberInternal(input.memberId);
   const capacity = member ? await getMemberCapacity(member) : {};
   const { enrichMemberSessions } = await import('./member-sessions.js');
-  const checkedMember = member ? await enrichMemberSessions({ ...member, ...capacity }) : null;
+  const addedByUser = member?.addedBy ? await getPublicUser(member.addedBy) : null;
+  const checkedMember = member
+    ? await enrichMemberSessions({
+        ...member,
+        ...capacity,
+        addedByLabel: addedByUser?.alias || member.addedBy || null,
+      })
+    : null;
   const blocked = switchBlockReason(checkedMember, {
     isAdmin: operator.role === 'admin',
   });

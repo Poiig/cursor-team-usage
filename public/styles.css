@@ -964,8 +964,21 @@ div.h-bar-row--link {
   cursor: not-allowed;
 }
 
+.detail-stack {
+  display: grid;
+  gap: 14px;
+}
+
+.detail-panel .panel-head {
+  margin-bottom: 0;
+}
+
+.detail-overview .panel-lines {
+  margin-top: 0;
+}
+
 .cycle-usage-section {
-  margin: 0 0 16px;
+  margin: 0;
 }
 
 .cycle-usage-note {
@@ -2329,14 +2342,16 @@ td.cell-time {
 
 .toast {
   position: fixed;
-  right: 16px;
-  bottom: 16px;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
   background: #111;
   color: #fff;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  padding: 10px 14px;
+  padding: 12px 16px;
   border-radius: 8px;
-  max-width: min(360px, calc(100vw - 2rem));
+  max-width: min(420px, calc(100vw - 2rem));
+  text-align: center;
   z-index: 30;
   box-shadow: var(--shadow);
 }
@@ -2468,7 +2483,7 @@ td.cell-time {
 }
 
 .usage-section {
-  margin-top: 28px;
+  margin-top: 0;
 }
 
 .usage-head h3 {
@@ -2633,18 +2648,41 @@ td.num {
   white-space: nowrap;
 }
 
-/* 周期表：固定百分比列宽，表头与单元格同右对齐 */
+/* 周期表：按内容分配列宽；窗口列完整显示起止时间 */
 .cycle-usage-table {
-  table-layout: fixed;
+  table-layout: auto;
+  width: 100%;
 }
-.cycle-usage-table th.num,
-.cycle-usage-table td.num {
-  width: 6.2em;
-  text-align: right;
+.cycle-usage-table th,
+.cycle-usage-table td {
+  white-space: nowrap;
+}
+.cycle-usage-table th:nth-child(1),
+.cycle-usage-table td:nth-child(1) {
+  width: 4.2em;
+}
+.cycle-usage-table th:nth-child(2),
+.cycle-usage-table td:nth-child(2) {
+  width: 5.5em;
+}
+.cycle-usage-table th:nth-child(3),
+.cycle-usage-table td:nth-child(3) {
+  width: 3.4em;
 }
 .cycle-usage-table th:nth-child(4),
 .cycle-usage-table td:nth-child(4) {
-  width: 22em;
+  min-width: 26em;
+  width: 26em;
+}
+.cycle-usage-table th.num,
+.cycle-usage-table td.num {
+  width: 5.8em;
+  text-align: right;
+}
+.cycle-usage-table th:last-child,
+.cycle-usage-table td:last-child {
+  white-space: nowrap;
+  min-width: 7em;
 }
 
 /* 账号详情 · 周期视图切换 */
@@ -2679,7 +2717,7 @@ td.num {
 .prev-cycle {
   display: grid;
   gap: 12px;
-  margin-top: 14px;
+  margin-top: 0;
   padding: 14px;
   border: 1px solid color-mix(in srgb, var(--blue) 45%, var(--border));
   border-radius: var(--radius);

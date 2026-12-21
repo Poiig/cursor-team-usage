@@ -170,13 +170,13 @@ export function resolveSpendRow(snap, panelSpend) {
 }
 
 /**
- * 进度条标签 → 日历史字段（Total / Cursor Models / Other Models）。
+ * 进度条标签 → 日历史字段（Total / Grok Build Models / Other Models）。
  * @param {string} label
  * @returns {'total' | 'auto' | 'api' | null}
  */
 export function fieldForProgressLabel(label) {
   if (label === 'Total usage' || label === 'Weekly usage') return 'total';
-  if (label === 'Cursor Models') return 'auto';
+  if (label === 'Grok Build Models' || label === 'Cursor Models') return 'auto';
   if (label === 'Other Models') return 'api';
   return null;
 }
@@ -655,6 +655,64 @@ export function formatPlanLabel(plan) {
   return raw;
 }
 
+/** 一档人数上限对应的可使用票据建议。 */
+function seatCountPhrase(tier) {
+  const normal = Number(tier?.normal);
+  const expiring = Number(tier?.expiring);
+  if (!Number.isFinite(normal) || normal < 1) return '';
+  if (Number.isFinite(expiring) && expiring > normal) return `${normal} 路（临期 ${expiring} 路）`;
+  return `${normal} 路`;
+}
+
+/**
+ * 添加账号前按订阅列出可使用票据建议。控制台另占 1 路，不计入。
+ * @param {Record<string, { normal?: number, expiring?: number }> | null | undefined} limits
+ */
+export function formatSeatTicketCatalog(limits) {
+  if (!limits || typeof limits !== 'object') return '';
+  const parts = [];
+  for (const [label, tier] of [
+    ['Pro', limits.pro],
+    ['Pro+', limits.proPlus],
+  ]) {
+    const phrase = seatCountPhrase(tier);
+    if (phrase) parts.push(`${label} ${phrase}`);
+  }
+  const xRows = [
+    ['Plus', limits.xPlus],
+    ['Premium', limits.xPremium],
+    ['Super', limits.xSuper],
+    ['Ultra', limits.xUltra],
+  ];
+  const xPhrases = xRows.map(([, tier]) => seatCountPhrase(tier));
+  if (xPhrases[0] && xPhrases.every((phrase) => phrase === xPhrases[0])) {
+    parts.push(`The X 各档 ${xPhrases[0]}`);
+  } else {
+    for (const [label, tier] of xRows) {
+      const phrase = seatCountPhrase(tier);
+      if (phrase) parts.push(`${label} ${phrase}`);
+    }
+  }
+  if (!parts.length) return '';
+  return `可使用票据按同时使用人数添加：${parts.join('；')}。控制台另留 1 路，入池后在票据里逐路补。`;
+}
+
+/**
+ * 已知套餐后，按当前人数上限提示还差几路可使用票据。
+ * @param {{ maxUsers?: number | null, switchableTotal?: number | null }} member
+ */
+export function formatMemberSeatAdvice(member) {
+  const max = Number(member?.maxUsers);
+  if (!Number.isFinite(max) || max < 1) return '';
+  const have = Number(member?.switchableTotal);
+  const haveText = Number.isFinite(have) ? `，当前 ${Math.max(0, have)} 路` : '';
+  if (Number.isFinite(have) && have >= max) {
+    return `当前套餐建议可使用票据 ${max} 路${haveText}，已够用。`;
+  }
+  const need = Number.isFinite(have) ? Math.max(0, max - Math.max(0, have)) : max;
+  return `当前套餐建议可使用票据 ${max} 路${haveText}，还可再添加 ${need} 路。`;
+}
+
 /**
  * 简易分页条：上一页 / 页码 / 下一页；total≤pageSize 时只显示条数。
  * @param {HTMLElement | null} el
@@ -686,6 +744,30 @@ export function renderPager(el, opts) {
       opts.onPage(dir === 'prev' ? page - 1 : page + 1);
     });
   });
+}
+
+/** 票据提示里的账号称呼：邮箱优先，后面跟显示名。 */
+export function accountToastTitle(member, privacyMode) {
+  const emailRaw = String(member?.email || '').trim();
+  const email = privacyMode && emailRaw ? maskEmail(emailRaw) : emailRaw;
+  const name = String(member?.displayName || '').trim();
+  if (
+    email &&
+    name &&
+    name.toLowerCase() !== emailRaw.toLowerCase() &&
+    name.toLowerCase() !== emailRaw.split('@')[0].toLowerCase()
+  ) {
+    return `账号：${email}（${name}）`;
+  }
+  return `账号：${email || name || member?.id || '未知'}`;
+}
+
+/** 没有可使用票据时的提示。有录入人就同时点名管理员和录入人。 */
+export function noSeatTicketReason(member) {
+  const who = String(member?.addedByLabel || member?.addedBy || '').trim();
+  return who
+    ? `暂时没有可使用票据，请联系管理员或录入人${who}添加后再试`
+    : '暂时没有可使用票据，请联系管理员添加后再试';
 }
 
 export function accountIdentity(member, privacyMode) {
@@ -778,7 +860,7 @@ export function downloadText(filename, content, mime = 'application/json') {
 }
 
 /**
- * 实时拉账号在 Cursor 云端的 User Rules（不落库，规则随时可能在 Cursor 里被改）。
+ * 实时拉账号在 Grok Build 云端的 User Rules（不落库，规则随时可能在 Grok Build 里被改）。
  * @param {string} memberId
  * @returns {Promise<Array<{ id: string, title: string, content: string, createdAt: string | null }>>}
  */
@@ -793,7 +875,7 @@ export async function fetchUserRules(memberId) {
  * @param {string} account
  */
 export function userRulesMarkdown(rules, account) {
-  const parts = [`# ${account} 的 Cursor 用户规则`, '', `导出时间：${formatDateTime(new Date())}`];
+  const parts = [`# ${account} 的 Grok Build 用户规则`, '', `导出时间：${formatDateTime(new Date())}`];
   for (const r of rules) {
     parts.push('', '---', '', `## ${r.title || '未命名规则'}`, '');
     if (r.createdAt) parts.push(`> 创建时间：${formatDateTime(r.createdAt)}`, '');

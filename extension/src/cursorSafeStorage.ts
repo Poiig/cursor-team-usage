@@ -70,7 +70,7 @@ function windowsDpapiUnprotect(blob: Buffer): Buffer {
 
 function loadWindowsOsCryptKey(): Buffer {
   const localStatePath = candidateLocalStatePaths().find((p) => existsSync(p));
-  if (!localStatePath) throw new Error('未找到 Cursor Local State');
+  if (!localStatePath) throw new Error('未找到 Grok Build Local State');
   const parsed = JSON.parse(readFileSync(localStatePath, 'utf8')) as {
     os_crypt?: { encrypted_key?: string };
   };

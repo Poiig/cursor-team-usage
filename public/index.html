@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Cursor Team Usage</title>
+    <title>Grok Build Team Usage</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="icon" href="/favicon.png" type="image/png" />
     <link rel="stylesheet" href="/styles.css" />
@@ -15,7 +15,7 @@
           <div class="brand">
             <div class="brand-title">
               <img class="brand-mark" src="/favicon.svg" width="28" height="28" alt="" />
-              <h1>Cursor Team Usage</h1>
+              <h1>Grok Build Team Usage</h1>
             </div>
             <p id="authLabel">多账号用量管理看板</p>
             <p class="footer-links">
@@ -67,7 +67,7 @@
               <button type="button" class="filter-tab" data-status="error">
                 异常 <span class="filter-count" data-count="error">0</span>
               </button>
-              <button type="button" class="filter-tab" data-status="token" title="登录票据 3 天内过期、已过期或被 Cursor 吊销，需重新 OAuth 登录">
+              <button type="button" class="filter-tab" data-status="token" title="登录票据 3 天内过期、已过期或被 Grok Build 吊销，需重新 OAuth 登录">
                 票据 <span class="filter-count" data-count="token">0</span>
               </button>
             </div>
@@ -84,8 +84,8 @@
               <span class="switch-track" aria-hidden="true"></span>
               <span class="switch-label">隐私模式</span>
             </label>
-            <button type="button" class="btn primary" id="btnSwitchRecommended" title="切换到按当前消耗速度剩余最多的账号">推荐切换</button>
-            <button type="button" class="btn" id="btnRestoreLocal" title="恢复首次切换前记下的本机 Cursor 账号">恢复本机账号</button>
+            <button type="button" class="btn primary" id="btnSwitchRecommended" title="使用按当前消耗速度剩余最多的账号">推荐使用</button>
+            <button type="button" class="btn" id="btnRestoreLocal" title="恢复首次切换前记下的本机 Grok Build 账号">恢复本机账号</button>
             <button type="button" class="btn admin-only hidden" id="btnExport" title="导出账号列表 JSON">导出</button>
             <button type="button" class="btn" id="btnRefreshAll" title="从额度更新时间最早的账号开始逐个刷新">刷新用量</button>
             <button type="button" class="btn primary" id="btnAdd">+ 添加账号</button>
@@ -94,7 +94,7 @@
         <div id="memberList" class="account-list"></div>
         <div id="emptyState" class="empty hidden">
           <h3>还没有账号</h3>
-          <p>可用本机 Cursor 导入或 OAuth 登录添加账号；卡片上可点「切换」唤起本机 Cursor。</p>
+          <p>可用本机 Grok Build 导入或 OAuth 登录添加账号；卡片上可点「使用」唤起本机 Grok Build。</p>
           <div class="empty-actions">
             <button type="button" class="btn primary" id="btnEmptyAdd">+ 添加账号</button>
           </div>
@@ -270,7 +270,7 @@
                     <tr>
                       <th>时间</th>
                       <th>使用人</th>
-                      <th>Cursor 账号</th>
+                      <th>Grok Build 账号</th>
                       <th>主机 / 备注</th>
                       <th>插件</th>
                       <th>结果</th>
@@ -367,32 +367,32 @@
         </div>
         <ol class="help-steps">
           <li>
-            <strong>定位</strong>：本地 / 内网并排看多个 Cursor 账号的用量与花费，不是官方 Team Admin。
+            <strong>定位</strong>：本地 / 内网并排看多个 Grok Build 账号的用量与花费，不是官方 Team Admin。
           </li>
           <li>
             <strong>登录</strong>：在登录页进入，或申请注册，管理员在「用户」页同意后即可登录。禁用后立即失去访问。
           </li>
           <li>
-            <strong>权限</strong>：普通用户可看全部用量、刷新、一键切换与切换日志；添加 / 删除账号、导出、用户管理、报表图表、上报/登录日志仅管理员。异常账号（同步失败、Free 或额满）、满员、白名单账号以及开启拦截时的超速账号不可切换；管理员不受这些限制。
+            <strong>权限</strong>：普通用户可看全部用量、刷新、一键使用与切换日志；添加 / 删除账号、导出、用户管理、报表图表、上报/登录日志仅管理员。异常账号（同步失败、Free 或额满）、满员、白名单账号以及开启拦截时的超速账号不可使用；没有空闲可使用票据时，管理员也不能使用。
           </li>
           <li>
-            <strong>一键切换</strong>：账号卡片点「切换」→ 优先通知本机扩展桥 <code>127.0.0.1:3781</code>（Agent 模式可用）→ Cursor 弹窗确认后，若尚无备份则<strong>记下当前本机账号</strong>，再写入目标账号并重启。桥不可用时用 <code>cursor://</code> 拉起 IDE，也可「粘贴切换票据」。<strong>恢复本机账号</strong>始终走 <code>cursor://</code> 拉起 IDE 再确认（避免多窗口时桥被 Agent 占用、弹窗看不见）。
+            <strong>一键使用</strong>：账号卡片点「使用」→ 优先通知本机扩展桥 <code>127.0.0.1:3781</code>（Agent 模式可用）→ Grok Build 弹窗确认后，若尚无备份则<strong>记下当前本机账号</strong>，再写入目标账号并重启。没有空闲可使用票据时会提示，不能发出控制台票。桥不可用时用 <code>cursor://</code> 拉起 IDE，也可「粘贴切换票据」。<strong>恢复本机账号</strong>始终走 <code>cursor://</code> 拉起 IDE 再确认（避免多窗口时桥被 Agent 占用、弹窗看不见）。
           </li>
           <li>
             <strong>服务配置</strong>：改服务器上的 <code>.env</code>（模板
             <code>.env.example</code>），改完重启；管理员也可点顶栏「设置」在线编辑并热重载。
           </li>
           <li>
-            <strong>录入账号</strong>：所有登录用户可用本机 Cursor 导入或 OAuth 浏览器登录入池；多机用 Reporter 扩展定时上报（显示名默认机器名）。编辑 / 删除仍仅管理员。
+            <strong>录入账号</strong>：所有登录用户可用本机 Grok Build 导入或 OAuth 浏览器登录入池；每次只打开一路登录。控制台票入池后，所有登录用户都可点「添加票据」补可使用票据。多机用 Reporter 扩展定时上报（显示名默认机器名）。编辑 / 删除仍仅管理员。
           </li>
           <li>
-            <strong>插件安装</strong>：登录后在账号页点「安装插件」。安装包绑定当前用户并写入签名；用户页能看到版本。地址只认 <code>PUBLIC_BASE_URL</code>。优先本机桥 <code>:3781</code>，否则会打开备用命令窗口，点击复制后在 PowerShell 或 macOS 终端执行。macOS 命令会自动寻找常见的 Cursor 安装路径。扩展启动会检查更新。
+            <strong>插件安装</strong>：登录后在账号页点「安装插件」。安装包绑定当前用户并写入签名；用户页能看到版本。地址只认 <code>PUBLIC_BASE_URL</code>。优先本机桥 <code>:3781</code>，否则会打开备用命令窗口，点击复制后在 PowerShell 或 macOS 终端执行。macOS 命令会自动寻找常见的 Grok Build 安装路径。扩展启动会检查更新。
           </li>
           <li>
             <strong>刷新</strong>：每个账号按 <code>AUTO_REFRESH_SEC</code> 周期同步用量与 events（默认 600 秒）；列表「刷新用量」会立刻刷并重置该账号周期；额度重置已过且尚未补刷时会补偿一次。上报后也会立刻拉一次用量。
           </li>
           <li>
-            <strong>Token</strong>：落盘 JWT 会过期。看板不刷新 Token；靠扩展在 Cursor 开着时续报。关掉 IDE 即停止上报。换号后再登录旧号时，旧会话可能被 Cursor 注销。
+            <strong>Token</strong>：落盘 JWT 会过期。看板不刷新 Token；靠扩展在 Grok Build 开着时续报。关掉 IDE 即停止上报。换号后再登录旧号时，旧会话可能被 Grok Build 注销。
           </li>
         </ol>
       </section>
@@ -433,7 +433,7 @@
         <label>
           角色
           <select id="fieldUserRole">
-            <option value="user" selected>普通用户（可切换账号）</option>
+            <option value="user" selected>普通用户（可使用账号）</option>
             <option value="admin">管理员</option>
           </select>
         </label>
@@ -532,7 +532,7 @@
           <span class="switch-label">账号白名单（禁推送 / 禁切换）</span>
         </label>
         <p class="hint" id="oauthLoginHint">
-          将打开多路 Cursor 登录页（默认 3 路，其中 1 路留给控制台）。请在同一账号下挨个确认，看板会校验票据有效期后入池。
+          将打开一路 Grok Build 登录页。入池后按套餐人数上限逐路添加可使用票据。
         </p>
         <footer class="sheet-footer">
           <button type="button" class="btn hidden" id="btnSaveDisplayNameOnly">保存设置</button>
@@ -617,7 +617,7 @@
         <p class="hint muted" id="forcePluginGateStatus"></p>
         <footer class="sheet-footer">
           <div class="sheet-footer-right">
-            <button type="button" class="btn" id="btnForcePluginGate">打开 Cursor 并更新上报</button>
+            <button type="button" class="btn" id="btnForcePluginGate">打开 Grok Build 并更新上报</button>
             <button type="button" class="btn primary" id="btnForcePluginGateManual">安装插件</button>
           </div>
         </footer>
@@ -650,7 +650,7 @@
       type="button"
       class="fab-notify hidden"
       id="btnNotifyTest"
-      title="向配置的企微机器人推送临期可切换账号与需换票据账号摘要"
+      title="向配置的企微机器人推送临期可使用账号与需换票据账号摘要"
     >
       推送企微
     </button>

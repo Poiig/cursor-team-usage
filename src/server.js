@@ -3,7 +3,6 @@
  * 默认只监听 127.0.0.1，避免会话 Token 被局域网误访问。
  */
 
-import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import { copyFile, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -20,7 +19,6 @@ import {
   getNotifyConfig,
   getServerAutoRefreshSec,
   getBlockSpeedingSwitch,
-  getSessionSlotCount,
   getStoreDriver,
   loadAppConfig,
   parseEnvFile,
@@ -90,6 +88,7 @@ import {
   updateMember,
 } from './store.js';
 import { resolveDetailBillingCycles } from './member-billing-cycles.js';
+import { attachAddedByLabels, backfillMemberAddedBy } from './member-added-by.js';
 import { localDayStartMs } from './usage-events.js';
 import {
   archiveYesterdayPercents,
@@ -99,10 +98,10 @@ import {
   addSeatSession,
   enrichMemberSessions,
   enrichMembersSessions,
+  probeMemberSeatTickets,
   recycleSeatForMemberHost,
   recycleSeatsForHostname,
   syncConsoleSessionFromMember,
-  renewMemberSessions,
 } from './member-sessions.js';
 import {
   claimAccountSwitch,
@@ -140,7 +139,7 @@ import {
 } from './plugin-clients.js';
 import { recordPluginUpgrade } from './plugin-upgrade.js';
 import { listReportEvents, recordReportEvent } from './report-log.js';
-import { msUntilNextLocalTime, runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
+import { runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
 import { getPersonDetail } from './people.js';
 import {
   approveUser,
@@ -216,10 +215,6 @@ let logPruneTimer = null;
 let usagePercentArchiveTimer = null;
 /** @type {ReturnType<typeof setInterval> | null} */
 let usagePercentArchiveInterval = null;
-/** @type {ReturnType<typeof setTimeout> | null} */
-let dailyRenewTimer = null;
-/** @type {ReturnType<typeof setInterval> | null} */
-let dailyRenewInterval = null;
 /** 正在刷新的成员，避免上报与定时器重复拉同一账号。 */
 const refreshingIds = new Set();
 /** @type {Map<string, { untilMs: number, failCount: number }>} 账号级刷新 hold（进程内，重启清空） */
@@ -541,6 +536,8 @@ async function refreshOne(id, ctx = {}) {
       return result;
     }
   } finally {
+    // 席位票跟用量刷新同周期探活，吊销能在下一轮显示待补；失败不挡刷新结果
+    await probeMemberSeatTickets(id).catch(() => {});
     refreshingIds.delete(id);
   }
 }
@@ -744,67 +741,6 @@ function setupUsagePercentArchiveSchedule() {
       },
       24 * 3600 * 1000,
     );
-  }, delay);
-}
-
-/**
- * 每天强制续一遍所有长票：IDE 在票龄约 7 天时会把长票转成设备绑定短票并吊销长票，
- * 看板每天换出新票让票龄始终从 0 起算，到不了转换门槛。
- * @param {{ trigger?: string }} [ctx]
- */
-async function renewAllMemberCookies(ctx = {}) {
-  const members = await getAllMembersInternal();
-  let ok = 0;
-  let failed = 0;
-  let skipped = 0;
-  for (const m of members) {
-    // 设备绑定票看板换不了，续了也只会报 invalid_dpop_proof
-    if (!m.cookieValue || isDeviceBoundRefreshToken(m.refreshToken)) {
-      skipped += 1;
-      continue;
-    }
-    try {
-      const next = await renewMemberCookie(m.id, m.cookieValue, {
-        force: true,
-        trigger: ctx.trigger || '每日续票',
-      });
-      const seats = await renewMemberSessions(m.id, ctx.trigger || '每日续票');
-      if (next !== m.cookieValue || seats.ok > 0) ok += 1;
-      else failed += 1;
-    } catch {
-      // renewMemberCookie 已落日志，单个失败不影响其余账号
-      failed += 1;
-    }
-  }
-  await writeAppLog('每日续票', {
-    触发: ctx.trigger || '定时',
-    成功: ok,
-    失败: failed,
-    跳过: skipped,
-    更新: `完成：成功 ${ok} / 失败 ${failed} / 跳过 ${skipped}`,
-  });
-  return { ok, failed, skipped };
-}
-
-/** 每天本地 7:00 执行一次全员续票。 */
-function setupDailyRenewSchedule() {
-  if (dailyRenewTimer) {
-    clearTimeout(dailyRenewTimer);
-    dailyRenewTimer = null;
-  }
-  if (dailyRenewInterval) {
-    clearInterval(dailyRenewInterval);
-    dailyRenewInterval = null;
-  }
-  const run = () =>
-    renewAllMemberCookies({ trigger: '每日 07:00 续票' }).catch((e) =>
-      console.error('每日续票失败:', e?.message || e),
-    );
-  const delay = msUntilNextLocalTime(7, 0);
-  console.log(`每日续票：${Math.round(delay / 60000)} 分钟后（本地 07:00）`);
-  dailyRenewTimer = setTimeout(() => {
-    run();
-    dailyRenewInterval = setInterval(run, 24 * 3600 * 1000);
   }, delay);
 }
 
@@ -1697,12 +1633,25 @@ const server = http.createServer(async (req, res) => {
         hostname: body?.hostname,
       });
       const droppedToken = body?.sessionToken || body?.refreshToken ? '已丢弃(旧插件)' : undefined;
+      const host = String(body?.hostname || '').trim();
+      // 切换后席位粘住；仅「切换完成之后才开始」的上报可改席位（旧插件无时间戳仍按上报）
+      const applyPresence = host
+        ? await shouldApplyReportPresence(host, body?.clientStartedAt)
+        : false;
       const member = await findMemberByUserId(userId);
+      // 上报已不在该号上：收回此主机占用的席位票，先探活再空闲或待补
+      if (applyPresence && host) {
+        await recycleSeatsForHostname(host, member ? { exceptMemberId: member.id } : {});
+      }
       if (!member) {
+        if (applyPresence && host) {
+          const prev = (await loadAccountPresenceMap())[host.toLowerCase()];
+          if (prev?.memberId) await removeMemberPresence(prev.memberId, host);
+        }
         await writeAppLog('上报', {
           账号: body?.email || userId,
           操作: '拒绝未入池账号',
-          原因: '该 Cursor 账号未在看板 OAuth 入池',
+          原因: '该 Grok Build 账号未在看板 OAuth 入池',
           携带Token: droppedToken,
           使用人: operatorUsername,
           主机名: body?.hostname || undefined,
@@ -1710,23 +1659,11 @@ const server = http.createServer(async (req, res) => {
         });
         return sendJson(res, 404, {
           ok: false,
-          error: '该 Cursor 账号未入池，请在看板用 OAuth 添加',
+          error: '该 Grok Build 账号未入池，请在看板用 OAuth 添加',
           code: 'MEMBER_NOT_IN_POOL',
         });
       }
-      // 切换后席位粘住；仅「切换完成之后才开始」的上报可改席位（旧插件无时间戳仍按上报）
-      const applyPresence = await shouldApplyReportPresence(
-        body?.hostname,
-        body?.clientStartedAt,
-      );
       if (applyPresence) {
-        const host = String(body?.hostname || '').trim();
-        if (host) {
-          const prev = (await loadAccountPresenceMap())[host.toLowerCase()];
-          if (prev?.memberId && prev.memberId !== member.id) {
-            await recycleSeatForMemberHost(prev.memberId, host);
-          }
-        }
         await recordAccountPresence({
           memberId: member.id,
           memberDisplayName: member.displayName,
@@ -1973,14 +1910,18 @@ const server = http.createServer(async (req, res) => {
         ),
       );
       // 列表也按本地事件校正今日用量（官方事件接口失败时快照可能被写成 0）
-      const members = await enrichMembersSessions(
-        await Promise.all(named.map((m) => enrichPublicMemberFromEvents(m).then((row) => row || m))),
+      const members = attachAddedByLabels(
+        await enrichMembersSessions(
+          await Promise.all(named.map((m) => enrichPublicMemberFromEvents(m).then((row) => row || m))),
+        ),
+        await listPublicUsers(),
       );
       const recommended = recommendSwitchMember(members);
       return sendJson(res, 200, {
         members,
         summary: buildTeamSummary(members),
         recommendedSwitchId: recommended?.id || null,
+        seatLimits: getAccountUserLimits(),
       });
     }
 
@@ -1990,36 +1931,25 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readBody(req);
       const memberId = String(body?.memberId || '').trim();
-      const purpose = String(body?.purpose || '').trim() || (memberId ? 'console' : 'batch');
-      const slotCount =
-        purpose === 'batch'
-          ? Math.min(10, Math.max(1, Number(body?.slotCount) || getSessionSlotCount()))
-          : 1;
-      const batchId = slotCount > 1 ? randomUUID() : null;
-      const logins = [];
-      for (let i = 0; i < slotCount; i++) {
-        logins.push(
-          startCursorOAuthLogin({
-            displayName: body?.displayName,
-            memberId: memberId || undefined,
-            purpose: slotCount > 1 ? (i === 0 ? 'console' : 'seat') : purpose,
-            batchId: batchId || undefined,
-          }),
-        );
-      }
+      const rawPurpose = String(body?.purpose || '').trim();
+      // 旧前端会传 batch；添加账号现在只开控制台这一路，席位之后逐路补
+      const purpose = rawPurpose === 'seat' ? 'seat' : 'console';
+      const login = startCursorOAuthLogin({
+        displayName: body?.displayName,
+        memberId: memberId || undefined,
+        purpose,
+      });
       await writeAppLog('添加账号', {
         结果: '开始登录',
         来源: 'OAuth登录',
         操作者: req.consoleUser,
         更新账号: memberId || undefined,
         显示名: String(body?.displayName || '').trim() || undefined,
-        路数: slotCount,
       });
       return sendJson(res, 200, {
-        ...logins[0],
-        batchId,
-        slotCount,
-        logins,
+        ...login,
+        slotCount: 1,
+        logins: [login],
       });
     }
 
@@ -2053,7 +1983,7 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         const got = claim.result;
-        const displayName = String(got.displayName || '').trim() || got.email || 'Cursor';
+        const displayName = String(got.displayName || '').trim() || got.email || 'Grok Build';
         const typedName = String(got.typedDisplayName || '').trim();
         const session = sessionFromCookie(got.cookieValue);
         const expiresAt = tokenExpiresAtIso(got.cookieValue);
@@ -2073,7 +2003,7 @@ const server = http.createServer(async (req, res) => {
         let created = false;
         let source;
         if (purpose === 'seat') {
-          if (!existing?.id) throw new Error('请先添加账号再添加可切换票据');
+          if (!existing?.id) throw new Error('请先添加账号再添加可使用票据');
           if (session?.userId && existing.userId !== session.userId) {
             throw new Error('添加票据时登录的不是当前账号');
           }
@@ -2097,6 +2027,7 @@ const server = http.createServer(async (req, res) => {
             displayName,
             sessionToken: got.cookieValue,
             refreshToken: got.refreshToken,
+            addedBy: req.consoleUser,
           });
           await syncConsoleSessionFromMember(member.id);
           created = true;
@@ -2179,12 +2110,15 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET' && !suffix) {
         const member = await getMemberInternal(id);
         if (!member) throw new Error('成员不存在');
-        const publicMember = await enrichMemberSessions(await enrichPublicMemberFromEvents(member));
+        const publicMember = attachAddedByLabels(
+          [await enrichMemberSessions(await enrichPublicMemberFromEvents(member))],
+          await listPublicUsers(),
+        )[0];
         try {
-          const rows = await listBillingCycles(id, { limit: 2 });
+          const rows = await listBillingCycles(id, { limit: 100 });
           publicMember.billingCycles = await resolveDetailBillingCycles(member, rows);
         } catch {
-          publicMember.billingCycles = { current: null, previous: null };
+          publicMember.billingCycles = { current: null, previous: null, cycles: [] };
         }
         return sendJson(res, 200, { member: publicMember });
       }
@@ -2335,6 +2269,11 @@ if (
 await initStore();
 await initAppLog();
 await initUsers();
+const addedByFilled = await backfillMemberAddedBy().catch((e) => {
+  console.warn('[members] 回填录入人失败:', e?.message || e);
+  return 0;
+});
+if (addedByFilled) console.log(`[members] 已回填录入人 ${addedByFilled} 个`);
 await hydratePresenceFromAppLog();
 // 席位以库为准：启动时用切换/上报审计把归属纠正写回，之后靠插件上报与人工维护
 const presenceReconciled = await reconcilePresenceFromActivity().catch((e) => {
@@ -2348,7 +2287,6 @@ setupServerAutoRefresh();
 setupPrevCyclePreloadSchedule();
 setupLogPruneSchedule();
 setupUsagePercentArchiveSchedule();
-setupDailyRenewSchedule();
 setupExpiringNotifySchedule();
 
 server.listen(PORT, HOST, async () => {

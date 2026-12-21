@@ -36,9 +36,14 @@ export async function listMembers() {
   return api().listMembers();
 }
 
-/** @param {{ displayName: string, sessionToken: string, refreshToken?: string | null }} input */
+/** @param {{ displayName: string, sessionToken: string, refreshToken?: string | null, addedBy?: string | null }} input */
 export async function addMember(input) {
   return api().addMember(input);
+}
+
+/** @param {string} id @param {string} addedBy */
+export async function fillMemberAddedBy(id, addedBy) {
+  return api().fillMemberAddedBy(id, addedBy);
 }
 
 /**

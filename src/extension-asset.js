@@ -260,7 +260,7 @@ function sweepInstallTokens() {
  */
 export function renderInstallPs1(opts) {
   const url = opts.downloadUrl.replace(/'/g, "''");
-  return `# Cursor Team Usage Reporter 一键安装
+  return `# Grok Build Team Usage Reporter 一键安装
 # version ${opts.version} build ${opts.build}
 $ErrorActionPreference = 'Stop'
 $vsix = Join-Path $env:TEMP 'cursor-team-usage-reporter.vsix'
@@ -280,7 +280,7 @@ if ($cli) {
   $cliPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }
 if (-not $cliPath) {
-  throw '未找到 Cursor 命令。请在 Cursor 命令面板执行「Shell Command: Install "cursor" command in PATH」后重试。'
+  throw '未找到 Grok Build 命令。请在 Grok Build 命令面板执行「Shell Command: Install "cursor" command in PATH」后重试。'
 }
 Write-Host "Install: $cliPath"
 & $cliPath --uninstall-extension poiig.cursor-team-usage-reporter
@@ -289,7 +289,7 @@ if ($LASTEXITCODE -ne 0) { throw "Install failed ($LASTEXITCODE)" }
 $exe = Join-Path $env:LOCALAPPDATA 'Programs\cursor\Cursor.exe'
 if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }
 elseif ($cliPath -like '*.exe') { Start-Process -FilePath $cliPath }
-Write-Host 'Done. Reload the Cursor window (Developer: Reload Window). The old window still uses the previous signature.'
+Write-Host 'Done. Reload the Grok Build window (Developer: Reload Window). The old window still uses the previous signature.'
 `;
 }
 
@@ -299,7 +299,7 @@ Write-Host 'Done. Reload the Cursor window (Developer: Reload Window). The old w
  */
 export function renderInstallSh(opts) {
   const url = opts.downloadUrl.replace(/'/g, "'\\''");
-  return `set -e; vsix="\${TMPDIR:-/tmp}/cursor-team-usage-reporter.vsix"; curl -fL '${url}' -o "$vsix"; cli="\${CURSOR_CLI:-$(command -v cursor || true)}"; if [ -z "$cli" ]; then for candidate in "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" "$HOME/Applications/Cursor.app/Contents/Resources/app/bin/cursor"; do if [ -x "$candidate" ]; then cli="$candidate"; break; fi; done; fi; if [ -z "$cli" ]; then echo '未找到 Cursor 命令。请在 Cursor 命令面板执行 Shell Command: Install "cursor" command in PATH 后重试。' >&2; exit 1; fi; "$cli" --uninstall-extension poiig.cursor-team-usage-reporter >/dev/null 2>&1 || true; "$cli" --install-extension "$vsix" --force; open -a Cursor; echo 'Installed. Reload the Cursor window (Developer: Reload Window). The old window still uses the previous signature.'`;
+  return `set -e; vsix="\${TMPDIR:-/tmp}/cursor-team-usage-reporter.vsix"; curl -fL '${url}' -o "$vsix"; cli="\${CURSOR_CLI:-$(command -v cursor || true)}"; if [ -z "$cli" ]; then for candidate in "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" "$HOME/Applications/Cursor.app/Contents/Resources/app/bin/cursor"; do if [ -x "$candidate" ]; then cli="$candidate"; break; fi; done; fi; if [ -z "$cli" ]; then echo '未找到 Grok Build 命令。请在 Grok Build 命令面板执行 Shell Command: Install "cursor" command in PATH 后重试。' >&2; exit 1; fi; "$cli" --uninstall-extension poiig.cursor-team-usage-reporter >/dev/null 2>&1 || true; "$cli" --install-extension "$vsix" --force; open -a Cursor; echo 'Installed. Reload the Grok Build window (Developer: Reload Window). The old window still uses the previous signature.'`;
 }
 
 /**

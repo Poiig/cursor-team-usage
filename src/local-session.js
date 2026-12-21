@@ -1,5 +1,5 @@
 /**
- * 从本机 Cursor 的 state.vscdb 读取已登录会话。
+ * 从本机 Grok Build 的 state.vscdb 读取已登录会话。
  * 读 Cursor 本地 state.vscdb 的 ItemTable（cursorAuth/*），免去手动粘贴 Cookie。
  * 大库（数 GB）不能整文件进内存，因此优先 sqlite3 CLI，其次用系统 Python 的 sqlite3。
  * accessToken 过期时用 refreshToken（缺省即 accessToken 自身）换票，对齐 OpenUsage。
@@ -126,7 +126,7 @@ async function readItemTableValues(dbPath, keys) {
   } catch (e) {
     const msg = e?.message || String(e);
     throw new Error(
-      `无法读取 Cursor 本地状态库。请安装 sqlite3 CLI，或确保本机有 Python 3。详情：${msg}`,
+      `无法读取 Grok Build 本地状态库。请安装 sqlite3 CLI，或确保本机有 Python 3。详情：${msg}`,
     );
   }
 }
@@ -182,7 +182,7 @@ export async function readLocalCursorAuth() {
 }
 
 /**
- * 解析本机 Cursor 登录态；过期或临期时先换票再返回。
+ * 解析本机 Grok Build 登录态；过期或临期时先换票再返回。
  * @returns {Promise<{ cookieValue: string, refreshToken: string, userId: string, email?: string, exp?: number, source: 'ide', dbPath: string, renewed?: boolean } | null>}
  */
 export async function resolveLocalCursorSession() {
@@ -225,7 +225,7 @@ export async function probeLocalCursorSession() {
   try {
     const session = await resolveLocalCursorSession();
     if (!session) {
-      return { available: false, reason: '未找到有效的 Cursor 登录态，请先在本机登录 Cursor' };
+      return { available: false, reason: '未找到有效的 Grok Build 登录态，请先在本机登录 Grok Build' };
     }
     return {
       available: true,

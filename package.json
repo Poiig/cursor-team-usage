@@ -1,7 +1,7 @@
 {
   "name": "cursor-team-usage",
   "version": "1.0.0",
-  "description": "Local multi-account dashboard for Cursor usage, quotas, and spend",
+  "description": "Local multi-account dashboard for Grok Build usage, quotas, and spend",
   "repository": {
     "type": "git",
     "url": "https://github.com/Poiig/cursor-team-usage.git"

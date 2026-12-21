@@ -93,5 +93,5 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ secrets.DOCKERHUB_USERNAME }}/cursor-team-usage
-          short-description: 多账号 Cursor 用量看板
+          short-description: 多账号 Grok Build 用量看板
           readme-filepath: ./README.md

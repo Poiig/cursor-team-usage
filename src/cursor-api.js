@@ -533,7 +533,7 @@ export async function renewCookieIfNeeded(cookieValue, opts = {}) {
 }
 
 /**
- * 新版 Cursor IDE 登录发的 refresh：只有持有本机 DPoP 私钥的 IDE 能换票，不能入池外借。
+ * 新版 Grok Build IDE 登录发的 refresh：只有持有本机 DPoP 私钥的 IDE 能换票，不能入池外借。
  * @param {unknown} refreshToken
  */
 export function isDeviceBoundRefreshToken(refreshToken) {
@@ -1324,7 +1324,7 @@ export async function fetchComplatCreditBalance(session) {
 }
 
 /**
- * 账号在 Cursor 云端的 User Rules。后端把用户规则存在 Knowledge Base 里，接口名看不出是规则；
+ * 账号在 Grok Build 云端的 User Rules。后端把用户规则存在 Knowledge Base 里，接口名看不出是规则；
  * 与其他接口不同，这里失败直接抛错，让下载按钮能提示真实原因。
  * @param {string} cookieValue
  * @returns {Promise<Array<{ id: string, title: string, content: string, createdAt: string | null }>>}
@@ -1410,10 +1410,10 @@ export function buildOpenUsagePanelLines(input) {
         resetsAt,
       });
     }
-    pushPercent('Cursor Models', pm.autoPercentUsed);
+    pushPercent('Grok Build Models', pm.autoPercentUsed);
     pushPercent('Other Models', pm.apiPercentUsed);
   } else {
-    // 展示顺序：Total → Cursor Models → Other Models → Grok → On-demand → Credits → spend
+    // 展示顺序：Total → Grok Build Models → Other Models → Grok → On-demand → Credits → spend
     if (pm.totalPercentUsed != null) {
       pushPercent('Total usage', pm.totalPercentUsed);
     } else if (input.quota?.limit != null && input.quota.limit > 0) {
@@ -1428,7 +1428,7 @@ export function buildOpenUsagePanelLines(input) {
       });
     }
 
-    pushPercent('Cursor Models', pm.autoPercentUsed);
+    pushPercent('Grok Build Models', pm.autoPercentUsed);
     pushPercent('Other Models', pm.apiPercentUsed);
 
     // 统一周池账号的 Grok Bot 与主用量同池，不再单独一行

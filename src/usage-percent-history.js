@@ -18,7 +18,7 @@ function num(n) {
 }
 
 /**
- * 从快照取出 Total / Cursor Models / Other Models 累计百分比。
+ * 从快照取出 Total / Grok Build Models / Other Models 累计百分比。
  * @param {any} snapshot
  * @returns {{ total: number | null, auto: number | null, api: number | null }}
  */
@@ -93,7 +93,7 @@ export function archiveYesterdayPercents(history, snapshot, nowMs = Date.now()) 
  */
 export function fieldForProgressLabel(label) {
   if (label === 'Total usage') return 'total';
-  if (label === 'Cursor Models') return 'auto';
+  if (label === 'Grok Build Models' || label === 'Cursor Models') return 'auto';
   if (label === 'Other Models') return 'api';
   return null;
 }

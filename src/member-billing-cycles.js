@@ -1,6 +1,6 @@
 /**
  * 账号账单周期落库：一行一窗，可累积；估窗不写。
- * 上线 UI 只取 current + 最近 closed；后期直接分页同一张表。
+ * 详情页展示全部已发生周期，不按当前窗往前推一期。
  */
 
 import { localDayKey } from './cursor-api.js';
@@ -8,7 +8,6 @@ import {
   cycleKindFromSnapshot,
   isSyntheticBillingWindow,
   previousCycleFinalPercents,
-  previousCycleWindow,
   summarizeCycleEvents,
 } from './billing-cycle.js';
 import { exhaustionFromPercentDays } from '../public/shared.js';
@@ -173,7 +172,7 @@ export async function persistMemberBillingCycle(memberId, prevMember, nextSnapsh
 }
 
 /**
- * 详情用：本周期 + 上个已封存（最多 2 条）。
+ * 详情用：本周期 + 上个已封存。完整列表见 resolveDetailBillingCycles。
  * @param {BillingCycleRow[]} rows listBillingCycles 倒序结果
  */
 export function pickCurrentAndPrevious(rows) {
@@ -182,6 +181,50 @@ export function pickCurrentAndPrevious(rows) {
   const previous =
     list.find((r) => r.status === 'closed' && (!current || r.startIso !== current.startIso)) || null;
   return { current, previous };
+}
+
+/** UTC 整月 0 点窗是旧估窗，不是官方订阅周期。 */
+function isUtcCalendarMonthWindow(row) {
+  const start = String(row?.startIso || '');
+  const end = String(row?.endIso || '');
+  if (!/T00:00:00(\.000)?Z$/.test(start) || !/T00:00:00(\.000)?Z$/.test(end)) return false;
+  const dur = Date.parse(end) - Date.parse(start);
+  return Number.isFinite(dur) && dur > 8 * 86400000;
+}
+
+/** 与当前窗几乎同时起步的 closed 行，是起点抖动留下的重复，不是上一期。 */
+function overlapsCurrentWindow(row, current) {
+  if (!row?.startIso || !current?.startIso) return false;
+  const start = Date.parse(row.startIso);
+  const cur = Date.parse(current.startIso);
+  return Number.isFinite(start) && Number.isFinite(cur) && start >= cur - 36 * 3600 * 1000;
+}
+
+/**
+ * 已结束周期是否真的发生过：有收尾%、事件、或换期前的按日快照。
+ * 新订阅被推算出来的空窗没有这些痕迹。
+ * @param {any} row
+ * @param {any} member
+ * @param {any} current
+ */
+export function isActualClosedCycle(row, member, current) {
+  if (!row?.startIso || isSyntheticBillingWindow(row) || isUtcCalendarMonthWindow(row)) return false;
+  if (overlapsCurrentWindow(row, current)) return false;
+  if (row.total != null || row.auto != null || row.api != null) return true;
+  if (row.totalPct != null || row.autoPct != null || row.apiPct != null) return true;
+  if (Number(row.totals?.requests) > 0) return true;
+  const startMs = Date.parse(row.startIso);
+  const endMs = Date.parse(row.endIso || '') || startMs;
+  if (!Number.isFinite(startMs)) return false;
+  const startDay = localDayKey(startMs);
+  const lastDay = localDayKey(Math.max(startMs, endMs - 1));
+  const currentStartDay = current?.startIso ? localDayKey(Date.parse(current.startIso)) : '';
+  return (member?.usagePercentHistory || []).some((r) => {
+    if (!r?.date || r.date < startDay || r.date > lastDay) return false;
+    // 换期当天的累计%属于新周期
+    if (currentStartDay && r.date >= currentStartDay) return false;
+    return true;
+  });
 }
 
 /**
@@ -298,12 +341,13 @@ function enrichPreviousViewRow(previous, member) {
 }
 
 /**
- * 详情用双槽：表优先；缺 previous 时用 prevCycleSummary / 推算上个窗补上。
+ * 详情用：当前周期 + 全部已发生的历史周期。不按当前窗推算上一期。
  * @param {any} member 内部成员
  * @param {BillingCycleRow[]} rows
  */
 export async function resolveDetailBillingCycles(member, rows) {
-  const picked = pickCurrentAndPrevious(rows);
+  const list = Array.isArray(rows) ? rows : [];
+  const picked = pickCurrentAndPrevious(list);
   let current = billingCycleToViewRow(picked.current);
   if (!current && member?.lastSnapshot?.window && !isSyntheticBillingWindow(member.lastSnapshot.window)) {
     current = billingCycleToViewRow(
@@ -316,48 +360,44 @@ export async function resolveDetailBillingCycles(member, rows) {
     );
   }
 
-  let previous = billingCycleToViewRow(picked.previous);
-  if (!previous && member?.prevCycleSummary?.startIso) {
-    const fromSummary = viewRowFromPrevSummary(member.prevCycleSummary);
-    if (fromSummary && fromSummary.startIso !== current?.startIso) previous = fromSummary;
+  /** @type {any[]} */
+  const cycles = [];
+  const seen = new Set();
+  const push = (row) => {
+    if (!row?.startIso || seen.has(row.startIso)) return;
+    seen.add(row.startIso);
+    cycles.push(row);
+  };
+  if (current) push({ ...current, current: true });
+
+  for (const raw of list) {
+    if (raw.status === 'current') continue;
+    const view = billingCycleToViewRow(raw);
+    if (!isActualClosedCycle(view, member, current)) continue;
+    push(enrichPreviousViewRow({ ...view, current: false }, member));
   }
 
-  // 仍无 previous：用当前窗推算上个官方窗
-  if (!previous && member?.lastSnapshot) {
-    const win = previousCycleWindow(member.lastSnapshot);
-    if (win) {
-      const startIso = new Date(win.startMs).toISOString();
-      const endIso = new Date(win.endMs).toISOString();
-      if (startIso !== current?.startIso) {
-        previous = {
-          startIso,
-          endIso,
-          current: false,
-          cycleKind: cycleKindFromSnapshot(member.lastSnapshot),
-          planName: null,
-          membershipType: null,
-          total: null,
-          auto: null,
-          api: null,
-          peakTotal: null,
-          exhaustedDate: null,
-          daysToExhaust: null,
-          daySamples: null,
-          closedAt: null,
-          totals: null,
-        };
-      }
+  if (member?.prevCycleSummary?.startIso) {
+    const fromSummary = viewRowFromPrevSummary(member.prevCycleSummary);
+    if (
+      fromSummary &&
+      fromSummary.startIso !== current?.startIso &&
+      isActualClosedCycle(fromSummary, member, current)
+    ) {
+      push(enrichPreviousViewRow(fromSummary, member));
     }
   }
 
-  if (previous) previous = enrichPreviousViewRow(previous, member);
+  cycles.sort((a, b) => (Date.parse(b.startIso) || 0) - (Date.parse(a.startIso) || 0));
+  const previous = cycles.find((r) => !r.current) || null;
 
-  // 缺 % / 套餐的 closed 行写回表，避免一直靠兼容拼装
+  // 缺 % / 套餐的真实 closed 行写回表；空推算窗不入库
   if (
     previous &&
     member?.id &&
     (picked.previous?.totalPct == null || !picked.previous?.planName) &&
-    (previous.total != null || previous.planName)
+    (previous.total != null || previous.planName) &&
+    isActualClosedCycle(previous, member, current)
   ) {
     try {
       await closeBillingCycle(member.id, {
@@ -388,5 +428,5 @@ export async function resolveDetailBillingCycles(member, rows) {
     }
   }
 
-  return { current, previous };
+  return { current, previous, cycles };
 }

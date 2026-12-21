@@ -99,6 +99,7 @@ function rowToMember(row) {
     userId: row.user_id,
     email: row.email ?? undefined,
     hostname: row.hostname ?? null,
+    addedBy: row.added_by ? String(row.added_by) : null,
     source: normalizeMemberSource(row.source),
     skipExpiring: Boolean(row.skip_expiring),
     tokenExpiresAt: row.token_expires_at ?? tokenExpiresAtIso(row.cookie_value),
@@ -160,6 +161,7 @@ export function toPublicMember(m) {
     userId: m.userId,
     email: m.email ?? m.lastSnapshot?.email,
     hostname: m.hostname ?? null,
+    addedBy: m.addedBy ?? null,
     source: normalizeMemberSource(m.source),
     skipExpiring: Boolean(m.skipExpiring),
     tokenHint: maskToken(m.cookieValue),
@@ -257,6 +259,7 @@ function ensureMemberColumns() {
     ['skip_expiring', 'INTEGER NOT NULL DEFAULT 0'],
     ['refresh_token', 'TEXT'],
     ['prev_refresh_token', 'TEXT'],
+    ['added_by', 'TEXT'],
   ];
   for (const [name, type] of extras) {
     if (!cols.has(name)) run(`ALTER TABLE members ADD COLUMN ${name} ${type}`);
@@ -772,7 +775,7 @@ export async function listMembers() {
 }
 
 /**
- * @param {{ displayName: string, sessionToken: string, hostname?: string, refreshToken?: string | null }} input
+ * @param {{ displayName: string, sessionToken: string, hostname?: string, refreshToken?: string | null, addedBy?: string | null }} input
  */
 export async function addMember(input) {
   const displayName = String(input.displayName || '').trim();
@@ -786,11 +789,12 @@ export async function addMember(input) {
   const now = new Date().toISOString();
   const id = randomUUID();
   const hostname = input.hostname ? String(input.hostname).trim() : null;
+  const addedBy = input.addedBy ? String(input.addedBy).trim() : null;
   run(
     `INSERT INTO members
       (id, display_name, cookie_value, refresh_token, user_id, hostname, source, token_expires_at,
-       created_at, updated_at, last_snapshot, last_error, last_synced_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)`,
+       created_at, updated_at, last_snapshot, last_error, last_synced_at, added_by)
+     VALUES (?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?)`,
     [
       id,
       displayName,
@@ -802,6 +806,7 @@ export async function addMember(input) {
       tokenExpiresAtFromCookie(session.cookieValue),
       now,
       now,
+      addedBy,
     ],
   );
   await persist();
@@ -895,6 +900,17 @@ export async function updateMember(id, patch) {
   await persist();
   const next = await getMemberInternal(id);
   return toPublicMember(/** @type {Member} */ (next));
+}
+
+/** 只补空的录入人，已有值不改。 */
+export async function fillMemberAddedBy(id, addedBy) {
+  const name = String(addedBy || '').trim();
+  if (!name) return false;
+  const before = getOne('SELECT added_by FROM members WHERE id = ?', [id]);
+  if (!before || String(before.added_by || '').trim()) return false;
+  run('UPDATE members SET added_by = ? WHERE id = ?', [name, id]);
+  await persist();
+  return true;
 }
 
 /** @param {string} id */

@@ -1,12 +1,13 @@
 /**
  * 通知推送：目前仅企业微信群机器人 webhook。
- * 配置 NOTIFY_CHANNEL + NOTIFY_BOT_ID；定时推送临期且额度充足、可切换的账号。
+ * 配置 NOTIFY_CHANNEL + NOTIFY_BOT_ID；定时推送临期且额度充足、可使用的账号。
  */
 
 import { computeUsagePace, isSessionRejected, needsReauth, TOKEN_EXPIRY_WARN_DAYS } from '../public/shared.js';
 import { enrichMembersWithPresence } from './account-presence.js';
 import { isExpiringMember, switchBlockReason, usageTotalPercentOf } from './account-switch.js';
 import { getNotifyConfig, isWeeklyUsageSnapshot } from './config.js';
+import { enrichMembersSessions } from './member-sessions.js';
 import { listMembers } from './store.js';
 import { writeAppLog } from './app-log.js';
 
@@ -18,7 +19,7 @@ export const SUFFICIENT_USED_MAX = 80;
  * @param {any} member
  */
 export function notifySubscriptionLabel(member) {
-  return isWeeklyUsageSnapshot(member?.lastSnapshot) ? 'XAI统一订阅' : 'Cursor订阅';
+  return isWeeklyUsageSnapshot(member?.lastSnapshot) ? 'XAI统一订阅' : 'Grok Build订阅';
 }
 
 const WECOM_WEBHOOK_BASE = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send';
@@ -89,7 +90,7 @@ export function resolveWecomWebhookUrl(botId) {
 }
 
 /**
- * 临期 + 可切换 + 看板「充足」。
+ * 临期 + 可使用 + 看板「充足」。
  * 按工作日节奏判断，不用固定已用 80%：临期号常常已用过八成，但剩余额度仍撑得到重置日。
  * @param {any} member
  * @param {number} [nowMs]
@@ -122,8 +123,18 @@ export function listExpiringSwitchableMembers(members, nowMs = Date.now()) {
     });
 }
 
+/** 企微 markdown 只认 info / comment / warning 三色。 */
+function wecomFont(color, text) {
+  return `<font color="${color}">${text}</font>`;
+}
+
+/** 显示名进 markdown，去掉尖括号避免拆掉 font 标签。 */
+function wecomPlain(text) {
+  return String(text ?? '').replace(/[<>]/g, '');
+}
+
 /**
- * 组装推送正文（纯文本，企微 markdown/text 均可）。
+ * 组装企微 markdown 正文（标题、引用、info/comment/warning 三色）。
  * @param {{ members: any[], panelUrl?: string|null, nowMs?: number }} input
  */
 export function buildExpiringNotifyText(input) {
@@ -131,23 +142,26 @@ export function buildExpiringNotifyText(input) {
   const candidates = listExpiringSwitchableMembers(input.members, nowMs);
   const panelUrl = String(input.panelUrl || '').trim().replace(/\/+$/, '');
   const lines = [
-    'Cursor Team Usage',
+    '# Grok Build Team Usage',
     '检查到有账号即将临期且额度充足，推荐使用超速的用户暂时切换使用。',
     '',
   ];
   if (!candidates.length) {
-    lines.push('当前暂无符合条件的可切换账号。');
+    lines.push('## 可使用账号');
+    lines.push(wecomFont('comment', '当前暂无符合条件的可使用账号。'));
   } else {
-    lines.push(`可切换账号（${candidates.length}）：`);
+    lines.push(`## 可使用账号 ${wecomFont('info', String(candidates.length))}`);
     // 不展示账号名，避免群里泄露个人标识
     for (const m of candidates.slice(0, 15)) {
       const used = usageTotalPercentOf(m);
       const left = used == null ? '—' : `${Math.max(0, Math.round((100 - used) * 10) / 10)}%`;
       const resetLabel = formatResetCountdown(m.lastSnapshot?.window?.resetIso, nowMs);
-      lines.push(`· ${notifySubscriptionLabel(m)} · 剩余 ${left} · ${resetLabel}`);
+      lines.push(
+        `> **${notifySubscriptionLabel(m)}** · 剩余 ${wecomFont('info', left)} · ${wecomFont('comment', resetLabel)}`,
+      );
     }
     if (candidates.length > 15) {
-      lines.push(`…另有 ${candidates.length - 15} 个账号，详见看板`);
+      lines.push(wecomFont('comment', `…另有 ${candidates.length - 15} 个账号，详见看板`));
     }
   }
   // 白名单账号约定禁推送，票据提醒同样跳过；这里点名账号，方便对应的人直接去换票据
@@ -157,26 +171,31 @@ export function buildExpiringNotifyText(input) {
   const tokenCount = tokenMembers.length;
   if (tokenCount) {
     lines.push('');
-    lines.push(`需要登录换票据的账号（${tokenCount}，票据 ${TOKEN_EXPIRY_WARN_DAYS} 天内过期、已过期或被吊销）：`);
+    lines.push(`## 需要换票据 ${wecomFont('warning', String(tokenCount))}`);
+    lines.push(
+      wecomFont('comment', `票据 ${TOKEN_EXPIRY_WARN_DAYS} 天内过期、已过期或被吊销`),
+    );
     for (const m of tokenMembers.slice(0, 15)) {
-      const name = m.displayName || m.email || m.lastSnapshot?.email || m.id;
+      const name = wecomPlain(m.displayName || m.email || m.lastSnapshot?.email || m.id);
       const expired = isSessionRejected(m) || Date.parse(m.tokenExpiresAt || '') <= nowMs;
-      lines.push(`· ${name} · ${expired ? '已过期' : '即将过期'}`);
+      lines.push(`> ${name} · ${wecomFont('warning', expired ? '已过期' : '即将过期')}`);
     }
-    if (tokenCount > 15) lines.push(`…另有 ${tokenCount - 15} 个账号，详见看板`);
+    if (tokenCount > 15) {
+      lines.push(wecomFont('comment', `…另有 ${tokenCount - 15} 个账号，详见看板`));
+    }
     lines.push('请在看板账号卡片点「更新票据」重新 OAuth 登录。');
   }
   lines.push('');
-  lines.push(panelUrl ? `看板：${panelUrl}` : '看板：未配置 PUBLIC_BASE_URL');
-  lines.push('切换后按需使用额度和模型。');
+  lines.push(panelUrl ? `[打开看板](${panelUrl})` : wecomFont('warning', '看板：未配置 PUBLIC_BASE_URL'));
+  lines.push(wecomFont('comment', '切换后按需使用额度和模型。'));
   return { text: lines.join('\n'), count: candidates.length, tokenCount, members: candidates };
 }
 
 /**
- * 向企业微信机器人发送文本。
+ * 向企业微信机器人发送 markdown。
  * @param {{ webhookUrl: string, text: string }} input
  */
-export async function sendWecomText(input) {
+export async function sendWecomMarkdown(input) {
   const webhookUrl = String(input.webhookUrl || '').trim();
   const text = String(input.text || '');
   if (!webhookUrl) throw new Error('未配置企微机器人地址');
@@ -185,8 +204,8 @@ export async function sendWecomText(input) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      msgtype: 'text',
-      text: { content: text },
+      msgtype: 'markdown',
+      markdown: { content: text },
     }),
   });
   const body = await res.json().catch(() => ({}));
@@ -211,11 +230,11 @@ export async function sendNotify(input) {
   }
   const webhookUrl = resolveWecomWebhookUrl(input.botId);
   if (!webhookUrl) throw new Error('未配置 NOTIFY_BOT_ID（企微机器人 key）');
-  return sendWecomText({ webhookUrl, text: input.text });
+  return sendWecomMarkdown({ webhookUrl, text: input.text });
 }
 
 /**
- * 拉取名册并推送临期可切换摘要。
+ * 拉取名册并推送临期可使用摘要。
  * @param {{ force?: boolean }} [opts] force=true 时无候选也推送（测试按钮）
  */
 export async function runExpiringNotify(opts = {}) {
@@ -225,13 +244,13 @@ export async function runExpiringNotify(opts = {}) {
     err.status = 503;
     throw err;
   }
-  const members = await enrichMembersWithPresence(await listMembers());
+  const members = await enrichMembersSessions(await enrichMembersWithPresence(await listMembers()));
   const panelUrl = String(process.env.PUBLIC_BASE_URL || '')
     .trim()
     .replace(/\/+$/, '');
   const built = buildExpiringNotifyText({ members, panelUrl });
   if (!opts.force && built.count === 0 && built.tokenCount === 0) {
-    await writeAppLog('企微推送', { 结果: '跳过', 原因: '无临期可切换账号且票据正常' });
+    await writeAppLog('企微推送', { 结果: '跳过', 原因: '无临期可使用账号且票据正常' });
     return { ok: true, skipped: true, count: 0, tokenCount: 0, text: built.text };
   }
   await sendNotify({ channel: cfg.channel, botId: cfg.botId, text: built.text });

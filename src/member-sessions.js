@@ -17,12 +17,12 @@ import {
   isDeviceBoundRefreshToken,
   renewCookieIfNeeded,
 } from './cursor-api.js';
+import { noSeatTicketReason } from '../public/shared.js';
 import {
   getMemberInternal,
   getMemberSession,
   listMemberSessions,
   saveMemberSession,
-  updateMember,
 } from './store.js';
 
 /** 切换预留超过此时长仍未占用，放回空闲。 */
@@ -289,7 +289,9 @@ export async function reserveSeatForSwitch(memberId, who = {}) {
   const candidates = mine ? [mine] : rows.filter((r) => r.role === 'seat' && r.status === 'idle');
   if (!candidates.length) {
     const err = new Error(
-      rows.some((r) => r.role === 'seat') ? '没有空闲可切换路' : '没有可切换路，请先添加票据',
+      rows.some((r) => r.role === 'seat')
+        ? '当前没有空闲可使用票据，请稍后再试，或联系管理员'
+        : noSeatTicketReason(member),
     );
     err.status = 400;
     throw err;
@@ -445,61 +447,59 @@ export async function syncConsoleSessionFromMember(memberId) {
   return ensureConsoleSession(member);
 }
 
-/** 强制续签该账号全部长票路（控制台 + 切换路）。 */
-export async function renewMemberSessions(memberId, trigger) {
-  const member = await getMemberInternal(memberId);
-  if (!member) return { ok: 0, failed: 0 };
-  await ensureConsoleSession(member);
-  const rows = await listMemberSessions(memberId);
-  let ok = 0;
-  let failed = 0;
+/** 后台探活只打席位路：控制台路由用量刷新覆盖，已待补的不再反复打 Cursor。 */
+export function seatsNeedingProbe(rows) {
+  return (rows || []).filter((r) => r.role === 'seat' && r.status !== 'dead');
+}
+
+/**
+ * 按账号探活席位票。JWT 过期会先尝试续签；网络失败不标死。
+ * 吊销则标待补，占用信息留下，方便看是谁手里那张死了。
+ * @param {string} memberId
+ */
+export async function probeMemberSeatTickets(memberId) {
+  if (!memberId) return { probed: 0, dead: 0 };
+  const rows = seatsNeedingProbe(await listMemberSessions(memberId));
+  let probed = 0;
+  let dead = 0;
   for (const row of rows) {
-    if (isDeviceBoundRefreshToken(row.refreshToken)) {
-      failed += 1;
+    probed += 1;
+    let verified;
+    try {
+      verified = await verifySessionTicket(row.cookieValue, { refreshToken: row.refreshToken });
+    } catch {
       continue;
     }
-    try {
-      const verified = await verifySessionTicket(row.cookieValue, { refreshToken: row.refreshToken });
-      if (!verified.ok) {
-        failed += 1;
-        await saveMemberSession({
-          ...row,
-          status: row.role === 'seat' ? 'dead' : row.status,
-          lastError: verified.reason,
-          tokenExpiresAt: verified.expiresAt || row.tokenExpiresAt,
-          updatedAt: new Date().toISOString(),
-        });
-        continue;
-      }
-      const renewed = await renewCookieIfNeeded(verified.cookieValue, {
-        force: true,
-        refreshToken: verified.refreshToken,
-      });
-      const cookieValue = renewed?.cookieValue || verified.cookieValue;
-      const refreshToken = renewed?.refreshToken || verified.refreshToken;
-      const expiresAt = tokenExpiresAtIso(cookieValue);
-      if (!expiresAt || Date.parse(expiresAt) <= Date.now()) {
-        failed += 1;
-        continue;
-      }
+    const now = new Date().toISOString();
+    if (!verified.ok) {
+      dead += 1;
       await saveMemberSession({
         ...row,
-        cookieValue,
-        refreshToken,
-        tokenExpiresAt: expiresAt,
-        lastError: null,
-        status: row.status === 'dead' ? 'idle' : row.status,
-        updatedAt: new Date().toISOString(),
+        cookieValue: verified.cookieValue || row.cookieValue,
+        refreshToken: verified.refreshToken ?? row.refreshToken,
+        tokenExpiresAt: verified.expiresAt || row.tokenExpiresAt,
+        status: 'dead',
+        lastError: verified.reason || '票据已失效',
+        updatedAt: now,
       });
-      if (row.role === 'console') {
-        await updateMember(memberId, { sessionToken: cookieValue, refreshToken });
-      }
-      ok += 1;
-    } catch {
-      failed += 1;
+      continue;
+    }
+    if (
+      verified.cookieValue !== row.cookieValue ||
+      verified.refreshToken !== row.refreshToken ||
+      verified.expiresAt !== row.tokenExpiresAt
+    ) {
+      await saveMemberSession({
+        ...row,
+        cookieValue: verified.cookieValue,
+        refreshToken: verified.refreshToken,
+        tokenExpiresAt: verified.expiresAt,
+        lastError: null,
+        updatedAt: now,
+      });
     }
   }
-  return { ok, failed, trigger };
+  return { probed, dead };
 }
 
 export function sessionLineageOf(cookieValue) {

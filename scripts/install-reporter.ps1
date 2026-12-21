@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 # 只装到 Cursor，不回退到 VS Code
 $cmd = Get-Command cursor -ErrorAction SilentlyContinue
 if (-not $cmd) {
-  throw 'cursor CLI not found. Install Cursor and ensure "cursor" is on PATH.'
+  throw 'cursor CLI not found. Install Grok Build and ensure "cursor" is on PATH.'
 }
 $cli = $cmd.Source
 

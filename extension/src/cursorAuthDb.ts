@@ -92,7 +92,7 @@ async function withBusyRetry<T>(fn: () => T): Promise<T> {
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (!/locked|busy/i.test(msg) || Date.now() >= deadline) {
-        throw new Error(`读写 Cursor 状态库失败：${msg}`);
+        throw new Error(`读写 Grok Build 状态库失败：${msg}`);
       }
       await new Promise((r) => setTimeout(r, 150));
     }
@@ -126,7 +126,7 @@ function readDbFileForSqlJs(dbPath: string): Buffer {
   const size = statSync(dbPath).size;
   if (size > SQLJS_MAX_BYTES) {
     throw new Error(
-      `Cursor 状态库过大（${Math.round(size / 1024 / 1024)}MB），当前 Cursor 不支持内置 SQLite，无法读写`,
+      `Grok Build 状态库过大（${Math.round(size / 1024 / 1024)}MB），当前 Grok Build 不支持内置 SQLite，无法读写`,
     );
   }
   return readFileSync(dbPath);
@@ -217,7 +217,7 @@ async function writePairsViaSqlJs(
 ): Promise<void> {
   const wal = `${dbPath}-wal`;
   if (existsSync(wal) && statSync(wal).size > 0) {
-    throw new Error('当前 Cursor 不支持内置 SQLite，且状态库正在使用中，请关闭 Cursor 后重试');
+    throw new Error('当前 Grok Build 不支持内置 SQLite，且状态库正在使用中，请关闭 Grok Build 后重试');
   }
   const buf = readDbFileForSqlJs(dbPath);
   const open = await getSqlJsOpen();

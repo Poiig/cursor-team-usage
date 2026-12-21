@@ -188,6 +188,7 @@ export function toPublicMember(m) {
     userId: m.userId,
     email: m.email ?? m.lastSnapshot?.email,
     hostname: m.hostname ?? null,
+    addedBy: m.addedBy ?? null,
     source: normalizeMemberSource(m.source),
     skipExpiring: Boolean(m.skipExpiring),
     tokenHint: maskToken(m.cookieValue),
@@ -214,7 +215,7 @@ export async function listMembers() {
 }
 
 /**
- * @param {{ displayName: string, sessionToken: string, hostname?: string, refreshToken?: string | null }} input
+ * @param {{ displayName: string, sessionToken: string, hostname?: string, refreshToken?: string | null, addedBy?: string | null }} input
  */
 export async function addMember(input) {
   const displayName = String(input.displayName || '').trim();
@@ -237,6 +238,7 @@ export async function addMember(input) {
     refreshToken: normalizeRefreshToken(input.refreshToken),
     userId: session.userId,
     hostname: input.hostname ? String(input.hostname).trim() : null,
+    addedBy: input.addedBy ? String(input.addedBy).trim() : null,
     source: MEMBER_SOURCE_MANUAL,
     tokenExpiresAt: tokenExpiresAtFromCookie(session.cookieValue),
     createdAt: now,
@@ -296,6 +298,18 @@ export async function updateMember(id, patch) {
   store.members[idx] = member;
   await writeStore(store);
   return toPublicMember(member);
+}
+
+/** 只补空的录入人，已有值不改。 */
+export async function fillMemberAddedBy(id, addedBy) {
+  const name = String(addedBy || '').trim();
+  if (!name) return false;
+  const store = await readStore();
+  const member = store.members.find((m) => m.id === id);
+  if (!member || String(member.addedBy || '').trim()) return false;
+  member.addedBy = name;
+  await writeStore(store);
+  return true;
 }
 
 /** @param {string} id */

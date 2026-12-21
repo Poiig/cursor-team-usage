@@ -350,7 +350,7 @@ export async function installAndOfferReload(extensionPath?: string): Promise<voi
     if (e instanceof OperatorProofError) {
       await promptReinstallFromBoard(msg);
     } else {
-      void vscode.window.showErrorMessage(`Cursor Team Usage 更新失败：${msg}`);
+      void vscode.window.showErrorMessage(`Grok Build Team Usage 更新失败：${msg}`);
     }
   }
 }
@@ -359,7 +359,7 @@ export async function installAndOfferReload(extensionPath?: string): Promise<voi
 export async function promptReinstallFromBoard(reason: string): Promise<void> {
   const { apiBaseUrl } = readReporterConfig();
   const choice = await vscode.window.showWarningMessage(
-    `Cursor Team Usage：${reason}。请登录看板后点「安装插件」重新安装。`,
+    `Grok Build Team Usage：${reason}。请登录看板后点「安装插件」重新安装。`,
     '打开看板',
   );
   if (choice === '打开看板' && apiBaseUrl) {

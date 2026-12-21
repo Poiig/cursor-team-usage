@@ -1,4 +1,4 @@
-# Cursor Team Usage — 多账号用量看板
+# Grok Build Team Usage — 多账号用量看板
 # 用法：
 #   cp .env.example .env   # 按需改 ACCESS_KEY / SESSION_SECRET 等
 #   docker compose pull
@@ -12,7 +12,7 @@
 
 services:
   cursor-team-usage:
-    image: ghcr.io/poiig/cursor-team-usage:1.0-latest
+    image: ghcr.io/poiig/cursor-team-usage:latest
     pull_policy: always
     container_name: cursor-team-usage
     restart: unless-stopped

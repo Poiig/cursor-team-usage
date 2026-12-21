@@ -26,6 +26,7 @@ import {
   loadSettings,
   money,
   planBadgeClass,
+  renderPager,
   resolveSpendRow,
   setBusy,
   TOKEN_EXPIRY_WARN_DAYS,
@@ -60,6 +61,7 @@ const els = {
   cycleDetail: document.getElementById('cycleDetail'),
   currentCycleView: document.getElementById('currentCycleView'),
   cycleUsageTable: document.getElementById('cycleUsageTable'),
+  cycleUsagePager: document.getElementById('cycleUsagePager'),
 };
 
 /** @type {object | null} */
@@ -383,7 +385,7 @@ function renderDetailMeta(member) {
   }
   if (isSessionRejected(member)) {
     chips.push(
-      `<span class="chip danger" title="Cursor 已吊销该会话（原有效期至 ${escapeHtml(tokenExpText || '未知')}），需重新 OAuth 登录">Token 已过期</span>`,
+      `<span class="chip danger" title="Grok Build 已吊销该会话（原有效期至 ${escapeHtml(tokenExpText || '未知')}），需重新 OAuth 登录">Token 已过期</span>`,
     );
   } else if (tokenExpText) {
     chips.push(
@@ -402,6 +404,10 @@ function renderDetailMeta(member) {
 let cycleUsageRows = [];
 /** 当前打开的周期起点 ISO（用于表格高亮）。 */
 let selectedCycleFrom = null;
+const CYCLE_PAGE_SIZE = 5;
+let cycleUsagePage = 1;
+/** 已按该选中周期定位过分页，避免翻页时被拉回去。 */
+let cycleUsagePageFor = null;
 
 /** 本地日历 yyyy-MM-dd（与落库 usagePercentHistory.date 一致）。 */
 function localDayKeyMs(ms) {
@@ -413,11 +419,16 @@ function localDayKeyMs(ms) {
 }
 
 /**
- * 优先读落库 billingCycles（本 + 上）；未同步过则用当前官方窗兜底（滤假窗）。
+ * 优先读落库 billingCycles.cycles（全部已发生周期）；未同步过则用当前官方窗兜底（滤假窗）。
  * @param {any} m
  */
 function buildCycleUsageRowsClient(m) {
   const bc = m?.billingCycles;
+  if (Array.isArray(bc?.cycles) && bc.cycles.length) {
+    return bc.cycles
+      .slice()
+      .sort((a, b) => (Date.parse(b.startIso) || 0) - (Date.parse(a.startIso) || 0));
+  }
   /** @type {any[]} */
   const fromDb = [];
   if (bc?.current?.startIso) fromDb.push({ ...bc.current, current: true });
@@ -468,14 +479,28 @@ function buildCycleUsageRowsClient(m) {
   ];
 }
 
-/** 账号详情：本周期 + 上个周期（最多两行）。 */
+/** 账号详情：已发生订阅周期，默认每页 5 条。 */
 function renderCycleUsageTable() {
   if (!els.cycleUsageTable || !member) return;
   cycleUsageRows = buildCycleUsageRowsClient(member);
-  const slice = cycleUsageRows.slice(0, 2);
+  const total = cycleUsageRows.length;
+  const pages = Math.max(1, Math.ceil(total / CYCLE_PAGE_SIZE) || 1);
+  if (selectedCycleFrom && selectedCycleFrom !== cycleUsagePageFor) {
+    const idx = cycleUsageRows.findIndex(
+      (r) => r.startIso && Math.abs(Date.parse(r.startIso) - Date.parse(selectedCycleFrom)) < 60_000,
+    );
+    if (idx >= 0) cycleUsagePage = Math.floor(idx / CYCLE_PAGE_SIZE) + 1;
+    cycleUsagePageFor = selectedCycleFrom;
+  }
+  if (!selectedCycleFrom) cycleUsagePageFor = null;
+  cycleUsagePage = Math.min(Math.max(1, cycleUsagePage), pages);
+  const pageRows = cycleUsageRows.slice(
+    (cycleUsagePage - 1) * CYCLE_PAGE_SIZE,
+    cycleUsagePage * CYCLE_PAGE_SIZE,
+  );
   const pct = (v) => (v == null || !Number.isFinite(Number(v)) ? '—' : `${Number(v).toFixed(1)}%`);
   const kindLabel = (k) => (k === 'weekly' ? '周订' : k === 'monthly' ? '月订' : '—');
-  const rows = slice
+  const rows = pageRows
     .map((r) => {
       const startMs = Date.parse(r.startIso || '');
       const endMs = Date.parse(r.endIso || '') || Date.now();
@@ -532,10 +557,10 @@ function renderCycleUsageTable() {
       <thead>
         <tr>
           <th>状态</th><th>套餐</th><th>周期</th><th>窗口</th>
-          <th class="num">收尾 Total%</th><th class="num">Cursor%</th><th class="num">Other%</th><th class="num">峰值%</th><th>用完时间</th>
+          <th class="num">收尾 Total%</th><th class="num">Grok Build%</th><th class="num">Other%</th><th class="num">峰值%</th><th>用完时间</th>
         </tr>
       </thead>
-      <tbody>${rows || '<tr><td colspan="9" class="muted">暂无周期记录（需至少跨过一次账单重置）</td></tr>'}</tbody>
+      <tbody>${rows || '<tr><td colspan="9" class="muted">暂无周期记录</td></tr>'}</tbody>
     </table>`;
   els.cycleUsageTable.querySelectorAll('tr.cycle-usage-row').forEach((tr) => {
     const open = () => {
@@ -552,6 +577,15 @@ function renderCycleUsageTable() {
         open();
       }
     });
+  });
+  renderPager(els.cycleUsagePager, {
+    page: cycleUsagePage,
+    pageSize: CYCLE_PAGE_SIZE,
+    total,
+    onPage: (page) => {
+      cycleUsagePage = page;
+      renderCycleUsageTable();
+    },
   });
 }
 
@@ -828,7 +862,7 @@ function renderCycleDetail(d) {
     .map(
       (m) => `
     <tr>
-      <td>${escapeHtml(m.model)} <span class="badge ${m.isCursor ? 'ok' : 'muted'}">${m.isCursor ? 'Cursor' : 'Other'}</span></td>
+      <td>${escapeHtml(m.model)} <span class="badge ${m.isCursor ? 'ok' : 'muted'}">${m.isCursor ? 'Grok Build' : 'Other'}</span></td>
       <td class="num">${m.requests}</td><td class="num">${m.requestShare}%</td>
       <td class="num">${tok(m.totalTokens)}</td>
       <td class="share-cell"><div class="share-bar"><span style="width:${m.tokenShare}%"></span></div>${m.tokenShare}%</td>
@@ -848,7 +882,7 @@ function renderCycleDetail(d) {
     d.source === 'stored'
       ? `<span class="badge ok">已落库 · ${escapeHtml(formatDateTime(d.storedAt) || '')}</span>`
       : d.source === 'cursor'
-        ? '<span class="badge ok">Cursor 实时</span>'
+        ? '<span class="badge ok">Grok Build 实时</span>'
         : `<span class="badge warn" title="${escapeHtml(d.fetchError || '')}">本地事件</span>`;
   const kindBadge =
     d.cycleKind === 'weekly'
@@ -870,7 +904,7 @@ function renderCycleDetail(d) {
       <div class="prev-card">
         <h4>最终使用率</h4>
         ${meter('Total usage', fp?.total)}
-        ${meter('Cursor Models', fp?.auto)}
+        ${meter('Grok Build Models', fp?.auto)}
         ${meter('Other Models', fp?.api)}
         ${fpNote}
       </div>
@@ -886,10 +920,10 @@ function renderCycleDetail(d) {
       </div>
     </div>
     <div class="prev-card">
-      <h4>Cursor Models / Other Models（按事件统计）</h4>
+      <h4>Grok Build Models / Other Models（按事件统计）</h4>
       <div class="table-wrap"><table class="data-table">
         <thead><tr><th>分组</th><th>请求</th><th>占比</th><th>Tokens</th><th>占比</th><th>价值</th><th>占比</th></tr></thead>
-        <tbody>${group('Cursor Models', d.groups.cursor)}${group('Other Models', d.groups.other)}</tbody>
+        <tbody>${group('Grok Build Models', d.groups.cursor)}${group('Other Models', d.groups.other)}</tbody>
       </table></div>
     </div>
     <div class="prev-card">

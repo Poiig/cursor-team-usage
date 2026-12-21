@@ -325,7 +325,7 @@ function fail(message, status = 502) {
 function assertNotBlocked(body, res) {
   if (res.status === 403 || isCloudflareChallenge(body)) {
     fail(
-      'Cursor 登录页被 Cloudflare 拦截，服务端无法代登。请改用「粘贴 Token」或本机导入',
+      'Grok Build 登录页被 Cloudflare 拦截，服务端无法代登。请改用「粘贴 Token」或本机导入',
       502,
     );
   }
@@ -407,12 +407,12 @@ export async function startEmailLogin(input) {
   });
   assertNotBlocked(page.body, page.res);
   if (page.res.status >= 400) {
-    fail(`打开 Cursor 登录页失败（HTTP ${page.res.status}）`);
+    fail(`打开 Grok Build 登录页失败（HTTP ${page.res.status}）`);
   }
 
   const parsed = parseAuthKitPage(page.body);
   if (!parsed.authorizationSessionId || !parsed.state) {
-    fail('未能解析 Cursor 登录会话，页面结构可能已变更，请改用粘贴 Token');
+    fail('未能解析 Grok Build 登录会话，页面结构可能已变更，请改用粘贴 Token');
   }
   if (!parsed.signInActionId) {
     fail('未能解析登录动作 ID，请改用粘贴 Token');
@@ -428,7 +428,7 @@ export async function startEmailLogin(input) {
 
   // 策略拒绝 / 业务错误会出现在 RSC 文本里
   if (/policy_denied|action_denied|account_not_found|invalid_email/i.test(signIn.body)) {
-    fail('Cursor 拒绝该邮箱登录请求，请确认账号可用或改用粘贴 Token', 400);
+    fail('Grok Build 拒绝该邮箱登录请求，请确认账号可用或改用粘贴 Token', 400);
   }
 
   let stepUrl =

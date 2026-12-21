@@ -4,6 +4,8 @@
 
 import {
   accountIdentity,
+  accountToastTitle,
+  noSeatTicketReason,
   api,
   computeUsagePace,
   isOkAccountFlags,
@@ -17,6 +19,8 @@ import {
   formatDateTime,
   formatDeltaVsYesterday,
   formatPlanLabel,
+  formatMemberSeatAdvice,
+  formatSeatTicketCatalog,
   formatSpendPart,
   formatTokens,
   isFreePlan,
@@ -287,8 +291,8 @@ function isExpiringMember(member) {
 
 function switchBlockReason(member) {
   if (!member) return '账号不存在';
-  // 与临期/推送同一白名单：入名单即不可切
-  if (member.skipExpiring) return '该账号在白名单中，禁止切换';
+  // 与临期/推送同一白名单：入名单即不可用
+  if (member.skipExpiring) return '该账号在白名单中，禁止使用';
   if (isFreePlanMember(member)) return 'Free 套餐不可用，请换号';
   if (member.lastError) return '同步异常，请先更新 Token';
   const used = usedPercent(member);
@@ -301,20 +305,32 @@ function switchBlockReason(member) {
     return `使用人数已满（${member.activeUserCount}/${member.maxUsers}）`;
   }
   if (member.id === currentCursorMemberId) return '当前正在使用';
-  // 临期号即使超速也可切：重置在即，拦切会浪费剩余额度
+  // 临期号即使超速也可使用：重置在即，拦住会浪费剩余额度
   if (
     serverBlockSpeedingSwitch &&
     isSpeedingMember(member) &&
     !isExpiringMember(member)
   ) {
-    return '账号超速，暂不可切换';
+    return '账号超速，暂不可使用';
   }
   return '';
 }
 
+/** 可使用票据为 0 时给出提示文案；字段缺失时不拦，交给服务端复核。 */
+function idleTicketBlockReason(member) {
+  if (member?.switchableTotal == null) return '';
+  if (Number(member.switchableIdle) > 0) return '';
+  if (Number(member.switchableTotal)) {
+    return isAdmin()
+      ? '当前没有空闲可使用票据，请稍后再试'
+      : '当前没有空闲可使用票据，请稍后再试，或联系管理员';
+  }
+  return noSeatTicketReason(member);
+}
+
 /**
- * 当前用户能否切到该号。管理员不受白名单 / 额满 / 席位 / 超速等策略限制，
- * 推荐切换仍按普通规则挑，避免把人推到满员或超速的号上。
+ * 当前用户能否使用该号。管理员不受白名单 / 额满 / 席位 / 超速等策略限制，
+ * 但没有可使用票据时同样不能发。推荐使用仍按普通规则挑。
  */
 function switchBlockReasonForMe(member) {
   if (!isAdmin()) return switchBlockReason(member);
@@ -438,7 +454,7 @@ function recommendSwitchScoreLocal(member) {
 function recommendedMemberFromList() {
   return (
     [...membersCache]
-      .filter((member) => !switchBlockReason(member))
+      .filter((member) => !switchBlockReason(member) && !idleTicketBlockReason(member))
       .map((member) => ({ member, score: recommendSwitchScoreLocal(member) }))
       .filter((row) => row.score)
       .sort((a, b) => {
@@ -585,20 +601,20 @@ function metaChips(member) {
   const tokenDays = daysUntil(member.tokenExpiresAt);
   const tokenSoon = isTokenExpiringSoon(member);
   const tokenChip = isSessionRejected(member)
-    ? `<span class="chip danger" title="Cursor 已吊销该会话（原有效期至 ${escapeHtml(tokenExpText || '未知')}），请点「更新票据」重新 OAuth 登录">Token 已过期</span>`
+    ? `<span class="chip danger" title="Grok Build 已吊销该会话（原有效期至 ${escapeHtml(tokenExpText || '未知')}），请点「更新票据」重新 OAuth 登录">Token 已过期</span>`
     : tokenExpText == null
       ? ''
       : `<span class="chip ${chipClassForTokenExp(member.tokenExpiresAt)}" title="${
           tokenSoon ? '登录票据即将过期或已过期，请点「更新票据」重新 OAuth 登录' : '会话 Token 有效至'
         }">Token ${tokenSoon ? (tokenDays ? `${tokenDays}天后过期 · ` : '已过期 · ') : ''}${escapeHtml(tokenExpText)}</span>`;
   const skipExpiringChip = member.skipExpiring
-    ? '<span class="chip neutral" title="不参与临期筛选、企微推送与席位第二档；禁止切换">白名单</span>'
+    ? '<span class="chip neutral" title="不参与临期筛选、企微推送与席位第二档；禁止使用">白名单</span>'
     : '';
   const slotTotal = Number(member.switchableTotal);
   const slotIdle = Number(member.switchableIdle);
   const slotDead = Number(member.switchableDead) || 0;
   const slotChip = Number.isFinite(slotTotal)
-    ? `<button type="button" class="chip ${slotIdle > 0 ? 'ok' : 'warn'}" data-action="slots" title="查看各路占用与有效期">可切换 ${slotIdle}/${slotTotal}${
+    ? `<button type="button" class="chip ${slotIdle > 0 ? 'ok' : 'warn'}" data-action="slots" title="查看各路占用与有效期">可使用 ${slotIdle}/${slotTotal}${
         slotDead ? ` · 待补 ${slotDead}` : ''
       }</button>`
     : '';
@@ -607,7 +623,10 @@ function metaChips(member) {
     syncedAgo == null
       ? '<span class="chip neutral">额度尚未更新</span>'
       : `<span class="chip neutral" title="自动调用 API 获取额度的时间：${escapeHtml(syncedText)}">刷新于 ${escapeHtml(syncedAgo)}</span>`;
-  return `${remainChip}${resetChip}${tokenChip}${slotChip}${skipExpiringChip}${syncedChip}`;
+  const addedByChip = member.addedByLabel
+    ? `<span class="chip neutral" title="录入这个账号的人">录入人 ${escapeHtml(member.addedByLabel)}</span>`
+    : '';
+  return `${remainChip}${resetChip}${tokenChip}${slotChip}${addedByChip}${skipExpiringChip}${syncedChip}`;
 }
 
 function slotStatusLabel(status) {
@@ -648,8 +667,10 @@ function renderSlotDialogTable(member) {
   const consoleExpired =
     member.tokenExpiresAt && Date.parse(member.tokenExpiresAt) <= Date.now();
   if (els.slotDialogHint) {
-    els.slotDialogHint.textContent =
-      '票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。';
+    const advice = memberSeatAdviceText(member);
+    els.slotDialogHint.textContent = advice
+      ? `票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。${advice}`
+      : '票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。';
   }
   const seats = Array.isArray(member.sessions) ? member.sessions : [];
   const rows = [
@@ -669,7 +690,7 @@ function renderSlotDialogTable(member) {
       const note = session.lastError ? ` · ${session.lastError}` : '';
       return {
         key: session.tokenKey || '—',
-        role: '可切换',
+        role: '可使用',
         status: `${slotStatusLabel(session.status)}${note}`,
         occupant: slotOccupantLabel(member, session),
         exp,
@@ -696,7 +717,7 @@ function renderSlotDialogTable(member) {
     </table>${
       seats.length
         ? ''
-        : '<p class="muted slot-empty">还没有可切换票据。点「添加票据」后，用当前账号完成一次登录即可。</p>'
+        : '<p class="muted slot-empty">还没有可使用票据。点「添加票据」后，用当前账号完成一次登录即可。</p>'
     }`;
 }
 
@@ -715,11 +736,11 @@ function showSlotAddConfirm(member) {
   setSlotDialogAdding(true);
   if (els.slotDialogHint) {
     els.slotDialogHint.textContent =
-      '将打开 Cursor 登录页。请确认登录的是当前账号；票据校验通过后新增一路可切换票据。';
+      '将打开 Grok Build 登录页。请确认登录的是当前账号；票据校验通过后新增一路可使用票据。';
   }
   if (els.slotDialogBody) {
     const name = member.displayName || member.email || '当前账号';
-    els.slotDialogBody.innerHTML = `<p class="slot-add-confirm">为 <strong>${escapeHtml(name)}</strong> 添加一路可切换票据。请勿登录其他 Cursor 账号。</p>`;
+    els.slotDialogBody.innerHTML = `<p class="slot-add-confirm">为 <strong>${escapeHtml(name)}</strong> 添加一路可使用票据。请勿登录其他 Grok Build 账号。</p>`;
   }
   if (els.btnSlotDialogAdd) {
     els.btnSlotDialogAdd.classList.remove('hidden');
@@ -755,7 +776,7 @@ function renderActiveUserSlots(member) {
     if (admin) titleParts.push('× 移出席位（不回收授权）');
     const removeBtn =
       admin && user.hostname
-        ? `<button type="button" class="user-slot-remove" data-action="remove-user" data-hostname="${escapeHtml(user.hostname)}" title="移出席位（仅看板，不回收 Cursor 授权）">×</button>`
+        ? `<button type="button" class="user-slot-remove" data-action="remove-user" data-hostname="${escapeHtml(user.hostname)}" title="移出席位（仅看板，不回收 Grok Build 授权）">×</button>`
         : '';
     const nameInner = `<span class="user-avatar">${escapeHtml(initial.toUpperCase())}</span><span class="user-slot-name">${escapeHtml(label)}</span>`;
     const body = userHref
@@ -869,7 +890,7 @@ function renderAccountRow(member) {
   const statusBadge = statusBadgeHtml(member);
 
   const idn = accountIdentity(member, settings.privacyMode);
-  const policyBlocked = switchBlockReason(member);
+  const policyBlocked = switchBlockReason(member) || idleTicketBlockReason(member);
   const blocked = switchBlockReasonForMe(member);
   const isRecommended = member.id === recommendedSwitchId && !policyBlocked;
   const isCurrent = member.id === currentCursorMemberId;
@@ -906,7 +927,7 @@ function renderAccountRow(member) {
           </div>
           <div class="badges">
             <span class="badge plan ${planClass}">${escapeHtml(plan)}</span>
-            ${isCurrent ? '<span class="badge ok">当前 Cursor</span>' : ''}
+            ${isCurrent ? '<span class="badge ok">当前 Grok Build</span>' : ''}
             ${isRecommended ? '<span class="badge warn">推荐</span>' : ''}
             ${statusBadge}
             ${metaChips(member)}
@@ -915,13 +936,14 @@ function renderAccountRow(member) {
         <div class="account-actions">
           ${
             needsReauth(member)
-              ? '<button type="button" class="btn sm warn" data-action="reauth" title="登录票据已过期、即将过期或已被 Cursor 吊销，打开浏览器重新 OAuth 登录并刷新">更新票据</button>'
+              ? '<button type="button" class="btn sm warn" data-action="reauth" title="登录票据已过期、即将过期或已被 Grok Build 吊销，打开浏览器重新 OAuth 登录并刷新">更新票据</button>'
               : ''
           }
+          <button type="button" class="btn sm" data-action="add-seat" title="为该账号添加一路可使用票据">添加票据</button>
           ${
             blocked
               ? `<button type="button" class="btn sm" disabled title="${escapeHtml(blocked)}">${escapeHtml(blocked)}</button>`
-              : `<button type="button" class="btn sm primary" data-action="switch" title="${escapeHtml(policyBlocked ? `管理员不受限：${policyBlocked}` : '切换本机 Cursor 到此账号')}">${isRecommended ? '推荐切换' : '切换'}</button>`
+              : `<button type="button" class="btn sm primary" data-action="switch" title="${escapeHtml(policyBlocked ? `管理员不受限：${policyBlocked}` : '使用此账号登录本机 Grok Build')}">${isRecommended ? '推荐使用' : '使用'}</button>`
           }
           <button type="button" class="btn icon" data-action="rules" title="查看用户规则" aria-label="查看用户规则"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
           <button type="button" class="btn icon" data-action="refresh" title="刷新">↻</button>
@@ -1571,6 +1593,7 @@ async function load() {
   membersCache = data.members || [];
   summaryCache = data.summary || {};
   recommendedSwitchId = data.recommendedSwitchId || null;
+  if (data.seatLimits) seatLimitsCache = data.seatLimits;
   renderList();
   if (!els.tabCalendar?.classList.contains('hidden')) renderCalendar();
   if (!currentCursorChecked) await detectCurrentCursorAccount();
@@ -1614,32 +1637,32 @@ function onboardingSteps() {
     {
       kicker: '第 1 步 · 安装插件',
       title: '安装 Reporter 插件',
-      text: '点击看板右上角「安装插件」。本机 Cursor 已打开时会直接安装；否则会打开备用命令窗口，点击复制后在 PowerShell 或 macOS 终端粘贴执行即可。',
-      note: '插件会绑定当前看板用户，用于上报本机 Cursor 的登录状态和使用人信息。',
+      text: '点击看板右上角「安装插件」。本机 Grok Build 已打开时会直接安装；否则会打开备用命令窗口，点击复制后在 PowerShell 或 macOS 终端粘贴执行即可。',
+      note: '插件会绑定当前看板用户，用于上报本机 Grok Build 的登录状态和使用人信息。',
       image: '/media/onboarding/install-command.png',
       imageAlt: '看板提示复制 PowerShell 安装命令',
       action: 'install',
     },
     {
       kicker: '第 2 步 · 打开 IDE',
-      title: '在 Cursor 切换到 IDE 模式',
-      text: '打开 Cursor 后，点击右上角模式切换位置并选择 IDE 模式。保持 IDE 打开，Reporter 插件才会定时上报当前登录账号。',
-      note: 'Agent Review 等模式不等同于 IDE 模式；需要在 Cursor 的 IDE 窗口中运行插件。',
+      title: '在 Grok Build 切换到 IDE 模式',
+      text: '打开 Grok Build 后，点击右上角模式切换位置并选择 IDE 模式。保持 IDE 打开，Reporter 插件才会定时上报当前登录账号。',
+      note: 'Agent Review 等模式不等同于 IDE 模式；需要在 Grok Build 的 IDE 窗口中运行插件。',
       image: '/media/onboarding/cursor-ide-mode.png',
-      imageAlt: 'Cursor 右上角模式切换入口',
+      imageAlt: 'Grok Build 右上角模式切换入口',
     },
     {
       kicker: '第 3 步 · 确认上报',
       title: '回到看板确认当前账号',
-      text: '插件启动后会自动上报。账号列表会显示当前 Cursor 账号及使用人；若尚未显示，请确认 Cursor 已登录且插件已安装。',
+      text: '插件启动后会自动上报。账号列表会显示当前 Grok Build 账号及使用人；若尚未显示，请确认 Grok Build 已登录且插件已安装。',
     },
     {
       kicker: '第 4 步 · 开始使用',
       title: '切换账号与查看帮助',
       text: isAdmin()
-        ? '可用「添加账号」OAuth 登录入池；「推荐切换」会选当前最适合切入的账号。管理员还可查看报表和管理用户。'
-        : '可用「添加账号」OAuth 登录入池；「推荐切换」会选当前最适合切入的账号。首次切换会记下本机账号，之后可「恢复本机账号」。',
-      warning: '恢复本机账号会用 cursor:// 拉起 IDE；切换在桥不可用时同样拉起。请在 Cursor 弹窗里确认，并先装好 Reporter 插件。',
+        ? '可用「添加账号」OAuth 登录入池；「推荐使用」会选当前最适合切入的账号。管理员还可查看报表和管理用户。'
+        : '可用「添加账号」OAuth 登录入池；「推荐使用」会选当前最适合切入的账号。首次使用会记下本机账号，之后可「恢复本机账号」。',
+      warning: '恢复本机账号会用 cursor:// 拉起 IDE；切换在桥不可用时同样拉起。请在 Grok Build 弹窗里确认，并先装好 Reporter 插件。',
       note: '以后可在「说明」页面点击「重新打开引导」，随时回看这些步骤。',
     },
   ];
@@ -1720,7 +1743,7 @@ function pluginGateReasonLabels(reasons) {
   const map = {
     missing: '尚未安装 Reporter 插件，或看板未收到过你的上报',
     outdated: '插件版本过旧，须更新到最新版',
-    stale: '近期没有有效上报/心跳（请保持 Cursor IDE 打开）',
+    stale: '近期没有有效上报/心跳（请保持 Grok Build IDE 打开）',
   };
   return (reasons || []).map((r) => map[r] || r);
 }
@@ -1746,7 +1769,7 @@ function openForcePluginGateDialog() {
   if (els.forcePluginGateAccount) {
     if (currentCursorBridgeInfo?.available === false) {
       els.forcePluginGateAccount.textContent =
-        '未能识别当前 Cursor 账号。请确认已在 Cursor 登录，并切到 IDE 模式。';
+        '未能识别当前 Grok Build 账号。请确认已在 Grok Build 登录，并切到 IDE 模式。';
     } else if (currentCursorBridgeInfo?.email || currentCursorBridgeInfo?.userId) {
       const account = currentCursorBridgeInfo.email || currentCursorBridgeInfo.userId;
       const member = membersCache.find(
@@ -1758,10 +1781,10 @@ function openForcePluginGateDialog() {
               String(currentCursorBridgeInfo.email).toLowerCase()),
       );
       const person = member?.displayName || '名册中未匹配到人员';
-      els.forcePluginGateAccount.textContent = `当前 Cursor 账号：${account} · 对应人员：${person}`;
+      els.forcePluginGateAccount.textContent = `当前 Grok Build 账号：${account} · 对应人员：${person}`;
     } else {
       els.forcePluginGateAccount.textContent =
-        '本机桥未连通时无法预览当前账号；点确认后会拉起 Cursor 并尝试上报。';
+        '本机桥未连通时无法预览当前账号；点确认后会拉起 Grok Build 并尝试上报。';
     }
   }
   // 轮询会反复进来；已打开时保留自动失败后的手动安装提示。
@@ -1804,7 +1827,7 @@ function startPluginGatePoll() {
           els.forcePluginGateStatus &&
           tries % 2 === 0
         ) {
-          els.forcePluginGateStatus.textContent = `仍在等待有效上报…（已检查 ${tries} 次）请保持 Cursor IDE 打开`;
+          els.forcePluginGateStatus.textContent = `仍在等待有效上报…（已检查 ${tries} 次）请保持 Grok Build IDE 打开`;
         }
         if (tries >= 40) {
           clearInterval(pluginGatePollTimer);
@@ -1848,7 +1871,7 @@ async function promptManualPluginInstall(reason) {
   const autoFailed = Boolean(detail) && detail !== '请改用手动安装' && detail !== '安装插件';
   if (els.forcePluginGateError) {
     els.forcePluginGateError.textContent = autoFailed
-      ? `自动更新失败（${detail}）。请点“安装插件”重装，完成后保持 Cursor 打开。`
+      ? `自动更新失败（${detail}）。请点“安装插件”重装，完成后保持 Grok Build 打开。`
       : '请安装插件。安装命令会先卸掉本地旧插件，再装上当前账号的新包。';
     els.forcePluginGateError.classList.remove('hidden');
   }
@@ -1866,7 +1889,7 @@ async function promptManualPluginInstall(reason) {
         if (await installVsixViaLocalBridge(port, link.vsixUrl)) {
           if (els.forcePluginGateStatus) {
             els.forcePluginGateStatus.textContent =
-              '插件已提交安装，Cursor 将重载。上报成功后本窗会自动关闭。';
+              '插件已提交安装，Grok Build 将重载。上报成功后本窗会自动关闭。';
           }
           startPluginGatePoll();
           return;
@@ -1883,13 +1906,13 @@ async function promptManualPluginInstall(reason) {
     const command = isMac ? link.macOneLiner : link.windowsOneLiner;
     if (els.forcePluginGateStatus) {
       els.forcePluginGateStatus.textContent =
-        '请复制安装命令，在本机终端执行。命令会替换本地插件，然后请重载 Cursor 窗口。';
+        '请复制安装命令，在本机终端执行。命令会替换本地插件，然后请重载 Grok Build 窗口。';
     }
     openInstallCommandDialog(
       command,
       isMac,
       '安装',
-      '请点击“复制命令”，在本机终端执行。命令会先卸掉本地旧插件再安装，完成后重载 Cursor 窗口。',
+      '请点击“复制命令”，在本机终端执行。命令会先卸掉本地旧插件再安装，完成后重载 Grok Build 窗口。',
     );
   } catch (e) {
     if (els.forcePluginGateError) {
@@ -1933,7 +1956,7 @@ async function runPluginGateEnsure() {
   pluginGateManualPrompted = false;
   els.forcePluginGateError?.classList.add('hidden');
   if (els.forcePluginGateStatus) {
-    els.forcePluginGateStatus.textContent = '正在拉起 Cursor / 更新插件…';
+    els.forcePluginGateStatus.textContent = '正在拉起 Grok Build / 更新插件…';
   }
   setBusy(els.btnForcePluginGate, true, '处理中…');
   try {
@@ -1957,7 +1980,7 @@ async function runPluginGateEnsure() {
         usedBridge = true;
         if (els.forcePluginGateStatus) {
           els.forcePluginGateStatus.textContent =
-            '插件已提交安装，Cursor 可能即将重载；随后将继续等待上报…';
+            '插件已提交安装，Grok Build 可能即将重载；随后将继续等待上报…';
         }
       }
       try {
@@ -1978,7 +2001,7 @@ async function runPluginGateEnsure() {
       );
       if (els.forcePluginGateStatus) {
         els.forcePluginGateStatus.textContent =
-          '已用协议拉起 Cursor。请确认切到 IDE 模式；更新/上报完成后本窗会自动关闭。';
+          '已用协议拉起 Grok Build。请确认切到 IDE 模式；更新/上报完成后本窗会自动关闭。';
       }
     }
     startPluginGatePoll();
@@ -2914,7 +2937,7 @@ function openInstallCommandDialog(command, isMac, action, hint) {
   }
   els.installCommandTitle.textContent = `${action} Reporter 插件`;
   els.installCommandHint.textContent =
-    hint || `未能直接连接已打开的 Cursor。请点击“复制命令”，再在本机${terminal}粘贴执行。`;
+    hint || `未能直接连接已打开的 Grok Build。请点击“复制命令”，再在本机${terminal}粘贴执行。`;
   els.installCommandText.value = command;
   if (!els.installCommandDialog.open) els.installCommandDialog.showModal();
   els.installCommandText.focus();
@@ -2968,7 +2991,7 @@ async function findLocalBridgePort() {
   return null;
 }
 
-/** 登录看板后从本机扩展读取当前 Cursor 账号，并匹配名册人员。 */
+/** 登录看板后从本机扩展读取当前 Grok Build 账号，并匹配名册人员。 */
 async function detectCurrentCursorAccount() {
   const port = await findLocalBridgePort();
   if (port == null) {
@@ -3006,13 +3029,13 @@ async function detectCurrentCursorAccount() {
       sessionStorage.setItem(shownKey, '1');
       if (info.available === false) {
         alert(
-          '未能识别当前 Cursor 账号。\n请确认已登录 Cursor，并更新到最新插件（看板可点「更新插件」）。',
+          '未能识别当前 Grok Build 账号。\n请确认已登录 Grok Build，并更新到最新插件（看板可点「更新插件」）。',
         );
         return;
       }
       const account = info.email || info.userId || '未识别';
       const person = member?.displayName || '名册中未匹配到人员';
-      alert(`当前 Cursor 账号：${account}\n对应人员：${person}`);
+      alert(`当前 Grok Build 账号：${account}\n对应人员：${person}`);
     }
   } catch {
     /* 旧版扩展尚无 current-account 接口，不阻塞看板 */
@@ -3085,7 +3108,7 @@ async function oneClickInstallExtension() {
     if (port != null && link.vsixUrl) {
       try {
         if (await installVsixViaLocalBridge(port, link.vsixUrl)) {
-          toast(`已为「${username}」${action}插件，Cursor 正在自动重载`);
+          toast(`已为「${username}」${action}插件，Grok Build 正在自动重载`);
           return;
         }
       } catch {
@@ -3102,7 +3125,7 @@ async function oneClickInstallExtension() {
       command,
       isMac,
       action,
-      '请点击“复制命令”，在本机终端执行。命令会先卸掉本地旧插件再安装，完成后重载 Cursor 窗口。',
+      '请点击“复制命令”，在本机终端执行。命令会先卸掉本地旧插件再安装，完成后重载 Grok Build 窗口。',
     );
   } catch (e) {
     toast(e.message || String(e));
@@ -3170,7 +3193,7 @@ async function restoreLastLocalAccount() {
   }
   if (
     !confirm(
-      `将拉起 Cursor IDE 并恢复本机账号「${label}」（${detail}）。\n请在 Cursor 弹窗中确认。继续？`,
+      `将拉起 Grok Build IDE 并恢复本机账号「${label}」（${detail}）。\n请在 Grok Build 弹窗中确认。继续？`,
     )
   ) {
     return;
@@ -3179,7 +3202,7 @@ async function restoreLastLocalAccount() {
   openCursorProtocol(
     'cursor://poiig.cursor-team-usage-reporter/switch?action=restore',
   );
-  toast('已拉起 Cursor IDE，请在弹窗中确认恢复。若无反应，请把 Reporter 更新到 0.2.26+', 8000);
+  toast('已拉起 Grok Build IDE，请在弹窗中确认恢复。若无反应，请把 Reporter 更新到 0.2.26+', 8000);
 }
 
 /**
@@ -3195,14 +3218,21 @@ async function switchMember(id, btn) {
     toast(`${label}：${blocked}`);
     return;
   }
+  const idleBlocked = idleTicketBlockReason(member);
+  if (idleBlocked) {
+    toast(`${accountToastTitle(member, settings.privacyMode)}：${idleBlocked}`);
+    return;
+  }
   const policyBlocked = switchBlockReason(member);
   if (
     !confirm(
-      `切换到「${label}」？\n剩余额度：${
+      `使用「${label}」？\n剩余额度：${
         remainingPercent(member)?.toFixed(1) ?? '未知'
       }% · 使用人：${Number(member?.activeUserCount || 0)}/${
         member?.maxUsers ?? '不限'
-      }${policyBlocked ? `\n注意：${policyBlocked}（管理员不受限，仍可切换）` : ''}`,
+      } · 可使用票据：${Number(member?.switchableIdle || 0)}/${
+        member?.switchableTotal ?? '—'
+      }${policyBlocked ? `\n注意：${policyBlocked}（管理员不受限，仍可使用）` : ''}`,
     )
   ) {
     return;
@@ -3215,7 +3245,7 @@ async function switchMember(id, btn) {
 
     const bridge = await notifyLocalBridge(ticketId);
     if (bridge.ok) {
-      toast(`已通知本机 Cursor（桥 :${bridge.port}）切换到「${label}」，请在弹窗中确认`);
+      toast(`已通知本机 Grok Build（桥 :${bridge.port}）切换到「${label}」，请在弹窗中确认`);
       void loadLogs();
       // 切换回报落盘后刷新席位；间隔覆盖确认+重启前的窗口
       for (const ms of [2500, 6000, 12000]) {
@@ -3227,7 +3257,7 @@ async function switchMember(id, btn) {
     // 回退：cursor:// UriHandler（经典 IDE 窗口通常可用；Agent/Glass 往往无效）
     if (data.uri) openCursorProtocol(data.uri);
     toast(
-      `未连上本机桥 :3781。已尝试 cursor://。可在 Cursor 命令面板执行「粘贴切换票据」并粘贴：${ticketId}`,
+      `未连上本机桥 :3781。已尝试 cursor://。可在 Grok Build 命令面板执行「粘贴切换票据」并粘贴：${ticketId}`,
       8000,
     );
     try {
@@ -3249,7 +3279,7 @@ async function switchMember(id, btn) {
 async function switchRecommendedMember() {
   const member = membersCache.find((m) => m.id === recommendedSwitchId);
   if (!member) {
-    toast('没有可切换的账号（需同步正常且仍有额度）');
+    toast('没有可使用的账号（需同步正常、仍有额度且有空闲票据）');
     return;
   }
   await switchMember(member.id, els.btnSwitchRecommended);
@@ -3259,6 +3289,19 @@ async function switchRecommendedMember() {
 let oauthPollTimer = null;
 /** 避免重复点「打开浏览器登录」叠多轮轮询。 */
 let oauthBusy = false;
+/** @type {Record<string, { normal?: number, expiring?: number }> | null} */
+let seatLimitsCache = null;
+
+function addAccountOauthHint() {
+  const catalog = formatSeatTicketCatalog(seatLimitsCache);
+  return catalog
+    ? `将打开一路 Grok Build 登录页，先录入控制台票据。${catalog}`
+    : '将打开一路 Grok Build 登录页，先录入控制台票据。入池后按套餐人数上限逐路添加可使用票据。';
+}
+
+function memberSeatAdviceText(member) {
+  return formatMemberSeatAdvice(member) || formatSeatTicketCatalog(seatLimitsCache);
+}
 
 function stopOauthPoll() {
   if (oauthPollTimer) {
@@ -3272,8 +3315,7 @@ function closeMemberDialog() {
   stopOauthPoll();
   if (els.dialog.open) els.dialog.close();
   if (els.oauthLoginHint) {
-    els.oauthLoginHint.textContent =
-      '将打开多路 Cursor 登录页（默认 3 路，其中 1 路留给控制台）。请在同一账号下挨个确认，看板会校验票据有效期后入池。';
+    els.oauthLoginHint.textContent = addAccountOauthHint();
   }
 }
 
@@ -3285,8 +3327,8 @@ function openMemberDialog(member = null) {
   if (els.skipExpiring) els.skipExpiring.checked = Boolean(member?.skipExpiring);
   if (els.oauthLoginHint) {
     els.oauthLoginHint.textContent = member
-      ? '将打开 Cursor 登录页，更新控制台这一路票据；会校验有效期。'
-      : '将打开多路 Cursor 登录页（默认 3 路，其中 1 路留给控制台）。请在同一账号下挨个确认，看板会校验票据有效期后入池。';
+      ? '将打开 Grok Build 登录页，更新控制台这一路票据；会校验有效期。'
+      : addAccountOauthHint();
   }
   els.btnSaveDisplayNameOnly?.classList.toggle('hidden', !member?.id);
   els.skipExpiringRow?.classList.toggle('hidden', !member?.id);
@@ -3339,6 +3381,7 @@ function showOauthResultDialog(polled) {
         <li><span class="k">邮箱</span><strong>${escapeHtml(email || '—')}</strong></li>
         ${plan ? `<li><span class="k">套餐</span><strong>${escapeHtml(plan)}</strong></li>` : ''}
       </ul>
+      <p class="hint" id="oauthResultAdvice">${escapeHtml(memberSeatAdviceText(member) || '用量已开始同步；可在列表刷新或打开详情查看。')}</p>
       <p class="hint">用量已开始同步；可在列表刷新或打开详情查看。</p>
     `;
   }
@@ -3359,10 +3402,10 @@ async function startOauthMemberLogin(quick = {}) {
   const btn = quick.btn || els.btnSaveMember;
   const memberId = quick.memberId || editing?.id;
   const displayName = quick.memberId ? '' : els.displayName.value.trim();
-  const purpose = quick.purpose || (memberId ? 'console' : 'batch');
+  const purpose = quick.purpose || 'console';
   setBusy(btn, true, '等待登录…');
   if (els.oauthLoginHint) {
-    els.oauthLoginHint.textContent = '正在打开浏览器，请在 Cursor 登录页完成登录…';
+    els.oauthLoginHint.textContent = '正在打开浏览器，请在 Grok Build 登录页完成登录…';
   }
   try {
     const body = { purpose };
@@ -3418,7 +3461,10 @@ async function startOauthMemberLogin(quick = {}) {
             }
           }
           if (els.oauthLoginHint) {
-            els.oauthLoginHint.textContent = `等待浏览器完成登录… ${doneIds.size}/${logins.length}`;
+            els.oauthLoginHint.textContent =
+              logins.length > 1
+                ? `等待浏览器完成登录… ${doneIds.size}/${logins.length}`
+                : '等待浏览器完成登录…';
           }
           if (doneIds.size >= logins.length) finish(resolve, lastDone);
         } catch (e) {
@@ -3433,16 +3479,24 @@ async function startOauthMemberLogin(quick = {}) {
     closeMemberDialog();
     if (purpose === 'seat' && memberId) {
       els.slotDialog?.close();
-      toast('已添加可切换票据');
+      toast('已添加可使用票据');
       await load();
       const added = membersCache.find((m) => m.id === memberId);
       if (added) openSlotDialog(added);
     } else {
       showOauthResultDialog(polled);
-      // 用量在服务端后台刷新；稍后多刷几次列表
-      void load();
+      // 用量在服务端后台刷新；稍后多刷几次列表，并补上套餐票据建议
+      const refreshAdvice = async () => {
+        await load();
+        const latest = membersCache.find((m) => m.id === oauthResultMemberId);
+        const hint = document.getElementById('oauthResultAdvice');
+        if (latest && hint && els.oauthResultDialog?.open) {
+          hint.textContent = memberSeatAdviceText(latest) || hint.textContent;
+        }
+      };
+      void refreshAdvice();
       for (const ms of [3000, 8000, 20000]) {
-        setTimeout(() => void load(), ms);
+        setTimeout(() => void refreshAdvice(), ms);
       }
     }
   } catch (e) {
@@ -3697,7 +3751,7 @@ async function openRulesDialog(member) {
   const account = accountIdentity(member, settings.privacyMode).title;
   rulesDialogState = { rules: [], account, memberId: member.id };
   els.rulesTitle.textContent = `用户规则 · ${account}`;
-  els.rulesBody.innerHTML = '<p class="muted">正在从 Cursor 拉取规则…</p>';
+  els.rulesBody.innerHTML = '<p class="muted">正在从 Grok Build 拉取规则…</p>';
   els.btnRulesDownload.disabled = true;
   els.rulesDialog.showModal();
   try {
@@ -3877,7 +3931,7 @@ els.btnNotifyTest?.addEventListener('click', async () => {
   try {
     const data = await api('/api/notify/test', { method: 'POST', body: '{}' });
     toast(
-      `已推送企微：${data.count || 0} 个可切换账号，${data.tokenCount || 0} 个账号需换票据`,
+      `已推送企微：${data.count || 0} 个可使用账号，${data.tokenCount || 0} 个账号需换票据`,
     );
   } catch (e) {
     toast(e.message || String(e));
@@ -3973,6 +4027,13 @@ els.list.addEventListener('click', async (event) => {
       return;
     }
 
+    if (action === 'add-seat') {
+      if (!member) return;
+      openSlotDialog(member);
+      showSlotAddConfirm(member);
+      return;
+    }
+
     if (action === 'switch') {
       await switchMember(id, btn);
       return;
@@ -4029,7 +4090,7 @@ els.list.addEventListener('click', async (event) => {
       const who = seat?.label || hostname;
       if (
         !confirm(
-          `确定从该账号移出使用人「${who}」？\n仅改看板席位，不会回收 Cursor 登录或插件授权。`,
+          `确定从该账号移出使用人「${who}」？\n仅改看板席位，不会回收 Grok Build 登录或插件授权。`,
         )
       ) {
         return;
@@ -4049,7 +4110,7 @@ els.list.addEventListener('click', async (event) => {
 
     if (action === 'delete') {
       if (!isAdmin()) return toast('需要管理员权限');
-      if (!confirm('确定删除该账号？不会影响其 Cursor 订阅。')) return;
+      if (!confirm('确定删除该账号？不会影响其 Grok Build 订阅。')) return;
       setBusy(btn, true, '删除中…');
       try {
         await api(`/api/members/${id}`, { method: 'DELETE' });

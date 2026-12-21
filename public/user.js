@@ -216,7 +216,7 @@ document.getElementById('personRoot')?.addEventListener('click', async (event) =
     const memberId = String(btn.dataset.memberId || '').trim();
     const hostname = String(btn.dataset.hostname || '').trim();
     if (!memberId || !hostname) return;
-    if (!confirm(`确定从该账号移出主机「${hostname}」的席位？\n仅改看板记录，不会回收 Cursor 登录。`)) {
+    if (!confirm(`确定从该账号移出主机「${hostname}」的席位？\n仅改看板记录，不会回收 Grok Build 登录。`)) {
       return;
     }
     btn.disabled = true;
@@ -240,7 +240,7 @@ document.getElementById('personRoot')?.addEventListener('click', async (event) =
     if (!memberId) return;
     if (
       !confirm(
-        `确定从号池删除账号「${memberName}」？\n只删看板号池与席位，不影响 Cursor 本机登录与订阅。`,
+        `确定从号池删除账号「${memberName}」？\n只删看板号池与席位，不影响 Grok Build 本机登录与订阅。`,
       )
     ) {
       return;

@@ -89,6 +89,7 @@ function rowToMember(row) {
     userId: row.user_id,
     email: row.email ?? undefined,
     hostname: row.hostname ?? null,
+    addedBy: row.added_by ? String(row.added_by) : null,
     source: normalizeMemberSource(row.source),
     skipExpiring: Boolean(row.skip_expiring),
     tokenExpiresAt: row.token_expires_at
@@ -125,6 +126,7 @@ export function toPublicMember(m) {
     userId: m.userId,
     email: m.email ?? m.lastSnapshot?.email,
     hostname: m.hostname ?? null,
+    addedBy: m.addedBy ?? null,
     source: normalizeMemberSource(m.source),
     skipExpiring: Boolean(m.skipExpiring),
     tokenHint: maskToken(m.cookieValue),
@@ -199,7 +201,8 @@ export async function init() {
       ADD COLUMN IF NOT EXISTS prev_email TEXT,
       ADD COLUMN IF NOT EXISTS skip_expiring BOOLEAN NOT NULL DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS refresh_token TEXT,
-      ADD COLUMN IF NOT EXISTS prev_refresh_token TEXT
+      ADD COLUMN IF NOT EXISTS prev_refresh_token TEXT,
+      ADD COLUMN IF NOT EXISTS added_by TEXT
   `);
   await db().query(`
     CREATE TABLE IF NOT EXISTS usage_events (
@@ -528,7 +531,7 @@ export async function listMembers() {
 }
 
 /**
- * @param {{ displayName: string, sessionToken: string, hostname?: string, refreshToken?: string | null }} input
+ * @param {{ displayName: string, sessionToken: string, hostname?: string, refreshToken?: string | null, addedBy?: string | null }} input
  */
 export async function addMember(input) {
   const displayName = String(input.displayName || '').trim();
@@ -542,11 +545,12 @@ export async function addMember(input) {
   const now = new Date().toISOString();
   const id = randomUUID();
   const hostname = input.hostname ? String(input.hostname).trim() : null;
+  const addedBy = input.addedBy ? String(input.addedBy).trim() : null;
   await db().query(
     `INSERT INTO members
       (id, display_name, cookie_value, refresh_token, user_id, hostname, source, token_expires_at,
-       created_at, updated_at, last_snapshot, last_error, last_synced_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,NULL,NULL,NULL)`,
+       created_at, updated_at, last_snapshot, last_error, last_synced_at, added_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,NULL,NULL,NULL,$10)`,
     [
       id,
       displayName,
@@ -557,6 +561,7 @@ export async function addMember(input) {
       MEMBER_SOURCE_MANUAL,
       tokenExpiresAtFromCookie(session.cookieValue),
       now,
+      addedBy,
     ],
   );
   const member = await getMemberInternal(id);
@@ -636,6 +641,17 @@ export async function updateMember(id, patch) {
   }
   const next = await getMemberInternal(id);
   return toPublicMember(/** @type {Member} */ (next));
+}
+
+/** 只补空的录入人，已有值不改。 */
+export async function fillMemberAddedBy(id, addedBy) {
+  const name = String(addedBy || '').trim();
+  if (!name) return false;
+  const res = await db().query(
+    `UPDATE members SET added_by = $1 WHERE id = $2 AND (added_by IS NULL OR added_by = '')`,
+    [name, id],
+  );
+  return Boolean(res.rowCount);
 }
 
 /** @param {string} id */
