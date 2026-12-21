@@ -62,12 +62,16 @@ import {
   formatSpendPart,
   formatSeatTicketCatalog,
   formatMemberSeatAdvice,
+  todayUsagePercent as todayUsagePercentClient,
+  deltaVsYesterday as deltaVsYesterdayClient,
+  yesterdayDayKey as yesterdayDayKeyClient,
 } from '../public/shared.js';
 import {
   archiveYesterdayPercents,
   dailyPercentDeltas,
   deltaVsYesterday,
   recordSyncPercents,
+  todayUsagePercent,
   yesterdayDayKey,
   fieldForProgressLabel,
 } from '../src/usage-percent-history.js';
@@ -2693,6 +2697,26 @@ test('额度日历史：同步写入今天、凌晨归档昨天、日差与对�
   ]);
   assert.equal(fieldForProgressLabel('Grok Build Models'), 'auto');
   assert.equal(fieldForProgressLabel('Cursor Models'), 'auto');
+
+  // 新开账号没有昨日收盘：对比基线按 0，今日用量就是当前累计
+  const freshHist = [{ date: '2026-10-12', total: 3.4, auto: 0, api: 0 }];
+  assert.equal(todayUsagePercent(freshHist, 'total', 3.4, now), 3.4);
+  assert.equal(deltaVsYesterday(freshHist, 'total', 3.4, now), 3.4);
+  assert.equal(todayUsagePercent([], 'total', 3.4, now), 3.4);
+  // 老账号缺昨日但更早有归档：不能把周期累计当成今日
+  assert.equal(todayUsagePercent([{ date: '2026-10-10', total: 20 }], 'total', 29.9, now), null);
+
+  const todayKey = (() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  })();
+  const clientFresh = [{ date: todayKey, total: 3.4 }];
+  assert.equal(todayUsagePercentClient(clientFresh, 'total', 3.4), 3.4);
+  assert.equal(deltaVsYesterdayClient(clientFresh, 'total', 3.4), 3.4);
+  assert.equal(
+    todayUsagePercentClient([{ date: yesterdayDayKeyClient(), total: 20 }], 'total', 29.9),
+    9.9,
+  );
 });
 
 test('usage events 增量窗口与过期判断', () => {
@@ -3625,6 +3649,89 @@ test('上个周期分群：Pro / Pro+ / XAI；用量价值与按量花费拆分'
   assert.equal(report.cohorts.pro.totals.billedDollars, 0);
   assert.equal(report.cohorts.pro_plus.totals.dollars, 1.7);
   assert.equal(report.cohorts.pro_plus.totals.billedDollars, 0.5);
+});
+
+test('订阅报表：快照价签、公开标价、周期均用量与每美元 Tokens', async () => {
+  const {
+    parsePlanPriceUsd,
+    monthlyUsdForMember,
+    buildSubscriptionReport,
+  } = await import('../src/subscription-report.js');
+
+  assert.equal(parsePlanPriceUsd('$20/mo'), 20);
+  assert.equal(parsePlanPriceUsd('Free'), 0);
+  assert.equal(parsePlanPriceUsd('$300/yr'), 25);
+  assert.equal(monthlyUsdForMember({ lastSnapshot: { plan: { price: '$60/mo' } } }), 60);
+  assert.equal(
+    monthlyUsdForMember({ planName: 'Premium', membershipType: 'premium', lastSnapshot: { plan: {} } }),
+    30,
+  );
+
+  const report = buildSubscriptionReport(
+    [
+      {
+        id: 'pro1',
+        planName: 'Pro',
+        membershipType: 'pro',
+        lastSnapshot: {
+          plan: { planName: 'Pro', price: '$20/mo', includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_MONTHLY' },
+          window: { startIso: '2026-12-01T00:00:00.000Z', endIso: '2027-01-01T00:00:00.000Z' },
+        },
+        activeUsers: [{ username: 'alice', label: '爱丽丝' }],
+      },
+      {
+        id: 'prem1',
+        planName: 'Premium',
+        membershipType: 'premium',
+        lastSnapshot: {
+          plan: { planName: 'Premium', membershipType: 'premium', includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY' },
+          window: { startIso: '2026-12-15T00:00:00.000Z', endIso: '2026-12-22T00:00:00.000Z' },
+        },
+        activeUsers: [{ username: 'alice', label: '爱丽丝' }, { username: 'bob', label: '鲍勃' }],
+      },
+      {
+        id: 'free1',
+        planName: 'Free',
+        membershipType: 'free',
+        lastSnapshot: { plan: { planName: 'Free', price: 'Free' } },
+        activeUsers: [{ username: 'carol', label: '卡萝' }],
+      },
+    ],
+    {
+      pro1: [
+        {
+          status: 'closed',
+          cycleKind: 'monthly',
+          totalPct: 100,
+          totals: { totalTokens: 800_000_000, requests: 1000, dollars: 480 },
+        },
+      ],
+      prem1: [
+        {
+          status: 'closed',
+          cycleKind: 'weekly',
+          totalPct: 100,
+          totals: { totalTokens: 350_000_000, requests: 3500, dollars: 0 },
+        },
+        {
+          status: 'closed',
+          cycleKind: 'monthly',
+          totalPct: 0,
+          totals: { totalTokens: 999, requests: 1, dollars: 0 },
+        },
+      ],
+    },
+  );
+
+  assert.equal(report.activeUserCount, 2);
+  assert.equal(report.monthSubscriptionUsd, 50);
+  const pro = report.plans.find((p) => p.plan === 'Pro');
+  const prem = report.plans.find((p) => p.plan === 'Premium');
+  assert.equal(pro.avgCycleTokens, 800_000_000);
+  assert.equal(pro.tokensPerUsd, Math.round(800_000_000 / 20));
+  assert.equal(prem.avgCycleTokens, 350_000_000);
+  assert.ok(prem.monthlyTokens > prem.avgCycleTokens);
+  assert.equal(report.plans.some((p) => p.plan === 'Free'), false);
 });
 
 test('上个账单周期：拉全后落库，同周期再进不请求 Cursor；刚结束不落库', async () => {

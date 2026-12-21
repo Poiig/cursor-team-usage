@@ -158,6 +158,8 @@ const els = {
   chartAccountUsageWeekly: document.getElementById('chartAccountUsageWeekly'),
   chartSwitchByUser: document.getElementById('chartSwitchByUser'),
   reportKpis: document.getElementById('reportKpis'),
+  subscriptionReportNote: document.getElementById('subscriptionReportNote'),
+  subscriptionReportTable: document.getElementById('subscriptionReportTable'),
   chartTeamTokens: document.getElementById('chartTeamTokens'),
   chartTeamSpend: document.getElementById('chartTeamSpend'),
   chartTeamRequests: document.getElementById('chartTeamRequests'),
@@ -2328,10 +2330,11 @@ async function loadLogs() {
 async function loadReports() {
   if (!isAdmin()) return;
   try {
-    const [mem, data, switchData] = await Promise.all([
+    const [mem, data, switchData, subReport] = await Promise.all([
       api('/api/members'),
       api('/api/reports/switches?limit=500'),
       api('/api/switch-logs?limit=500'),
+      api('/api/reports/subscriptions'),
     ]);
     membersCache = mem.members || [];
     // 概览报表不计 Free（列表缓存仍保留完整名单，供其它页用）
@@ -2543,8 +2546,11 @@ async function loadReports() {
         <article class="stat"><p class="label">平均剩余用量</p><p class="value">${avgLeft == null ? '—' : `${avgLeft.toFixed(1)}%`}</p><p class="note">剩余 &lt;20% 的账号 ${lowCount} 个</p></article>
         <article class="stat"><p class="label">预计期末超额</p><p class="value ${overCount ? 'danger' : ''}">${overCount}</p><p class="note">按工作日节奏推算</p></article>
         <article class="stat"><p class="label">近 14 日切换</p><p class="value">${switch14}</p><p class="note">日均 ${(switch14 / 14).toFixed(1)} 次</p></article>
+        <article class="stat"><p class="label">活跃使用人</p><p class="value">${Number(subReport?.activeUserCount) || 0}</p><p class="note">${escapeHtml((subReport?.activeUsers || []).slice(0, 6).join('、') || '当前席位无人')}</p></article>
+        <article class="stat"><p class="label">当月订阅费用</p><p class="value">${escapeHtml(money(subReport?.monthSubscriptionUsd, 0))}</p><p class="note">付费账号 ${subReport?.pricedAccounts || 0} 个 · 美元</p></article>
       `;
     }
+    renderSubscriptionReport(subReport);
 
     // 按人切换量
     const byUser = operators
@@ -2558,6 +2564,61 @@ async function loadReports() {
   } catch (e) {
     toast(e.message || String(e));
   }
+}
+
+/**
+ * 画出各订阅档的周期均用量和每美元 Tokens。
+ * @param {any} report
+ */
+function renderSubscriptionReport(report) {
+  const table = els.subscriptionReportTable;
+  if (!table) return;
+  const plans = Array.isArray(report?.plans) ? report.plans : [];
+  if (els.subscriptionReportNote) {
+    const best = report?.bestPlan ? `当前每美元 Tokens 最高的是 ${report.bestPlan}。` : '';
+    els.subscriptionReportNote.textContent =
+      `活跃使用人按当前席位去重。月费优先用账号快照价签，缺省用公开标价（美元、不含税）。周订用量按 52/12 折合到月，再比每美元 Tokens。${best}`;
+  }
+  if (!plans.length) {
+    table.innerHTML = '<p class="muted">暂无付费订阅</p>';
+    return;
+  }
+  const dash = (v, fmt) => (v == null || !Number.isFinite(Number(v)) ? '—' : fmt(Number(v)));
+  table.innerHTML = `<table class="rank-table">
+    <thead>
+      <tr>
+        <th>订阅</th>
+        <th class="num">账号</th>
+        <th class="num">月费</th>
+        <th>周期</th>
+        <th class="num">均周期 Tokens</th>
+        <th class="num">均周期请求</th>
+        <th class="num">均收尾%</th>
+        <th class="num">折合月 Tokens</th>
+        <th class="num">每美元 Tokens</th>
+        <th class="num">活跃使用人</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${plans
+        .map((p) => {
+          const cycle = p.cycleKind === 'weekly' ? '周' : '月';
+          return `<tr>
+            <td>${escapeHtml(p.plan || '—')}</td>
+            <td class="num">${p.accountCount || 0}</td>
+            <td class="num">${escapeHtml(dash(p.monthlyUsd, (n) => money(n, 0)))}</td>
+            <td>${cycle}</td>
+            <td class="num">${escapeHtml(dash(p.avgCycleTokens, (n) => formatTokens(n)))}</td>
+            <td class="num">${escapeHtml(dash(p.avgCycleRequests, (n) => String(Math.round(n))))}</td>
+            <td class="num">${escapeHtml(dash(p.avgClosePct, (n) => `${n.toFixed(1)}%`))}</td>
+            <td class="num">${escapeHtml(dash(p.monthlyTokens, (n) => formatTokens(n)))}</td>
+            <td class="num">${escapeHtml(dash(p.tokensPerUsd, (n) => formatTokens(n)))}</td>
+            <td class="num">${p.activeUserCount || 0}</td>
+          </tr>`;
+        })
+        .join('')}
+    </tbody>
+  </table>`;
 }
 
 /** 上个周期报表页专用加载。 */

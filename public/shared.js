@@ -210,6 +210,22 @@ export function percentDayDelta(current, previous) {
 }
 
 /**
+ * 昨日收盘累计%；没有昨日快照且历史也没有更早日期时按 0（新开账号首日）。
+ * 老账号缺昨日归档时返回 null，避免把整周期累计当成今日用量。
+ * @param {Array<{ date: string, total?: number | null, auto?: number | null, api?: number | null }> | null | undefined} history
+ * @param {'total' | 'auto' | 'api'} field
+ * @returns {number | null}
+ */
+function yesterdayCloseOrZero(history, field) {
+  const y = (history || []).find((r) => r && r.date === yesterdayDayKey());
+  const prev = y?.[field];
+  if (prev != null && Number.isFinite(Number(prev))) return Number(prev);
+  const yKey = yesterdayDayKey();
+  const hasEarlier = (history || []).some((r) => r?.date && r.date <= yKey);
+  return hasEarlier ? null : 0;
+}
+
+/**
  * 当前累计% 相对昨日收盘的差值（今日用量）。换周期回落不展示。
  * @param {Array<{ date: string, total?: number | null, auto?: number | null, api?: number | null }> | null | undefined} history
  * @param {'total' | 'auto' | 'api'} field
@@ -218,26 +234,24 @@ export function percentDayDelta(current, previous) {
  */
 export function deltaVsYesterday(history, field, current) {
   if (current == null || !Number.isFinite(Number(current))) return null;
-  const y = (history || []).find((r) => r && r.date === yesterdayDayKey());
-  const prev = y?.[field];
-  if (prev == null || !Number.isFinite(Number(prev))) return null;
-  const raw = Math.round((Number(current) - Number(prev)) * 10) / 10;
+  const prev = yesterdayCloseOrZero(history, field);
+  if (prev == null) return null;
+  const raw = Math.round((Number(current) - prev) * 10) / 10;
   if (raw < 0) return null;
   return raw;
 }
 
 /**
- * 排行用的今日用量%（换周期回落时取当前累计）。
+ * 排行用的今日用量%（换周期回落或新开首日时取当前累计）。
  * @param {Array<{ date: string, total?: number | null, auto?: number | null, api?: number | null }> | null | undefined} history
  * @param {'total' | 'auto' | 'api'} field
  * @param {number | null | undefined} current
  */
 export function todayUsagePercent(history, field, current) {
   if (current == null || !Number.isFinite(Number(current))) return null;
-  const y = (history || []).find((r) => r && r.date === yesterdayDayKey());
-  const prev = y?.[field];
-  if (prev == null || !Number.isFinite(Number(prev))) return null;
-  return percentDayDelta(Number(current), Number(prev));
+  const prev = yesterdayCloseOrZero(history, field);
+  if (prev == null) return null;
+  return percentDayDelta(Number(current), prev);
 }
 
 /**

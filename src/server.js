@@ -51,6 +51,7 @@ import {
   refreshPrevCycleSummaryFromLocal,
 } from './usage-events-sync.js';
 import { buildPreviousCycleReport } from './prev-cycle-report.js';
+import { buildSubscriptionReport } from './subscription-report.js';
 import { isFreePlan } from '../public/shared.js';
 import { reportedUserId, sessionFromCookie, tokenExpiresAtIso } from './auth.js';
 import {
@@ -1655,6 +1656,26 @@ const server = http.createServer(async (req, res) => {
       const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
       const logs = await listAppLogs(limit, ['插件升级']);
       return sendJson(res, 200, { logs });
+    }
+
+    if (method === 'GET' && pathname === '/api/reports/subscriptions') {
+      await assertAdmin(req);
+      const members = applyPresenceDisplayNames(
+        await enrichMembersWithPresence(await getAllMembersInternal()),
+        new Map(
+          (await listPublicUsers())
+            .filter((user) => user.alias)
+            .map((user) => [user.username.toLowerCase(), user.alias]),
+        ),
+      );
+      /** @type {Record<string, any[]>} */
+      const cyclesByMemberId = {};
+      await Promise.all(
+        members.map(async (m) => {
+          cyclesByMemberId[m.id] = await listBillingCycles(m.id, { limit: 24 });
+        }),
+      );
+      return sendJson(res, 200, buildSubscriptionReport(members, cyclesByMemberId));
     }
 
     if (method === 'GET' && pathname === '/api/reports/previous-cycle') {
