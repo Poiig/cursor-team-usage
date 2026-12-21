@@ -1693,7 +1693,8 @@ export function billingItemToEvent(item) {
  * @param {{ pageSize?: number, maxPages?: number }} [opts]
  */
 export async function fetchV2BillingItems(session, startIso, endIso, opts = {}) {
-  const pageSize = Math.min(100, Math.max(1, Number(opts.pageSize) || 100));
+  // 官方上限 500；加大页长减少翻页次数，降低 429。
+  const pageSize = Math.min(500, Math.max(1, Number(opts.pageSize) || 500));
   const maxPages = Math.min(MAX_PAGES, Math.max(1, Number(opts.maxPages) || MAX_PAGES));
   /** @type {ReturnType<typeof billingItemToEvent>[]} */
   const events = [];
@@ -1926,25 +1927,28 @@ export function mergeUsageEventsById(...lists) {
 export async function fetchUsageEventsMerged(session, startMs, endMs) {
   const startIso = new Date(startMs).toISOString();
   const endIso = new Date(Math.max(endMs, startMs)).toISOString();
+  // 串行拉两路，避免和刷新其它接口叠成突发请求。
+  /** @type {any[]} */
+  let legacy = [];
+  /** @type {any[]} */
+  let billing = [];
   /** @type {Error | null} */
   let legacyErr = null;
   /** @type {Error | null} */
   let billingErr = null;
-  const [legacy, billing] = await Promise.all([
-    fetchDashboardUsage(session, startMs, endMs).catch((e) => {
-      legacyErr = e instanceof Error ? e : new Error(String(e));
-      return [];
-    }),
-    fetchV2BillingItems(session, startIso, endIso, { maxPages: MAX_PAGES }).catch((e) => {
-      billingErr = e instanceof Error ? e : new Error(String(e));
-      return [];
-    }),
-  ]);
-  const merged = mergeUsageEventsById(legacy, billing);
-  if (!merged.length && (legacyErr || billingErr)) {
-    throw legacyErr || billingErr;
+  try {
+    legacy = await fetchDashboardUsage(session, startMs, endMs);
+  } catch (e) {
+    legacyErr = e instanceof Error ? e : new Error(String(e));
   }
-  return merged;
+  try {
+    billing = await fetchV2BillingItems(session, startIso, endIso, { maxPages: MAX_PAGES });
+  } catch (e) {
+    billingErr = e instanceof Error ? e : new Error(String(e));
+  }
+  // 任一路失败都不落半套，否则 watermark 前移后漏掉的事件补不回来。
+  if (legacyErr || billingErr) throw legacyErr || billingErr;
+  return mergeUsageEventsById(legacy, billing);
 }
 
 /**

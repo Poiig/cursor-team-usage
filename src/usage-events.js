@@ -7,6 +7,12 @@ export const USAGE_EVENTS_RETENTION_DAYS = 90;
 export const USAGE_EVENTS_OVERLAP_MS = 2 * 60 * 60 * 1000;
 /** 详情页判定本地缓存过期、需再 sync 的阈值。 */
 export const USAGE_EVENTS_STALE_MS = 30 * 60 * 1000;
+/** 刚同步过就不再打 Cursor，避免详情页/上报叠在刷新后面撞 429。 */
+export const USAGE_EVENTS_MIN_SYNC_MS = 60 * 1000;
+/** 补拉间隔：覆盖迟到、时间戳偏旧的事件，避免报表漏数。 */
+export const USAGE_EVENTS_CATCHUP_MS = 24 * 60 * 60 * 1000;
+/** 补拉窗口天数，对齐报表常用的近 30 日。 */
+export const USAGE_EVENTS_CATCHUP_DAYS = 30;
 
 /**
  * 事件时间戳统一成毫秒。
@@ -42,13 +48,21 @@ export function usageEventsRangeStartMs(days, nowMs = Date.now()) {
 
 /**
  * 增量拉取窗口：无库数据拉近 90 天；有则从 watermark 回拨 overlap。
+ * catchup 时拉近 30 日，补迟到事件。
  * @param {number | null | undefined} watermarkMs
  * @param {number} [nowMs]
+ * @param {{ catchup?: boolean }} [opts]
  * @returns {{ startMs: number, endMs: number }}
  */
-export function computeUsageEventsSyncWindow(watermarkMs, nowMs = Date.now()) {
+export function computeUsageEventsSyncWindow(watermarkMs, nowMs = Date.now(), opts = {}) {
   const endMs = nowMs;
   const fullStart = nowMs - USAGE_EVENTS_RETENTION_DAYS * 86400000;
+  if (opts.catchup) {
+    return {
+      startMs: Math.max(fullStart, nowMs - USAGE_EVENTS_CATCHUP_DAYS * 86400000),
+      endMs,
+    };
+  }
   if (watermarkMs == null || !Number.isFinite(watermarkMs) || watermarkMs <= 0) {
     return { startMs: fullStart, endMs };
   }
@@ -69,6 +83,29 @@ export function usageEventsNeedSync(meta, nowMs = Date.now()) {
   const t = Date.parse(meta.syncedAt);
   if (!Number.isFinite(t)) return true;
   return nowMs - t >= USAGE_EVENTS_STALE_MS;
+}
+
+/**
+ * 距上次成功落库是否仍在最短间隔内。
+ * @param {{ count?: number, syncedAt?: string | null }} meta
+ * @param {number} [nowMs]
+ */
+export function usageEventsRecentlySynced(meta, nowMs = Date.now()) {
+  if (!meta?.count || !meta.syncedAt) return false;
+  const t = Date.parse(meta.syncedAt);
+  return Number.isFinite(t) && nowMs - t < USAGE_EVENTS_MIN_SYNC_MS;
+}
+
+/**
+ * 是否该做 30 日补拉。库空时走 90 日全量，不必再标补拉。
+ * @param {{ count?: number, catchupAt?: string | null }} meta
+ * @param {number} [nowMs]
+ */
+export function usageEventsNeedCatchup(meta, nowMs = Date.now()) {
+  if (!meta?.count) return false;
+  const t = Date.parse(meta.catchupAt || '');
+  if (!Number.isFinite(t)) return true;
+  return nowMs - t >= USAGE_EVENTS_CATCHUP_MS;
 }
 
 /**

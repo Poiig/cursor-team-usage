@@ -200,6 +200,7 @@ export async function init() {
       ADD COLUMN IF NOT EXISTS hard_limit DOUBLE PRECISION,
       ADD COLUMN IF NOT EXISTS usage_percent_history JSONB,
       ADD COLUMN IF NOT EXISTS events_synced_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS events_catchup_at TIMESTAMPTZ,
       ADD COLUMN IF NOT EXISTS prev_cycle_summary JSONB,
       ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'report',
       ADD COLUMN IF NOT EXISTS prev_cookie_value TEXT,
@@ -787,14 +788,28 @@ export async function getUsageEventsMeta(memberId) {
     [memberId],
   );
   const { rows: memberRows } = await db().query(
-    'SELECT events_synced_at FROM members WHERE id = $1',
+    'SELECT events_synced_at, events_catchup_at FROM members WHERE id = $1',
     [memberId],
   );
   const synced = memberRows[0]?.events_synced_at;
+  const catchup = memberRows[0]?.events_catchup_at;
   return {
     count: Number(countRows[0]?.c) || 0,
     syncedAt: synced ? new Date(synced).toISOString() : null,
+    catchupAt: catchup ? new Date(catchup).toISOString() : null,
   };
+}
+
+/**
+ * 记下 30 日补拉完成时间，避免每次刷新都重扫。
+ * @param {string} memberId
+ */
+export async function markUsageEventsCatchup(memberId) {
+  if (!memberId) return;
+  await db().query('UPDATE members SET events_catchup_at = $1 WHERE id = $2', [
+    new Date().toISOString(),
+    memberId,
+  ]);
 }
 
 /**

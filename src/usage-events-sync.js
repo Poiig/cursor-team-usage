@@ -13,6 +13,7 @@ import {
   getUsageEventsMeta,
   getUsageEventsWatermark,
   listUsageEventsInRange,
+  markUsageEventsCatchup,
   setPrevCycleSummary,
   summarizeUsageEventsInRange,
   toPublicMember,
@@ -30,44 +31,91 @@ import {
   computeUsageEventsSyncWindow,
   localDayStartMs,
   spendPeriodsFromDayRows,
+  usageEventsNeedCatchup,
   usageEventsNeedSync,
+  usageEventsRecentlySynced,
 } from './usage-events.js';
+
+/** @type {Map<string, Promise<any>>} */
+const usageEventsSyncInflight = new Map();
+
+/**
+ * 决定本次拉事件的时间窗：日常增量，满一天则 30 日补拉。
+ * @param {string} memberId
+ * @param {number} [nowMs]
+ */
+export async function resolveUsageEventsFetchWindow(memberId, nowMs = Date.now()) {
+  const meta = await getUsageEventsMeta(memberId);
+  const watermark = await getUsageEventsWatermark(memberId);
+  const catchup = usageEventsNeedCatchup(meta, nowMs);
+  return {
+    catchup,
+    watermark,
+    meta,
+    ...computeUsageEventsSyncWindow(watermark, nowMs, { catchup }),
+  };
+}
 
 /**
  * 按 watermark 增量拉取并落库（legacy + v2 billing 合并，避免漏事件）。
  * @param {string} memberId
  * @param {string} cookieValue
- * @param {{ nowMs?: number }} [opts]
+ * @param {{ nowMs?: number, catchup?: boolean }} [opts]
  */
 export async function syncMemberUsageEvents(memberId, cookieValue, opts = {}) {
   const session = sessionFromCookie(cookieValue);
   if (!session) throw new Error('会话 Token 格式无效');
-  const watermark = await getUsageEventsWatermark(memberId);
-  const { startMs, endMs } = computeUsageEventsSyncWindow(watermark, opts.nowMs);
+  const nowMs = opts.nowMs ?? Date.now();
+  const window = await resolveUsageEventsFetchWindow(memberId, nowMs);
+  const catchup = Boolean((opts.catchup || window.catchup) && window.watermark);
+  const { startMs, endMs } = catchup
+    ? computeUsageEventsSyncWindow(window.watermark, nowMs, { catchup: true })
+    : window;
   const events = await fetchUsageEventsMerged(session, startMs, endMs);
   const result = await upsertUsageEvents(memberId, events);
+  if (catchup || !window.watermark) await markUsageEventsCatchup(memberId);
   return {
     upserted: result.upserted,
     fetched: events.length,
     startMs,
     endMs,
-    watermark,
+    watermark: window.watermark,
+    catchup,
   };
 }
 
 /**
- * 库空或超过 stale 阈值时才 sync；force=true 跳过判断。
+ * 库空、过期或该补拉时才 sync。刚同步过则跳过，避免连打 Cursor。
  * @param {string} memberId
  * @param {string} cookieValue
  * @param {{ force?: boolean, nowMs?: number }} [opts]
  */
 export async function ensureMemberUsageEventsSynced(memberId, cookieValue, opts = {}) {
-  const meta = await getUsageEventsMeta(memberId);
-  if (!opts.force && !usageEventsNeedSync(meta, opts.nowMs)) {
-    return { skipped: true, meta };
+  const pending = usageEventsSyncInflight.get(memberId);
+  if (pending) return pending;
+  const run = (async () => {
+    const meta = await getUsageEventsMeta(memberId);
+    const nowMs = opts.nowMs ?? Date.now();
+    const needCatchup = usageEventsNeedCatchup(meta, nowMs);
+    // 60 秒内刚落过库：详情页强制同步也直接读本地，避免和刷新叠请求。
+    if (meta.count && usageEventsRecentlySynced(meta, nowMs) && !needCatchup) {
+      return { skipped: true, meta };
+    }
+    if (!opts.force && !usageEventsNeedSync(meta, nowMs) && !needCatchup) {
+      return { skipped: true, meta };
+    }
+    const sync = await syncMemberUsageEvents(memberId, cookieValue, {
+      nowMs,
+      catchup: needCatchup,
+    });
+    return { skipped: false, meta, ...sync };
+  })();
+  usageEventsSyncInflight.set(memberId, run);
+  try {
+    return await run;
+  } finally {
+    usageEventsSyncInflight.delete(memberId);
   }
-  const sync = await syncMemberUsageEvents(memberId, cookieValue, opts);
-  return { skipped: false, meta, ...sync };
 }
 
 /** 周期刚结束时 Cursor 可能还在补写最后几笔事件，过了这段时间才把汇总当终值落库。 */

@@ -344,10 +344,13 @@ export async function getUsageEventsWatermark() {
   return null;
 }
 
-/** @returns {Promise<{ count: number, syncedAt: string | null }>} */
+/** @returns {Promise<{ count: number, syncedAt: string | null, catchupAt: string | null }>} */
 export async function getUsageEventsMeta() {
-  return { count: 0, syncedAt: null };
+  return { count: 0, syncedAt: null, catchupAt: null };
 }
+
+/** 文件存储不落用量事件。 */
+export async function markUsageEventsCatchup() {}
 
 /**
  * @param {string} _memberId

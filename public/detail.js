@@ -789,7 +789,7 @@ if (!memberId) {
 } else {
   setupEventsInfiniteScroll();
   loadMember()
-    .then(() => {
+    .then(async () => {
       // 周订阅「今天」常无 Cursor 事件；默认拉近 30 天才有明细
       const weekly =
         member?.lastSnapshot?.plan?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY' ||
@@ -798,7 +798,12 @@ if (!memberId) {
         els.eventsDays.value = '30';
       }
       void applyCycleRangeView();
-      return loadEvents({ reset: true, forceSync: true });
+      await loadEvents({ reset: true });
+      const syncedMs = Date.parse(eventsSyncedAt || '');
+      // 本地已有近 30 分钟内的落库结果时不再打 Cursor，打开详情先出表。
+      if (!Number.isFinite(syncedMs) || Date.now() - syncedMs >= 30 * 60 * 1000) {
+        await loadEvents({ reset: true, forceSync: true });
+      }
     })
     .catch((e) => toast(e.message || String(e)));
 }

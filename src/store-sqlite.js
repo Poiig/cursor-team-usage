@@ -255,6 +255,7 @@ function ensureMemberColumns() {
     ['hard_limit', 'REAL'],
     ['usage_percent_history', 'TEXT'],
     ['events_synced_at', 'TEXT'],
+    ['events_catchup_at', 'TEXT'],
     ['prev_cycle_summary', 'TEXT'],
     // 缺省 report：旧行继续允许插件续 Token，避免误锁
     ['source', "TEXT NOT NULL DEFAULT 'report'"],
@@ -1032,11 +1033,27 @@ export async function getUsageEventsMeta(memberId) {
   const countRow = getOne('SELECT COUNT(*) AS c FROM usage_events WHERE member_id = ?', [
     memberId,
   ]);
-  const member = getOne('SELECT events_synced_at FROM members WHERE id = ?', [memberId]);
+  const member = getOne('SELECT events_synced_at, events_catchup_at FROM members WHERE id = ?', [
+    memberId,
+  ]);
   return {
     count: Number(countRow?.c) || 0,
     syncedAt: member?.events_synced_at ?? null,
+    catchupAt: member?.events_catchup_at ?? null,
   };
+}
+
+/**
+ * 记下 30 日补拉完成时间，避免每次刷新都重扫。
+ * @param {string} memberId
+ */
+export async function markUsageEventsCatchup(memberId) {
+  if (!memberId) return;
+  run('UPDATE members SET events_catchup_at = ? WHERE id = ?', [
+    new Date().toISOString(),
+    memberId,
+  ]);
+  await persist();
 }
 
 /**

@@ -47,6 +47,7 @@ import {
   loadPreviousCycle,
   persistSnapshotUsageEvents,
   preloadDuePrevCycles,
+  resolveUsageEventsFetchWindow,
   prevCycleNeedsPreload,
   refreshPrevCycleSummaryFromLocal,
 } from './usage-events-sync.js';
@@ -75,7 +76,8 @@ import {
   findMemberByUserId,
   getAllMembersInternal,
   getMemberInternal,
-  getUsageEventsWatermark,
+  getUsageEventsMeta,
+  markUsageEventsCatchup,
   loadAccountPresenceMap,
   initStore,
   listAppLogs,
@@ -91,7 +93,7 @@ import {
 } from './store.js';
 import { resolveDetailBillingCycles } from './member-billing-cycles.js';
 import { attachAddedByLabels, backfillMemberAddedBy } from './member-added-by.js';
-import { computeUsageEventsSyncWindow, localDayStartMs } from './usage-events.js';
+import { localDayStartMs } from './usage-events.js';
 import {
   archiveYesterdayPercents,
   msUntilNextLocalMidnight,
@@ -510,10 +512,16 @@ async function refreshOne(id, ctx = {}) {
     }
     try {
       await logAppStep('刷新', '拉取用量快照', logBase);
+      const eventsWindow = await resolveUsageEventsFetchWindow(id);
       const snapshot = await fetchMemberSnapshotWithRetry(cookieValue, {
-        eventsStartMs: computeUsageEventsSyncWindow(await getUsageEventsWatermark(id)).startMs,
+        eventsStartMs: eventsWindow.startMs,
       });
       const persisted = await persistRefreshSnapshot(id, snapshot, logBase);
+      const eventsFailed = Array.isArray(snapshot?.warnings)
+        && snapshot.warnings.some((w) => String(w).startsWith('用量事件'));
+      if ((eventsWindow.catchup || !eventsWindow.watermark) && !eventsFailed) {
+        await markUsageEventsCatchup(id);
+      }
       const updateBits = ['用量快照'];
       if (tokenRenewed) updateBits.push('已续期 Token');
       if (persisted.fetchedEvents > 0 || persisted.persistedEvents.upserted > 0) {
@@ -552,10 +560,16 @@ async function refreshOne(id, ctx = {}) {
           const renewed = await renewMemberCookie(id, cookieValue, { force: true });
           if (renewed && renewed !== cookieValue) {
             await logAppStep('刷新', '续票后重拉用量快照', logBase);
+            const eventsWindow = await resolveUsageEventsFetchWindow(id);
             const snapshot = await fetchMemberSnapshotWithRetry(renewed, {
-              eventsStartMs: computeUsageEventsSyncWindow(await getUsageEventsWatermark(id)).startMs,
+              eventsStartMs: eventsWindow.startMs,
             });
             const persisted = await persistRefreshSnapshot(id, snapshot, logBase);
+            const eventsFailed = Array.isArray(snapshot?.warnings)
+              && snapshot.warnings.some((w) => String(w).startsWith('用量事件'));
+            if ((eventsWindow.catchup || !eventsWindow.watermark) && !eventsFailed) {
+              await markUsageEventsCatchup(id);
+            }
             await writeAppLog('刷新', {
               ...logBase,
               步骤: '完成',
@@ -1909,8 +1923,22 @@ const server = http.createServer(async (req, res) => {
       });
       let refreshed = toPublicMember(member);
       if (body?.refresh !== false) {
-        await logAppStep('上报', '上报后刷新用量', { 账号: memberLogLabel(member) });
-        refreshed = (await refreshOne(member.id, { source: '上报', trigger: '上报后刷新' })) || refreshed;
+        const lastSyncMs = Date.parse(member.lastSyncedAt || '');
+        const refreshSec = getServerAutoRefreshSec();
+        // 自动刷新周期内已有快照时不再跟着重拉，避免多人上报把同一账号打到 429。
+        if (
+          refreshSec > 0 &&
+          Number.isFinite(lastSyncMs) &&
+          Date.now() - lastSyncMs < refreshSec * 1000
+        ) {
+          await logAppStep('上报', '跳过刷新用量', {
+            账号: memberLogLabel(member),
+            原因: '同步周期内已刷新',
+          });
+        } else {
+          await logAppStep('上报', '上报后刷新用量', { 账号: memberLogLabel(member) });
+          refreshed = (await refreshOne(member.id, { source: '上报', trigger: '上报后刷新' })) || refreshed;
+        }
       }
       await writeAppLog('上报', {
         步骤: '完成',
@@ -2457,21 +2485,31 @@ const server = http.createServer(async (req, res) => {
           url.searchParams.get('sync') === '1' || url.searchParams.get('sync') === 'true';
         let syncError = null;
         try {
-          if (forceSync) {
-            await logAppStep('同步用量事件', '强制同步', {
-              账号: memberLogLabel(member),
-              操作者: req.consoleUser,
+          const meta = await getUsageEventsMeta(id);
+          // 打开详情先读库；只有手动同步或库空才打 Cursor。
+          if (forceSync || !meta.count) {
+            if (forceSync) {
+              await logAppStep('同步用量事件', '强制同步', {
+                账号: memberLogLabel(member),
+                操作者: req.consoleUser,
+              });
+            }
+            const waitUntil = Date.now() + 30_000;
+            while (refreshingIds.has(id) && Date.now() < waitUntil) {
+              await new Promise((r) => setTimeout(r, 200));
+            }
+            const synced = await ensureMemberUsageEventsSynced(id, member.cookieValue, {
+              force: forceSync || !meta.count,
             });
-          }
-          const synced = await ensureMemberUsageEventsSynced(id, member.cookieValue, { force: forceSync });
-          if (forceSync || !synced.skipped) {
-            await writeAppLog('同步用量事件', {
-              步骤: '完成',
-              账号: memberLogLabel(member),
-              跳过: synced.skipped || undefined,
-              拉取记录数: synced.fetched,
-              落库记录数: synced.upserted,
-            });
+            if (forceSync || !synced.skipped) {
+              await writeAppLog('同步用量事件', {
+                步骤: '完成',
+                账号: memberLogLabel(member),
+                跳过: synced.skipped || undefined,
+                拉取记录数: synced.fetched,
+                落库记录数: synced.upserted,
+              });
+            }
           }
         } catch (syncErr) {
           // 上游 401 不能抛出去，否则详情页会把看板登录态清掉。

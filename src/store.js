@@ -193,6 +193,11 @@ export async function getUsageEventsMeta(memberId) {
   return api().getUsageEventsMeta(memberId);
 }
 
+/** @param {string} memberId */
+export async function markUsageEventsCatchup(memberId) {
+  return api().markUsageEventsCatchup(memberId);
+}
+
 /**
  * @param {string} memberId
  * @param {{ days?: number, model?: string, page?: number, pageSize?: number, nowMs?: number }} [opts]

@@ -77,13 +77,18 @@ import {
   fieldForProgressLabel,
 } from '../src/usage-percent-history.js';
 import {
+  USAGE_EVENTS_CATCHUP_DAYS,
+  USAGE_EVENTS_CATCHUP_MS,
+  USAGE_EVENTS_MIN_SYNC_MS,
   USAGE_EVENTS_OVERLAP_MS,
   USAGE_EVENTS_RETENTION_DAYS,
   USAGE_EVENTS_STALE_MS,
   computeUsageEventsSyncWindow,
   normalizeUsageEventForStore,
   dedupeNormalizedUsageEvents,
+  usageEventsNeedCatchup,
   usageEventsNeedSync,
+  usageEventsRecentlySynced,
   spendPeriodsFromDayRows,
   usageEventFromStoreRow,
 } from '../src/usage-events.js';
@@ -2733,6 +2738,9 @@ test('usage events 增量窗口与过期判断', () => {
   const incr = computeUsageEventsSyncWindow(wm, now);
   assert.equal(incr.startMs, wm - USAGE_EVENTS_OVERLAP_MS);
 
+  const catchup = computeUsageEventsSyncWindow(wm, now, { catchup: true });
+  assert.equal(catchup.startMs, now - USAGE_EVENTS_CATCHUP_DAYS * 86400000);
+
   assert.equal(usageEventsNeedSync({ count: 0 }, now), true);
   assert.equal(usageEventsNeedSync({ count: 10, syncedAt: null }, now), true);
   assert.equal(
@@ -2745,6 +2753,22 @@ test('usage events 增量窗口与过期判断', () => {
   assert.equal(
     usageEventsNeedSync(
       { count: 10, syncedAt: new Date(now - 60_000).toISOString() },
+      now,
+    ),
+    false,
+  );
+  assert.equal(
+    usageEventsRecentlySynced(
+      { count: 10, syncedAt: new Date(now - USAGE_EVENTS_MIN_SYNC_MS + 1).toISOString() },
+      now,
+    ),
+    true,
+  );
+  assert.equal(usageEventsNeedCatchup({ count: 0 }, now), false);
+  assert.equal(usageEventsNeedCatchup({ count: 10 }, now), true);
+  assert.equal(
+    usageEventsNeedCatchup(
+      { count: 10, catchupAt: new Date(now - USAGE_EVENTS_CATCHUP_MS + 1).toISOString() },
       now,
     ),
     false,
