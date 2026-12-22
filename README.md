@@ -27,7 +27,7 @@
 | 控制台 | 默认 `admin` / `admin`，首次登录强制改密；支持多用户 |
 | 配置 | 仓库根目录 `.env`（模板 `.env.example`）；管理员也可在顶栏「设置」在线编辑并热重载，存储驱动 / 监听地址等仍需重启 |
 | 存储 | 默认本地 SQLite（`data/app.sqlite`，含名册、控制台账号、使用人席位）；可选 PostgreSQL；`file` 为遗留 JSON |
-| 刷新 | 每个账号按 `AUTO_REFRESH_SEC` 周期同步用量与 events（默认 10 分钟）；「刷新用量」立刻刷并重置该周期；额度重置后会补偿刷一次 |
+| 刷新 | 每个账号按 `AUTO_REFRESH_SEC` 周期同步用量与 events（默认 5 分钟）；到期账号按队列拉取，最多同时 2 路；「刷新用量」立刻刷并重置该周期；额度重置后会补偿刷一次 |
 
 ## 快速开始
 
@@ -63,7 +63,7 @@ npm run dev    # 热重载
 | `SQLITE_PATH` | SQLite 库路径，默认 `data/app.sqlite` |
 | `DATABASE_URL` | PG 连接串；也可用 `PGHOST` 等拆分变量 |
 | `ACCESS_KEY` | Reporter 扩展上报密钥；默认 `ctu-change-me`（**生产请改**）；显式设空则关闭上报 |
-| `AUTO_REFRESH_SEC` | 每个账号同步用量 / events 的周期（秒），默认 `600`（10 分钟），`0`=关；非全员齐刷 |
+| `AUTO_REFRESH_SEC` | 每个账号同步用量 / events 的周期（秒），默认 `300`（5 分钟），`0`=关；到期账号排队拉取，并发 2 |
 | `PRO_MAX_USERS` / `PRO_PLUS_MAX_USERS` | Pro / Pro+ 同时活跃使用人数上限，格式 `正常,临期`，默认 `3,3` / `5,5`。使用时还须有空闲可使用票据 |
 | `X_MAX_USERS` | The X 通用人数上限，某档未单独配置时沿用，默认 `3,3` |
 | `X_PLUS_MAX_USERS` / `X_PREMIUM_MAX_USERS` / `X_SUPER_MAX_USERS` / `X_ULTRA_MAX_USERS` | Plus / Premium / Super / Ultra 各自人数上限，格式同为 `正常,临期` |

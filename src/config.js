@@ -57,7 +57,7 @@ let runtime = {
   databaseUrl: '',
   sqlitePath: DEFAULT_SQLITE,
   accessKey: DEFAULT_ACCESS_KEY,
-  autoRefreshSec: 600,
+  autoRefreshSec: 300,
   sessionSecret: '',
   logRetentionDays: 30,
   proMaxUsers: { normal: 3, expiring: 3 },
@@ -152,7 +152,7 @@ function defaults() {
     databaseUrl: '',
     sqlitePath: DEFAULT_SQLITE,
     accessKey: DEFAULT_ACCESS_KEY,
-    autoRefreshSec: 600, // 每账号同步用量/events 的周期（秒）
+    autoRefreshSec: 300, // 每账号同步用量/events 的周期（秒）
     sessionSecret: '',
     logRetentionDays: 30, // data/log 下日志保留天数，0=不自动删除
     proMaxUsers: { normal: 3, expiring: 3 },

@@ -454,6 +454,7 @@ function applyLocalCycleUsage(snapshot, localUsage, weekly) {
 /**
  * Cursor 事件接口失败时快照会把 spend.today/daily 写成 0；用本地 usage_events 回填。
  * 当前周期始终用落库事件校正（纠正分页截断）；今日/近 30 日仅在官方为空时回填。
+ * 快照若停在昨天及更早，里面的 today 已跨日，必须按本地今日重算。
  * @param {string} memberId
  * @param {any} snapshot
  * @param {{ nowMs?: number, force?: boolean }} [opts]
@@ -475,8 +476,12 @@ export async function fillSnapshotSpendFromLocalEvents(memberId, snapshot, opts 
     cycleFilled = applyLocalCycleUsage(snapshot, cycleSummary, weekly);
   }
 
+  const todayStart = localDayStartMs(now);
   const apiTodayTokens = Number(snapshot.spend?.today?.tokens) || 0;
-  if (!opts.force && apiTodayTokens > 0) {
+  const syncedMs = Date.parse(snapshot.syncedAt || '');
+  // 会话失效后快照会冻在上次成功日，today 仍是那天的量，不能继续当今日。
+  const snapshotFromToday = Number.isFinite(syncedMs) && syncedMs >= todayStart;
+  if (!opts.force && snapshotFromToday && apiTodayTokens > 0) {
     return {
       filled: cycleFilled,
       reason: cycleFilled ? 'cycle-local' : 'api-ok',
@@ -484,7 +489,6 @@ export async function fillSnapshotSpendFromLocalEvents(memberId, snapshot, opts 
     };
   }
 
-  const todayStart = localDayStartMs(now);
   const rangeStart = todayStart - 29 * 86400000;
   const { dayRows, todayModelRows } = await aggregateMemberSpendDays(
     memberId,
@@ -493,6 +497,13 @@ export async function fillSnapshotSpendFromLocalEvents(memberId, snapshot, opts 
     todayStart,
   );
   if (!dayRows.length) {
+    if (opts.force || !snapshotFromToday) {
+      snapshot.spend = {
+        ...(snapshot.spend || {}),
+        today: { tokens: 0, dollars: 0, requests: 0 },
+      };
+      return { filled: true, reason: 'no-local', todayTokens: 0 };
+    }
     return {
       filled: cycleFilled,
       reason: cycleFilled ? 'cycle-local' : 'no-local',

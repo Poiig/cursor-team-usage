@@ -237,6 +237,33 @@ let switchSweepTimer = null;
 const refreshingIds = new Set();
 /** @type {Map<string, { untilMs: number, failCount: number }>} 账号级刷新 hold（进程内，重启清空） */
 const refreshHoldById = new Map();
+/** 用量快照全局并发上限：所有入口共用这一条队列。 */
+const REFRESH_CONCURRENCY = 2;
+let refreshSlotsUsed = 0;
+/** @type {Array<() => void>} */
+const refreshSlotWaiters = [];
+/** 自动扫描进行中则跳过下一轮，避免两轮队列叠在一起。 */
+let autoRefreshPassRunning = false;
+
+/**
+ * 占用一个刷新名额；满员时按到达顺序排队。
+ */
+async function acquireRefreshSlot() {
+  if (refreshSlotsUsed < REFRESH_CONCURRENCY) {
+    refreshSlotsUsed += 1;
+    return;
+  }
+  await new Promise((resolve) => refreshSlotWaiters.push(resolve));
+}
+
+/**
+ * 把名额交给下一位排队者；没人等才真正空出来。
+ */
+function releaseRefreshSlot() {
+  const next = refreshSlotWaiters.shift();
+  if (next) next();
+  else refreshSlotsUsed -= 1;
+}
 
 /**
  * @param {import('node:http').IncomingMessage} req
@@ -492,7 +519,10 @@ async function refreshOne(id, ctx = {}) {
   const source = ctx.source || '未知';
   const trigger = ctx.trigger || '';
   let label = id;
+  let slotted = false;
   try {
+    await acquireRefreshSlot();
+    slotted = true;
     const member = await getMemberInternal(id);
     if (!member) throw new Error('成员不存在');
     label = memberLogLabel(member);
@@ -632,6 +662,7 @@ async function refreshOne(id, ctx = {}) {
         错误: probeErr?.message || String(probeErr),
       });
     }
+    if (slotted) releaseRefreshSlot();
     refreshingIds.delete(id);
   }
 }
@@ -674,7 +705,24 @@ function isMemberDue(member, intervalSec, nowMs = Date.now()) {
  * @param {number} [concurrency]
  * @param {{ trigger?: string }} [ctx]
  */
-async function refreshDueMembers(concurrency = 2, ctx = {}) {
+async function refreshDueMembers(concurrency = REFRESH_CONCURRENCY, ctx = {}) {
+  const sec = getServerAutoRefreshSec();
+  if (sec <= 0) return [];
+  if (autoRefreshPassRunning) return [];
+  autoRefreshPassRunning = true;
+  try {
+    return await refreshDueMembersPass(concurrency, ctx);
+  } finally {
+    autoRefreshPassRunning = false;
+  }
+}
+
+/**
+ * 到期账号按上次同步时间入队，由固定并发 worker 依次拉取。
+ * @param {number} concurrency
+ * @param {{ trigger?: string }} ctx
+ */
+async function refreshDueMembersPass(concurrency, ctx = {}) {
   const sec = getServerAutoRefreshSec();
   if (sec <= 0) return [];
   const now = Date.now();
@@ -726,7 +774,7 @@ async function refreshDueMembers(concurrency = 2, ctx = {}) {
 }
 
 /** @param {number} [concurrency] @param {{ source?: string, trigger?: string }} [ctx] */
-async function refreshAll(concurrency = 3, ctx = {}) {
+async function refreshAll(concurrency = REFRESH_CONCURRENCY, ctx = {}) {
   const members = (await getAllMembersInternal()).sort((a, b) => {
     const aTime = Date.parse(a.lastSyncedAt || '') || 0;
     const bTime = Date.parse(b.lastSyncedAt || '') || 0;
@@ -981,15 +1029,16 @@ function setupServerAutoRefresh() {
     console.log('服务端自动刷新：已关闭');
     return;
   }
-  console.log(`服务端自动刷新：每账号周期 ${sec} 秒（扫描 ${AUTO_REFRESH_SCAN_SEC} 秒）`);
+  console.log(
+    `服务端自动刷新：每账号周期 ${sec} 秒（扫描 ${AUTO_REFRESH_SCAN_SEC} 秒，并发 ${REFRESH_CONCURRENCY}）`,
+  );
   autoRefreshTimer = setInterval(() => {
-    // 同时只刷一个账号，避免两路翻页叠成脚本流量。
-    refreshDueMembers(1, { trigger: '定时扫描' }).catch((e) =>
+    refreshDueMembers(REFRESH_CONCURRENCY, { trigger: '定时扫描' }).catch((e) =>
       writeAppLog('自动刷新', { 结果: '异常', 错误: e?.message || String(e) }),
     );
   }, AUTO_REFRESH_SCAN_SEC * 1000);
   setTimeout(() => {
-    refreshDueMembers(1, { trigger: '启动补刷' }).catch((e) =>
+    refreshDueMembers(REFRESH_CONCURRENCY, { trigger: '启动补刷' }).catch((e) =>
       writeAppLog('自动刷新', { 结果: '启动补刷异常', 错误: e?.message || String(e) }),
     );
   }, 3000);
@@ -2643,7 +2692,7 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && pathname === '/api/refresh-all') {
       await logAppStep('全量刷新', '控制台触发', { 操作者: req.consoleUser });
-      const members = await refreshAll(1, { source: '控制台', trigger: '刷新用量' });
+      const members = await refreshAll(REFRESH_CONCURRENCY, { source: '控制台', trigger: '刷新用量' });
       return sendJson(res, 200, {
         members,
         summary: buildTeamSummary(members.map((m) => m || {}).filter(Boolean)),

@@ -41,10 +41,24 @@ const INLINE_RETRY_AFTER_CAP_MS = 10 * 1000;
 /** @type {Map<string, number>} userId → 提前续票冷却截止 */
 const earlyRenewHoldUntil = new Map();
 
-/** cursor.com 对状态变更请求做 Origin 校验，需模拟浏览器 dashboard 头。 */
+/** cursor.com 看板请求：补齐 Chromium/Cursor 会带的头，降低被当成脚本流量的概率。 */
 const BROWSER_HEADERS = {
+  Accept: '*/*',
+  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
   Origin: 'https://cursor.com',
-  Referer: 'https://cursor.com/dashboard',
+  Referer: 'https://cursor.com/dashboard?tab=usage',
+  'User-Agent': USER_AGENT,
+  'sec-ch-ua': '"Chromium";v="132", "Google Chrome";v="132", "Not_A Brand";v="24"',
+  'sec-ch-ua-mobile': '?0',
+  'sec-ch-ua-platform': '"Windows"',
+  'sec-fetch-dest': 'empty',
+  'sec-fetch-mode': 'cors',
+  'sec-fetch-site': 'same-origin',
+};
+
+/** api2.cursor.sh Connect 请求：桌面端同样带 JSON Accept 与 Cursor UA。 */
+const CURSOR_CONNECT_HEADERS = {
+  Accept: 'application/json',
   'User-Agent': USER_AGENT,
 };
 
@@ -83,14 +97,38 @@ export function isCursorAuthFailure(error) {
 }
 
 /**
- * 个人号无团队 billing 明细；有 teamId / isTeamMember 才打 v2。
- * @param {{ teamId?: number | null, isTeamMember?: boolean } | null | undefined} plan
+ * 把 Headers / 普通对象收成可展开的头表。
+ * @param {HeadersInit | undefined} headers
+ * @returns {Record<string, string>}
  */
-export function shouldFetchV2Billing(plan) {
-  if (!plan) return true;
-  if (plan.isTeamMember === true) return true;
-  const teamId = Number(plan.teamId);
-  return Number.isFinite(teamId) && teamId > 0;
+function headerMap(headers) {
+  if (!headers) return {};
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    return Object.fromEntries(headers.entries());
+  }
+  return { ...headers };
+}
+
+/**
+ * 按目标主机补浏览器或 Cursor 桌面端头；调用方已写的 Cookie / Authorization 优先。
+ * @param {string} url
+ * @param {HeadersInit | undefined} headers
+ */
+export function mergeCursorClientHeaders(url, headers) {
+  const current = headerMap(headers);
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return current;
+  }
+  const base =
+    host === 'cursor.com' || host.endsWith('.cursor.com')
+      ? BROWSER_HEADERS
+      : host === 'cursor.sh' || host.endsWith('.cursor.sh')
+        ? CURSOR_CONNECT_HEADERS
+        : null;
+  return base ? { ...base, ...current } : current;
 }
 
 /**
@@ -165,7 +203,11 @@ async function fetchJsonOnce(url, options, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { ...options, signal: controller.signal });
+    const res = await fetch(url, {
+      ...options,
+      headers: mergeCursorClientHeaders(url, options?.headers),
+      signal: controller.signal,
+    });
     const text = await res.text();
     let data;
     try {
@@ -1969,9 +2011,8 @@ export function mergeUsageEventsById(...lists) {
  * @param {{ cookieValue: string }} session
  * @param {number} startMs
  * @param {number} endMs
- * @param {{ skipBilling?: boolean }} [opts]
  */
-export async function fetchUsageEventsMerged(session, startMs, endMs, opts = {}) {
+export async function fetchUsageEventsMerged(session, startMs, endMs) {
   const startIso = new Date(startMs).toISOString();
   const endIso = new Date(Math.max(endMs, startMs)).toISOString();
   // 串行拉两路，避免和刷新其它接口叠成突发请求。
@@ -1988,12 +2029,10 @@ export async function fetchUsageEventsMerged(session, startMs, endMs, opts = {})
   } catch (e) {
     legacyErr = e instanceof Error ? e : new Error(String(e));
   }
-  if (!opts.skipBilling) {
-    try {
-      billing = await fetchV2BillingItems(session, startIso, endIso, { maxPages: MAX_PAGES });
-    } catch (e) {
-      billingErr = e instanceof Error ? e : new Error(String(e));
-    }
+  try {
+    billing = await fetchV2BillingItems(session, startIso, endIso, { maxPages: MAX_PAGES });
+  } catch (e) {
+    billingErr = e instanceof Error ? e : new Error(String(e));
   }
   // 任一路失败都不落半套，否则 watermark 前移后漏掉的事件补不回来。
   if (legacyErr || billingErr) throw legacyErr || billingErr;
@@ -2276,9 +2315,7 @@ export async function fetchMemberSnapshot(cookieValue, opts = {}) {
   /** @type {any[]} */
   let allEvents = [];
   try {
-    allEvents = await fetchUsageEventsMerged(session, fetchStart, fetchEnd, {
-      skipBilling: !shouldFetchV2Billing(plan),
-    });
+    allEvents = await fetchUsageEventsMerged(session, fetchStart, fetchEnd);
   } catch (error) {
     // 429 必须冒泡：吞掉会把刷新标成功，自动扫描继续打，限流更重。
     if (isCursorRateLimited(error)) throw error;

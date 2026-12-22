@@ -59,7 +59,7 @@ import {
   fetchMemberSnapshot,
   fetchUsageEventsMerged,
   isCursorRateLimited,
-  shouldFetchV2Billing,
+  mergeCursorClientHeaders,
   settleInBatches,
   USAGE_EVENTS_PAGE_GAP_MS,
   SNAPSHOT_API_BATCH_GAP_MS,
@@ -5014,6 +5014,15 @@ test('库内事件汇总与 JS 逐条加总同口径', async () => {
     assert.equal(filled.filled, true);
     assert.equal(snap.usage.totalTokens, jsUsage.totalTokens);
     assert.equal(snap.spend.today.tokens, fromJs.today.tokens);
+
+    const stale = {
+      syncedAt: new Date(todayStart - 3600000).toISOString(),
+      window: snap.window,
+      spend: { today: { tokens: 66879904, dollars: 0, requests: 586 } },
+    };
+    const staleFilled = await fillSnapshotSpendFromLocalEvents(added.id, stale);
+    assert.equal(staleFilled.filled, true);
+    assert.equal(stale.spend.today.tokens, fromJs.today.tokens);
     await sqlite.close();
   } finally {
     const store = await import('../src/store-sqlite.js');
@@ -5067,11 +5076,14 @@ test('用量事件翻页留间隔，快照遇到 429 不吞掉', async () => {
   }
 });
 
-test('快照批处理留间隔；个人号跳过 v2 billing', async () => {
-  assert.equal(shouldFetchV2Billing({ isTeamMember: true }), true);
-  assert.equal(shouldFetchV2Billing({ teamId: 12 }), true);
-  assert.equal(shouldFetchV2Billing({ isTeamMember: false, teamId: null }), false);
-  assert.equal(shouldFetchV2Billing({ isTeamMember: false, teamId: 0 }), false);
+test('快照批处理留间隔；个人号也合并 v2 billing', async () => {
+  const dash = mergeCursorClientHeaders('https://cursor.com/api/auth/me', {
+    Cookie: 'WorkosCursorSessionToken=x',
+  });
+  assert.equal(dash.Origin, 'https://cursor.com');
+  assert.match(String(dash['User-Agent']), /Cursor\//);
+  assert.equal(dash['sec-fetch-site'], 'same-origin');
+  assert.equal(dash.Cookie, 'WorkosCursorSessionToken=x');
 
   const stamps = [];
   await settleInBatches(
@@ -5102,6 +5114,36 @@ test('快照批处理留间隔；个人号跳过 v2 billing', async () => {
       const u = String(url);
       hits.push(u);
       if (u.includes('get-filtered-usage-events')) {
+        return new Response(JSON.stringify({}));
+      }
+      if (u.includes('query-billing-items')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                billingItemId: 'b-ultra',
+                eventTime: '2026-12-22T01:29:48.873Z',
+                usageType: 'included',
+                displayExtras: { model: 'auto' },
+                totalTokens: 12,
+              },
+            ],
+            pagination: { hasMore: false },
+          }),
+        );
+      }
+      return new Response(JSON.stringify({}));
+    };
+    const merged = await fetchUsageEventsMerged(session, Date.now() - 86400000, Date.now());
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].id, 'b-ultra');
+    assert.equal(hits.some((u) => u.includes('query-billing-items')), true);
+
+    hits.length = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      hits.push(u);
+      if (u.includes('get-filtered-usage-events')) {
         return new Response(
           JSON.stringify({
             usageEventsDisplay: [
@@ -5121,19 +5163,8 @@ test('快照批处理留间隔；个人号跳过 v2 billing', async () => {
       }
       return new Response(JSON.stringify({}));
     };
-    const skipped = await fetchUsageEventsMerged(session, Date.now() - 86400000, Date.now(), {
-      skipBilling: true,
-    });
-    assert.equal(skipped.length, 1);
-    assert.equal(hits.some((u) => u.includes('query-billing-items')), false);
-
-    hits.length = 0;
-    const probed = await fetchV2BillingItems(
-      session,
-      '2026-12-20T00:00:00.000Z',
-      '2026-12-21T00:00:00.000Z',
-    );
-    assert.deepEqual(probed, []);
+    const probed = await fetchUsageEventsMerged(session, Date.now() - 86400000, Date.now());
+    assert.equal(probed.length, 1);
     assert.equal(hits.filter((u) => u.includes('query-billing-items')).length, 1);
   } finally {
     globalThis.fetch = realFetch;
