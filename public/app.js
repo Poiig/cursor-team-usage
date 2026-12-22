@@ -719,7 +719,7 @@ function renderSlotDialogTable(member) {
               <td>${row.expired ? '已过期 · ' : ''}${escapeHtml(row.exp)}</td>
               <td>${
                 row.recycle
-                  ? `<button type="button" class="btn sm" data-action="recycle-seat" data-session-id="${escapeHtml(row.id)}" ${
+                  ? `<button type="button" class="btn sm slot-recycle" data-action="recycle-seat" data-session-id="${escapeHtml(row.id)}" ${
                       row.reserved ? 'disabled title="切换中，请稍后再回收"' : 'title="注销该会话并从号池删掉这路票据"'
                     }>回收</button>`
                   : '—'

@@ -611,7 +611,20 @@ button.chip {
   text-align: left;
   padding: 8px 6px;
   border-bottom: 1px solid var(--border);
-  vertical-align: top;
+  vertical-align: middle;
+}
+
+.slot-table th:nth-child(2),
+.slot-table td:nth-child(2),
+.slot-table th:last-child,
+.slot-table td:last-child {
+  width: 1%;
+  white-space: nowrap;
+}
+
+/* 操作列被挤窄时「回收」会折成两行，按钮看起来像方块 */
+.slot-recycle {
+  white-space: nowrap;
 }
 
 .slot-table th {
@@ -2077,6 +2090,10 @@ code {
 
 .sheet.sheet-wide {
   width: min(720px, calc(100vw - 2rem));
+}
+
+.sheet.slot-sheet {
+  width: min(880px, calc(100vw - 2rem));
 }
 
 .sheet.sheet-xl {
