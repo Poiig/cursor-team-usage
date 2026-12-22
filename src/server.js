@@ -105,6 +105,7 @@ import {
   probeMemberSeatTickets,
   recycleSeatForMemberHost,
   recycleSeatsForHostname,
+  releaseAllStaleReservations,
   syncConsoleSessionFromMember,
 } from './member-sessions.js';
 import {
@@ -116,6 +117,7 @@ import {
   recommendSwitchMember,
   recordHomeAccountRestore,
   resolveHomeAccountForHostname,
+  sweepExpiredTickets,
 } from './account-switch.js';
 import {
   applyPresenceDisplayNames,
@@ -229,6 +231,8 @@ let logPruneTimer = null;
 let usagePercentArchiveTimer = null;
 /** @type {ReturnType<typeof setInterval> | null} */
 let usagePercentArchiveInterval = null;
+/** @type {ReturnType<typeof setInterval> | null} */
+let switchSweepTimer = null;
 /** 正在刷新的成员，避免上报与定时器重复拉同一账号。 */
 const refreshingIds = new Set();
 /** @type {Map<string, { untilMs: number, failCount: number }>} 账号级刷新 hold（进程内，重启清空） */
@@ -767,6 +771,23 @@ async function refreshAll(concurrency = 3, ctx = {}) {
     更新: `完成：成功 ${ok} / 失败 ${results.length - ok}`,
   });
   return results;
+}
+
+/** 无人点切换时也要收回过期预留，避免看板一直显示「切换中」。 */
+function setupSwitchSweepSchedule() {
+  if (switchSweepTimer) {
+    clearInterval(switchSweepTimer);
+    switchSweepTimer = null;
+  }
+  const run = () => {
+    sweepExpiredTickets()
+      .then(() => releaseAllStaleReservations())
+      .catch((e) => {
+        console.error('切换预留扫尾失败:', e?.message || e);
+      });
+  };
+  run();
+  switchSweepTimer = setInterval(run, 60_000);
 }
 
 /**
@@ -2721,6 +2742,7 @@ setupPrevCyclePreloadSchedule();
 setupLogPruneSchedule();
 setupUsagePercentArchiveSchedule();
 setupExpiringNotifySchedule();
+setupSwitchSweepSchedule();
 
 server.listen(PORT, HOST, async () => {
   console.log(`cursor-team-usage → http://${HOST}:${PORT}`);

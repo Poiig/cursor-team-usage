@@ -232,6 +232,8 @@ export async function enrichMemberSessions(member) {
   if (!member?.id) return member;
   const internal = member.cookieValue ? member : await getMemberInternal(member.id);
   if (internal) await ensureConsoleSession(internal);
+  // 预留超时后若无人再发起切换，看板仍会一直显示「切换中」
+  await releaseStaleReservations(member.id);
   const rows = await listMemberSessions(member.id);
   const consoleCookie = internal?.cookieValue || member.cookieValue;
   return {
@@ -249,7 +251,16 @@ export async function enrichMembersSessions(members) {
 }
 
 async function releaseStaleReservations(memberId, nowMs = Date.now()) {
-  const rows = await listMemberSessions(memberId);
+  await releaseStaleReservationRows(await listMemberSessions(memberId), nowMs);
+}
+
+/** 无人打开看板时，也要把过了 reservedUntil 的席位收回空闲。 */
+export async function releaseAllStaleReservations(nowMs = Date.now()) {
+  await releaseStaleReservationRows(await listMemberSessions(), nowMs);
+}
+
+/** @param {MemberSession[]} rows @param {number} nowMs */
+async function releaseStaleReservationRows(rows, nowMs) {
   for (const row of rows) {
     if (row.status !== 'reserved') continue;
     const until = Date.parse(row.reservedUntil || '');
@@ -266,8 +277,19 @@ async function releaseStaleReservations(memberId, nowMs = Date.now()) {
   }
 }
 
+/** 内存切换票据丢失后，按 ticketId 把仍卡在 reserved 的席位放回空闲。 */
+export async function releaseSeatReservationByTicketId(ticketId) {
+  const id = String(ticketId || '').trim();
+  if (!id) return null;
+  const seat = (await listMemberSessions()).find(
+    (r) => r.role === 'seat' && r.status === 'reserved' && r.ticketId === id,
+  );
+  if (!seat) return null;
+  return releaseSeatReservation(seat.id);
+}
+
 /**
- * 给切换预留一路：本机已占用则复用；否则领空闲且未过期、探活通过的路。
+ * 给切换预留一路：本机或同一使用人已占用/预留则复用；否则领空闲且未过期、探活通过的路。
  * @param {string} memberId
  * @param {{ hostname?: string | null, username?: string | null, ticketId?: string | null }} [who]
  */
@@ -278,14 +300,13 @@ export async function reserveSeatForSwitch(memberId, who = {}) {
   await releaseStaleReservations(memberId);
   const rows = await listMemberSessions(memberId);
   const host = String(who.hostname || '').trim().toLowerCase();
-  const mine = host
-    ? rows.find(
-        (r) =>
-          r.role === 'seat' &&
-          (r.status === 'occupied' || r.status === 'reserved') &&
-          String(r.occupiedHostname || '').toLowerCase() === host,
-      )
-    : null;
+  const user = String(who.username || '').trim().toLowerCase();
+  // 网页发起拿不到 hostname，同人已占或未完成预留时必须复用，否则会再占一路空闲票
+  const mine = rows.find((r) => {
+    if (r.role !== 'seat' || (r.status !== 'occupied' && r.status !== 'reserved')) return false;
+    if (host && String(r.occupiedHostname || '').toLowerCase() === host) return true;
+    return !host && user && String(r.occupiedUsername || '').toLowerCase() === user;
+  }) || null;
   const candidates = mine ? [mine] : rows.filter((r) => r.role === 'seat' && r.status === 'idle');
   if (!candidates.length) {
     const err = new Error(
@@ -347,15 +368,22 @@ export async function occupySeat(sessionId, who = {}) {
   });
 }
 
-/** @param {string} sessionId */
-export async function releaseSeatReservation(sessionId) {
+/**
+ * @param {string} sessionId
+ * @param {string | null} [ticketId] 传入时只释放仍挂着这张票的预留，避免旧票过期误放新切换
+ */
+export async function releaseSeatReservation(sessionId, ticketId = null) {
   const seat = await getMemberSession(sessionId);
   if (!seat || seat.status !== 'reserved') return seat;
+  const expect = String(ticketId || '').trim();
+  if (expect && seat.ticketId && seat.ticketId !== expect) return seat;
   return saveMemberSession({
     ...seat,
     status: 'idle',
     reservedUntil: null,
     ticketId: null,
+    occupiedHostname: null,
+    occupiedUsername: null,
     updatedAt: new Date().toISOString(),
   });
 }

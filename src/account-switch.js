@@ -15,6 +15,7 @@ import {
   occupySeat,
   recycleSeatsForHostname,
   releaseSeatReservation,
+  releaseSeatReservationByTicketId,
   reserveSeatForSwitch,
 } from './member-sessions.js';
 import { getPublicUser } from './users.js';
@@ -82,13 +83,13 @@ export function staleSwitchReason(log, nowMs = Date.now()) {
 }
 
 /** 清掉过期票据，并把卡在 pending / claimed 的日志收尾为 expired。 */
-async function sweepExpiredTickets() {
+export async function sweepExpiredTickets() {
   const now = Date.now();
   for (const [id, t] of tickets) {
     if (t.expiresAt > now) continue;
     tickets.delete(id);
     if (t.sessionId && !t.reusedOccupied) {
-      releaseSeatReservation(t.sessionId).catch(() => {});
+      releaseSeatReservation(t.sessionId, t.id).catch(() => {});
     }
     if (t.claimed) continue;
     try {
@@ -113,6 +114,10 @@ async function sweepExpiredTickets() {
         error: reason,
         finishedAt: new Date().toISOString(),
       });
+      // 服务重启后内存票据没了，上面循环释放不到席位，只能靠 ticketId 扫尾
+      if (log.ticketId) {
+        await releaseSeatReservationByTicketId(log.ticketId).catch(() => {});
+      }
     }
   } catch {
     /* 忽略收尾失败，不影响发起 / 领取 */
@@ -508,6 +513,9 @@ export async function claimAccountSwitch(input) {
   }
   if (Date.now() > ticket.expiresAt) {
     tickets.delete(ticketId);
+    if (ticket.sessionId && !ticket.reusedOccupied) {
+      await releaseSeatReservation(ticket.sessionId, ticket.id).catch(() => {});
+    }
     await updateSwitchLog(ticket.logId, {
       status: 'expired',
       error: '切换票据已过期',
@@ -676,7 +684,7 @@ export async function finishAccountSwitch(input) {
       操作者: log.operatorUsername,
       账号: log.memberDisplayName || log.memberId,
     });
-    await releaseSeatReservation(failedTicket.sessionId);
+    await releaseSeatReservation(failedTicket.sessionId, failedTicket.id);
   }
   return updateSwitchLog(logId, {
     status: 'failed',

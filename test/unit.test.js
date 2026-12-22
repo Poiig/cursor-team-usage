@@ -4654,6 +4654,159 @@ test('主机上报离开后回收席位：活票回空闲，死票待补', async
   }
 });
 
+test('按 ticketId 释放卡住的 reserved 席位', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-release-ticket-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const now = new Date().toISOString();
+    await store.saveMemberSession({
+      id: 's-res',
+      memberId: 'm1',
+      role: 'seat',
+      cookieValue: 'user_x%3A%3Atoken',
+      refreshToken: null,
+      tokenExpiresAt: now,
+      status: 'reserved',
+      lastError: null,
+      occupiedHostname: null,
+      occupiedUsername: 'bob',
+      reservedUntil: new Date(Date.now() + 60_000).toISOString(),
+      ticketId: 'tick-1',
+      createdAt: now,
+      updatedAt: now,
+    });
+    const { releaseSeatReservation, releaseSeatReservationByTicketId } = await import(
+      '../src/member-sessions.js'
+    );
+    await releaseSeatReservation('s-res', 'tick-old');
+    assert.equal((await store.getMemberSession('s-res')).status, 'reserved');
+    await releaseSeatReservationByTicketId('tick-1');
+    const seat = await store.getMemberSession('s-res');
+    assert.equal(seat.status, 'idle');
+    assert.equal(seat.ticketId, null);
+    assert.equal(seat.occupiedUsername, null);
+    await store.deleteMemberSessions('m1');
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('同一使用人再切时复用已占用席位，超时预留可全表收回', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-reuse-seat-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const liveJwt =
+    'eyJhbGciOiJub25lIn0.' +
+    Buffer.from(JSON.stringify({ sub: 'auth0|u-reuse', exp: Math.floor(Date.now() / 1000) + 86400 })).toString(
+      'base64url',
+    ) +
+    '.x';
+  const liveCookie = buildCookieValue('u-reuse', liveJwt);
+  const realFetch = globalThis.fetch;
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const added = await store.addMember({
+      displayName: '复用测',
+      sessionToken: liveCookie,
+    });
+    const now = new Date().toISOString();
+    await store.saveMemberSession({
+      id: 's-occ',
+      memberId: added.id,
+      role: 'seat',
+      cookieValue: liveCookie,
+      refreshToken: null,
+      tokenExpiresAt: now,
+      status: 'occupied',
+      lastError: null,
+      occupiedHostname: 'jim',
+      occupiedUsername: 'jasonsong',
+      reservedUntil: null,
+      ticketId: 'tick-old',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await store.saveMemberSession({
+      id: 's-idle',
+      memberId: added.id,
+      role: 'seat',
+      cookieValue: liveCookie,
+      refreshToken: null,
+      tokenExpiresAt: now,
+      status: 'idle',
+      lastError: null,
+      occupiedHostname: null,
+      occupiedUsername: null,
+      reservedUntil: null,
+      ticketId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/api/auth/me')) {
+        return new Response(JSON.stringify({ email: 'a@example.com' }), { status: 200 });
+      }
+      return realFetch(url);
+    };
+    const { reserveSeatForSwitch, releaseAllStaleReservations } = await import('../src/member-sessions.js');
+    const reused = await reserveSeatForSwitch(added.id, { username: 'jasonsong', ticketId: 'tick-new' });
+    assert.equal(reused.id, 's-occ');
+    assert.equal(reused.status, 'occupied');
+    assert.equal((await store.getMemberSession('s-idle')).status, 'idle');
+
+    await store.saveMemberSession({
+      ...(await store.getMemberSession('s-idle')),
+      status: 'reserved',
+      occupiedUsername: 'bob',
+      reservedUntil: new Date(Date.now() - 1000).toISOString(),
+      ticketId: 'tick-stale',
+      updatedAt: now,
+    });
+    await releaseAllStaleReservations();
+    const freed = await store.getMemberSession('s-idle');
+    assert.equal(freed.status, 'idle');
+    assert.equal(freed.ticketId, null);
+    await store.deleteMemberSessions(added.id);
+  } finally {
+    globalThis.fetch = realFetch;
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('member_sessions 可写入并按账号列出', async () => {
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
