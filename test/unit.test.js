@@ -101,6 +101,7 @@ import {
   usageEventFromStoreRow,
 } from '../src/usage-events.js';
 import { fillSnapshotSpendFromLocalEvents } from '../src/usage-events-sync.js';
+import { getAppRelease } from '../src/app-release.js';
 
 test('用量事件去重保留同指纹的不同真实 UUID，仅删除对应伪 ID', () => {
   const base = { timestamp: 1762400000000, model: 'gpt-5', totalTokens: 100 };
@@ -5168,5 +5169,34 @@ test('快照批处理留间隔；个人号也合并 v2 billing', async () => {
     assert.equal(hits.filter((u) => u.includes('query-billing-items')).length, 1);
   } finally {
     globalThis.fetch = realFetch;
+  }
+});
+
+test('看板发版信息来自 git commit 与构建时间', () => {
+  const live = getAppRelease();
+  assert.match(live.version, /^[0-9a-f]{7,40}$/);
+  assert.equal(Number.isNaN(new Date(live.releasedAt).getTime()), false);
+  // CI 整包测试可能超过 1 分钟，窗口放宽到 10 分钟仍能拦住提交时间那种旧值
+  assert.ok(Math.abs(Date.now() - new Date(live.releasedAt).getTime()) < 10 * 60_000);
+
+  const prevSha = process.env.GIT_SHA;
+  const prevDate = process.env.RELEASED_AT;
+  try {
+    process.env.GIT_SHA = '269d9602726d912d22ff594556dbfc0436f69ceb';
+    process.env.RELEASED_AT = '2026-12-22T09:31:05+08:00';
+    assert.deepEqual(getAppRelease(), {
+      version: '269d9602726d912d22ff594556dbfc0436f69ceb',
+      releasedAt: '2026-12-22T09:31:05+08:00',
+    });
+    process.env.GIT_SHA = 'not-a-sha';
+    process.env.RELEASED_AT = '12/22/2026';
+    const fallback = getAppRelease();
+    assert.match(fallback.version, /^[0-9a-f]{7,40}$/);
+    assert.notEqual(fallback.version, 'not-a-sha');
+  } finally {
+    if (prevSha == null) delete process.env.GIT_SHA;
+    else process.env.GIT_SHA = prevSha;
+    if (prevDate == null) delete process.env.RELEASED_AT;
+    else process.env.RELEASED_AT = prevDate;
   }
 });

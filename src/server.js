@@ -25,6 +25,7 @@ import {
   reloadAppConfig,
 } from './config.js';
 import { assertAccessKey, isAccessKeyConfigured } from './access-key.js';
+import { getAppRelease } from './app-release.js';
 import {
   caughtHttpStatus,
   fetchMemberSnapshotWithRetry,
@@ -1230,11 +1231,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/health') {
+      const release = getAppRelease();
       return sendJson(res, 200, {
         ok: true,
         store: getStoreDriver(),
         agentAuth: isAccessKeyConfigured(),
         autoRefreshSec: getServerAutoRefreshSec(),
+        version: release.version || null,
+        releasedAt: release.releasedAt || null,
       });
     }
 
@@ -1461,6 +1465,7 @@ const server = http.createServer(async (req, res) => {
         getPluginClientView(me.username),
       ]);
       const latestPluginVersion = extMeta.version || null;
+      const release = getAppRelease();
       return sendJson(res, 200, {
         username: me.username,
         role: me.role,
@@ -1472,6 +1477,8 @@ const server = http.createServer(async (req, res) => {
         plugin,
         latestPluginVersion,
         pluginGate: buildPluginGate(plugin, latestPluginVersion),
+        appVersion: release.version || null,
+        appReleasedAt: release.releasedAt || null,
       });
     }
 
@@ -2794,7 +2801,11 @@ setupExpiringNotifySchedule();
 setupSwitchSweepSchedule();
 
 server.listen(PORT, HOST, async () => {
+  const release = getAppRelease();
   console.log(`cursor-team-usage → http://${HOST}:${PORT}`);
+  console.log(
+    `版本：${release.version || '未知'}${release.releasedAt ? `（${release.releasedAt}）` : ''}`,
+  );
   console.log(`存储：${getStoreDriver()}`);
   if (httpProxyInfo.enabled) {
     console.log(
@@ -2818,5 +2829,7 @@ server.listen(PORT, HOST, async () => {
     自动刷新秒: getServerAutoRefreshSec(),
     日志保留天: getLogRetentionDays(),
     插件鉴权: isAccessKeyConfigured() ? '已启用' : '未配置',
+    版本: release.version || undefined,
+    发版日期: release.releasedAt || undefined,
   });
 });

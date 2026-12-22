@@ -85,7 +85,7 @@ DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/cursor_team_usage
 
 ### 部署机（Docker，GHCR / Docker Hub）
 
-直接拉取镜像，**不在本机构建**。推送 master 时 CI 发布 `latest` 与 commit sha。镜像同时到 GHCR（`ghcr.io/poiig/cursor-team-usage`）和 Docker Hub（`poiigzhao/cursor-team-usage`）。`docker-compose.yml` 默认拉取 GHCR 的 `latest`，想用 Docker Hub 时把 `image:` 改为 `poiigzhao/cursor-team-usage:latest`：
+直接拉取镜像，**不在本机构建**。推送 master 时 CI 发布 `latest` 与 commit sha。看板标题旁显示当前运行镜像对应的 git commit 和容器构建时间，便于对照 Actions。镜像同时到 GHCR（`ghcr.io/poiig/cursor-team-usage`）和 Docker Hub（`poiigzhao/cursor-team-usage`）。`docker-compose.yml` 默认拉取 GHCR 的 `latest`，想用 Docker Hub 时把 `image:` 改为 `poiigzhao/cursor-team-usage:latest`：
 
 ```bash
 cp .env.example .env   # 按需填写 ACCESS_KEY 等

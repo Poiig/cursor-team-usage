@@ -145,6 +145,12 @@ h3 {
   color: var(--muted);
 }
 
+.app-release {
+  margin-left: 6px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .footer-links {
   margin: 6px 0 0;
   color: var(--muted);

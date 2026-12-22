@@ -75,6 +75,10 @@ jobs:
             type=raw,value=1.0,enable=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/1.0' }}
             type=raw,value=1.0-latest,enable=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/1.0' }}
 
+      - name: Image build time
+        id: release
+        run: echo "released_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push
         timeout-minutes: 15
         uses: docker/build-push-action@v6
@@ -85,6 +89,9 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            RELEASED_AT=${{ steps.release.outputs.released_at }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

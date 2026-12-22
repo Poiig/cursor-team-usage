@@ -2015,6 +2015,19 @@ async function runPluginGateEnsure() {
   }
 }
 
+/** 标题旁展示运行中的 git commit 和容器构建时间；悬停可看完整哈希。 */
+function renderAppRelease(version, releasedAt) {
+  const el = document.getElementById('appRelease');
+  if (!el) return;
+  const short = version ? version.slice(0, 7) : '';
+  const when = formatDateTime(releasedAt);
+  const parts = [];
+  if (short) parts.push(short);
+  if (when) parts.push(when);
+  el.textContent = parts.join(' · ');
+  el.title = version || '';
+}
+
 /** 启动时检查登录身份与是否须强制改密。 */
 async function ensurePasswordPolicy() {
   try {
@@ -2035,6 +2048,7 @@ async function ensurePasswordPolicy() {
     if (me.latestPluginVersion) {
       extensionMeta = { ...(extensionMeta || {}), version: me.latestPluginVersion };
     }
+    renderAppRelease(me.appVersion, me.appReleasedAt);
     applyRoleUi();
     // 按地址恢复页面；面板显隐只走 showView，避免 admin-only 把用户管理挂在账号列表下方
     applyRoute();
