@@ -4761,15 +4761,19 @@ test('库内事件汇总与 JS 逐条加总同口径', async () => {
       displayName: '汇总测',
       sessionToken: buildCookieValue('user_agg', jwt),
     });
+    const now = Date.now();
     const todayStart = (() => {
-      const d = new Date();
+      const d = new Date(now);
       d.setHours(0, 0, 0, 0);
       return d.getTime();
     })();
+    // 时间戳必须落在「今天且早于现在」：CI 在 UTC 凌晨跑时不能用 todayStart+2h（还在未来）。
+    const todayTs1 = Math.min(todayStart + 60_000, now - 2_000);
+    const todayTs2 = Math.min(todayStart + 120_000, now - 1_000);
     const events = [
       {
         id: 'e-included',
-        timestamp: todayStart + 3600000,
+        timestamp: Math.max(todayStart, todayTs1),
         model: 'gpt-5',
         kind: 'USAGE_EVENT_KIND_INCLUDED_IN_PRO',
         chargedCents: 120,
@@ -4781,7 +4785,7 @@ test('库内事件汇总与 JS 逐条加总同口径', async () => {
       },
       {
         id: 'e-based',
-        timestamp: todayStart + 7200000,
+        timestamp: Math.max(todayStart + 1, todayTs2),
         model: 'claude-4',
         kind: 'USAGE_EVENT_KIND_USAGE_BASED',
         chargedCents: 250,
