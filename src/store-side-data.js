@@ -471,6 +471,11 @@ function createSqliteApi(ctx) {
       run('DELETE FROM member_sessions WHERE member_id = ?', [memberId]);
       await persist();
     },
+
+    async deleteMemberSession(id) {
+      run('DELETE FROM member_sessions WHERE id = ?', [id]);
+      await persist();
+    },
   };
 }
 
@@ -877,6 +882,10 @@ function createPgApi(ctx) {
     async deleteMemberSessions(memberId) {
       await query('DELETE FROM member_sessions WHERE member_id = $1', [memberId]);
     },
+
+    async deleteMemberSession(id) {
+      await query('DELETE FROM member_sessions WHERE id = $1', [id]);
+    },
   };
 }
 
@@ -1096,6 +1105,14 @@ function createFileApi(ctx) {
       await writeJson(
         paths.sessions,
         rows.filter((r) => r.memberId !== memberId),
+      );
+    },
+
+    async deleteMemberSession(id) {
+      const rows = await this.listMemberSessions();
+      await writeJson(
+        paths.sessions,
+        rows.filter((r) => r.id !== id),
       );
     },
   };

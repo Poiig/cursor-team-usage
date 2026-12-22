@@ -15,10 +15,12 @@ import {
   fetchMe,
   isCursorAuthFailure,
   isDeviceBoundRefreshToken,
+  logoutCursorSession,
   renewCookieIfNeeded,
 } from './cursor-api.js';
 import { noSeatTicketReason } from '../public/shared.js';
 import {
+  deleteMemberSession,
   getAllMembersInternal,
   getMemberInternal,
   getMemberSession,
@@ -493,6 +495,29 @@ async function recycleSeat(seat) {
     ticketId: null,
     updatedAt: now,
   });
+}
+
+/**
+ * 手动回收一路可使用票据：先向 Cursor 注销该会话，再从号池删掉。
+ * 切换中的预留不能动，避免把正在领取的票抽走。
+ * @param {string} memberId
+ * @param {string} sessionId
+ */
+export async function recycleSeatTicket(memberId, sessionId) {
+  const seat = await getMemberSession(String(sessionId || '').trim());
+  if (!seat || seat.memberId !== memberId || seat.role !== 'seat') {
+    const err = new Error('票据不存在');
+    err.status = 404;
+    throw err;
+  }
+  if (seat.status === 'reserved') {
+    const err = new Error('该票据正在切换中，请稍后再回收');
+    err.status = 400;
+    throw err;
+  }
+  await logoutCursorSession(seat.cookieValue, { refreshToken: seat.refreshToken });
+  await deleteMemberSession(seat.id);
+  return seat;
 }
 
 /** 控制台票续签后写回 console 路。 */

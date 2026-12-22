@@ -374,6 +374,11 @@ export async function deleteMemberSessions(memberId) {
   return api().deleteMemberSessions(memberId);
 }
 
+/** @param {string} id */
+export async function deleteMemberSession(id) {
+  return api().deleteMemberSession(id);
+}
+
 /**
  * 上报/切换后清理超额审计行，控制表体积。
  * 席位不按时间过期，只随上报/切换覆盖或管理员移除。

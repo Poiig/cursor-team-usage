@@ -107,6 +107,7 @@ import {
   enrichMembersSessions,
   probeMemberSeatTickets,
   recycleSeatForMemberHost,
+  recycleSeatTicket,
   recycleSeatsForHostname,
   releaseAllStaleReservations,
   syncConsoleSessionFromMember,
@@ -2635,6 +2636,35 @@ const server = http.createServer(async (req, res) => {
           createdAt: m.createdAt,
           updatedAt: m.updatedAt,
         })),
+      });
+    }
+
+    const sessionRecycleMatch = pathname.match(/^\/api\/members\/([^/]+)\/sessions\/([^/]+)$/);
+    if (sessionRecycleMatch && method === 'DELETE') {
+      const id = decodeURIComponent(sessionRecycleMatch[1]);
+      const sessionId = decodeURIComponent(sessionRecycleMatch[2]);
+      const member = await getMemberInternal(id);
+      if (!member) throw new Error('成员不存在');
+      await logAppStep('回收票据', '开始', {
+        操作者: req.consoleUser,
+        账号: memberLogLabel(member),
+      });
+      const recycled = await recycleSeatTicket(id, sessionId);
+      if (recycled.occupiedHostname) {
+        await removeMemberPresence(id, recycled.occupiedHostname);
+      }
+      await writeAppLog('回收票据', {
+        步骤: '完成',
+        操作者: req.consoleUser,
+        账号: memberLogLabel(member),
+        主机名: recycled.occupiedHostname || undefined,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        member: attachAddedByLabels(
+          [await enrichMemberSessions(await enrichPublicMemberFromEvents(member))],
+          await listPublicUsers(),
+        )[0],
       });
     }
 

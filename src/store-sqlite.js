@@ -829,6 +829,10 @@ export async function saveMemberSession(row) {
 export async function deleteMemberSessions(memberId) {
   return sideApi().deleteMemberSessions(memberId);
 }
+/** @param {string} id */
+export async function deleteMemberSession(id) {
+  return sideApi().deleteMemberSession(id);
+}
 
 export async function listMembers() {
   const rows = getAll('SELECT * FROM members ORDER BY created_at ASC');

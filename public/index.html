@@ -399,7 +399,7 @@
             <code>.env.example</code>），改完重启；管理员也可点顶栏「设置」在线编辑并热重载。
           </li>
           <li>
-            <strong>录入账号</strong>：所有登录用户可用本机 Grok Build 导入或 OAuth 浏览器登录入池；每次只打开一路登录。控制台票入池后，所有登录用户都可点「添加票据」补可使用票据。多机用 Reporter 扩展定时上报（显示名默认机器名）。编辑 / 删除仍仅管理员。
+            <strong>录入账号</strong>：所有登录用户可用本机 Grok Build 导入或 OAuth 浏览器登录入池；每次只打开一路登录。控制台票入池后，所有登录用户都可点「添加票据」补可使用票据，也可在票据里回收一路：会向 Grok Build 注销该会话并从号池删掉。多机用 Reporter 扩展定时上报（显示名默认机器名）。编辑 / 删除仍仅管理员。
           </li>
           <li>
             <strong>插件安装</strong>：登录后在账号页点「安装插件」。安装包绑定当前用户并写入签名；用户页能看到版本。地址只认 <code>PUBLIC_BASE_URL</code>。优先本机桥 <code>:3781</code>，否则会打开备用命令窗口，点击复制后在 PowerShell 或 macOS 终端执行。macOS 命令会自动寻找常见的 Grok Build 安装路径。扩展启动会检查更新。
@@ -566,7 +566,7 @@
           <h3 id="slotDialogTitle">票据</h3>
           <button type="button" class="icon-close" id="btnSlotDialogClose" aria-label="关闭">×</button>
         </header>
-        <p class="hint" id="slotDialogHint">票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。</p>
+        <p class="hint" id="slotDialogHint">票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。回收会注销该会话。</p>
         <div id="slotDialogBody"></div>
         <footer class="sheet-footer">
           <button type="button" class="btn hidden" id="btnSlotDialogBack">返回</button>

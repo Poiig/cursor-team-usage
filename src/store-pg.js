@@ -365,6 +365,10 @@ export async function saveMemberSession(row) {
 export async function deleteMemberSessions(memberId) {
   return sideApi().deleteMemberSessions(memberId);
 }
+/** @param {string} id */
+export async function deleteMemberSession(id) {
+  return sideApi().deleteMemberSession(id);
+}
 
 export async function loadPluginClientsMap() {
   return sideApi().loadPluginClientsMap();

@@ -633,6 +633,42 @@ export function isDeviceBoundRefreshToken(refreshToken) {
   return String(refreshToken || '').startsWith('session_rt_');
 }
 
+/**
+ * 向 Cursor 注销一张号池长票。IDE 点 Sign Out 走同一接口；票已失效视为注销成功。
+ * 设备绑定票要本机 DPoP 私钥，看板注销不了。
+ * @param {string} cookieValue
+ * @param {{ refreshToken?: string | null }} [opts]
+ */
+export async function logoutCursorSession(cookieValue, opts = {}) {
+  if (isDeviceBoundRefreshToken(opts.refreshToken) || isDeviceBoundRefreshToken(jwtFromCookie(cookieValue))) {
+    const err = new Error('设备绑定票据看板无法注销，请在原登录机器上退出');
+    err.status = 400;
+    throw err;
+  }
+  const jwt = jwtFromCookie(cookieValue);
+  if (!jwt) {
+    const err = new Error('会话 Token 无效，无法注销');
+    err.status = 400;
+    throw err;
+  }
+  try {
+    await fetchJson('https://api2.cursor.sh/auth/logout', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        'Content-Type': 'application/json',
+        'x-cursor-client-type': 'desktop',
+        'User-Agent': USER_AGENT,
+      },
+      // 该接口拒收空 body
+      body: '{}',
+    });
+  } catch (e) {
+    if (isCursorAuthFailure(e)) return;
+    throw e;
+  }
+}
+
 /** 毫秒时间戳 → ISO；非法则 null。 */
 function msToIso(v) {
   const n = num(v);

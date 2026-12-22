@@ -672,8 +672,8 @@ function renderSlotDialogTable(member) {
   if (els.slotDialogHint) {
     const advice = memberSeatAdviceText(member);
     els.slotDialogHint.textContent = advice
-      ? `票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。${advice}`
-      : '票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。';
+      ? `票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。回收会注销该会话。${advice}`
+      : '票据以短 key 展示，完整 Token 不下发。控制台路只给看板拉用量。回收会注销该会话。';
   }
   const seats = Array.isArray(member.sessions) ? member.sessions : [];
   const rows = [
@@ -691,19 +691,23 @@ function renderSlotDialogTable(member) {
         session.status === 'dead' ||
         (session.tokenExpiresAt && Date.parse(session.tokenExpiresAt) <= Date.now());
       const note = session.lastError ? ` · ${session.lastError}` : '';
+      const reserved = session.status === 'reserved';
       return {
+        id: session.id || '',
         key: session.tokenKey || '—',
         role: '可使用',
         status: `${slotStatusLabel(session.status)}${note}`,
         occupant: slotOccupantLabel(member, session),
         exp,
         expired,
+        recycle: Boolean(session.id),
+        reserved,
       };
     }),
   ];
   if (!els.slotDialogBody) return;
   els.slotDialogBody.innerHTML = `<table class="slot-table">
-      <thead><tr><th>票据</th><th>用途</th><th>状态</th><th>占用</th><th>有效期</th></tr></thead>
+      <thead><tr><th>票据</th><th>用途</th><th>状态</th><th>占用</th><th>有效期</th><th>操作</th></tr></thead>
       <tbody>
         ${rows
           .map(
@@ -713,6 +717,13 @@ function renderSlotDialogTable(member) {
               <td>${escapeHtml(row.status)}</td>
               <td>${escapeHtml(row.occupant)}</td>
               <td>${row.expired ? '已过期 · ' : ''}${escapeHtml(row.exp)}</td>
+              <td>${
+                row.recycle
+                  ? `<button type="button" class="btn sm" data-action="recycle-seat" data-session-id="${escapeHtml(row.id)}" ${
+                      row.reserved ? 'disabled title="切换中，请稍后再回收"' : 'title="注销该会话并从号池删掉这路票据"'
+                    }>回收</button>`
+                  : '—'
+              }</td>
             </tr>`,
           )
           .join('')}
@@ -4086,6 +4097,33 @@ els.btnSlotDialogDismiss?.addEventListener('click', () => els.slotDialog?.close(
 els.btnSlotDialogBack?.addEventListener('click', () => {
   const member = membersCache.find((m) => m.id === slotDialogMemberId);
   if (member) openSlotDialog(member);
+});
+els.slotDialogBody?.addEventListener('click', async (event) => {
+  const btn = event.target.closest('button[data-action="recycle-seat"]');
+  if (!btn || btn.disabled) return;
+  const memberId = slotDialogMemberId;
+  const sessionId = String(btn.dataset.sessionId || '').trim();
+  if (!memberId || !sessionId) return;
+  if (
+    !confirm(
+      '确定回收这张可使用票据？\n会向 Grok Build 注销该会话，正在使用它的机器会掉线。回收后需重新添加票据。',
+    )
+  ) {
+    return;
+  }
+  btn.disabled = true;
+  try {
+    await api(`/api/members/${encodeURIComponent(memberId)}/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    });
+    toast('已回收票据');
+    await load();
+    const latest = membersCache.find((m) => m.id === memberId);
+    if (latest) openSlotDialog(latest);
+  } catch (e) {
+    toast(e.message || String(e));
+    btn.disabled = false;
+  }
 });
 els.btnSlotDialogAdd?.addEventListener('click', async () => {
   const member = membersCache.find((m) => m.id === slotDialogMemberId);

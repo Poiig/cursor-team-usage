@@ -5567,3 +5567,112 @@ test('列表批量补席位：一次汇总各账号，并收回过期预留', as
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('logoutCursorSession：Bearer 注销长票，已失效视为成功', async () => {
+  const { logoutCursorSession } = await import('../src/cursor-api.js');
+  const jwt =
+    'eyJhbGciOiJub25lIn0.' +
+    Buffer.from(JSON.stringify({ sub: 'auth0|u-logout', exp: Math.floor(Date.now() / 1000) + 86400 })).toString(
+      'base64url',
+    ) +
+    '.x';
+  const cookie = buildCookieValue('u-logout', jwt);
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push({
+        url: String(url),
+        auth: init?.headers?.Authorization || init?.headers?.authorization,
+        body: init?.body,
+      });
+      return new Response('', { status: 200 });
+    };
+    await logoutCursorSession(cookie);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /\/auth\/logout$/);
+    assert.equal(calls[0].auth, `Bearer ${jwt}`);
+    assert.equal(calls[0].body, '{}');
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: 'not_authenticated' }), { status: 401 });
+    await logoutCursorSession(cookie);
+
+    await assert.rejects(() => logoutCursorSession(cookie, { refreshToken: 'session_rt_x' }), {
+      message: /设备绑定票据/,
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('回收票据：先注销再删席位路，切换中拒绝', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-recycle-ticket-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const liveJwt =
+    'eyJhbGciOiJub25lIn0.' +
+    Buffer.from(JSON.stringify({ sub: 'auth0|u-rec', exp: Math.floor(Date.now() / 1000) + 86400 })).toString(
+      'base64url',
+    ) +
+    '.x';
+  const liveCookie = buildCookieValue('u-rec', liveJwt);
+  const realFetch = globalThis.fetch;
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const now = new Date().toISOString();
+    const seat = {
+      id: 's-rec',
+      memberId: 'm-rec',
+      role: 'seat',
+      cookieValue: liveCookie,
+      refreshToken: null,
+      tokenExpiresAt: now,
+      status: 'occupied',
+      lastError: null,
+      occupiedHostname: 'host-a',
+      occupiedUsername: 'alice',
+      reservedUntil: null,
+      ticketId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await store.saveMemberSession(seat);
+    await store.saveMemberSession({ ...seat, id: 's-res', status: 'reserved', occupiedHostname: null });
+    let logoutHits = 0;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/auth/logout')) {
+        logoutHits += 1;
+        return new Response('', { status: 200 });
+      }
+      return realFetch(url);
+    };
+    const { recycleSeatTicket } = await import('../src/member-sessions.js');
+    const recycled = await recycleSeatTicket('m-rec', 's-rec');
+    assert.equal(recycled.occupiedHostname, 'host-a');
+    assert.equal(logoutHits, 1);
+    assert.equal(await store.getMemberSession('s-rec'), null);
+    await assert.rejects(() => recycleSeatTicket('m-rec', 's-res'), { message: /正在切换中/ });
+    assert.ok(await store.getMemberSession('s-res'));
+    await store.deleteMemberSessions('m-rec');
+  } finally {
+    globalThis.fetch = realFetch;
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
