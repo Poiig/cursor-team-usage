@@ -23,6 +23,10 @@ const PAGE_SIZE = 1000;
 const MAX_PAGES = 500;
 /** 翻页间隔：正常打开用量页不会连打下一页。 */
 export const USAGE_EVENTS_PAGE_GAP_MS = 400;
+/** 快照里多接口之间的间隔，避免一次 Promise.all 齐打。 */
+export const SNAPSHOT_API_BATCH_GAP_MS = 250;
+/** 快照接口每批并行数。 */
+export const SNAPSHOT_API_BATCH_SIZE = 2;
 /** 与 OpenUsage 一致：Cursor 桌面 OAuth client，JWT 自身兼作 refresh_token。 */
 const CURSOR_OAUTH_CLIENT_ID = 'KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB';
 /** 到期前一周主动换票，避免机器休眠跨过 exp。 */
@@ -75,7 +79,38 @@ export function isCursorAuthFailure(error) {
   const status = Number(error.status);
   if (status === 401 || status === 403) return true;
   const msg = String(error.message || error);
-  return /not_authenticated|HTTP 40[13]|会话鉴权失效/i.test(msg);
+  return /not_authenticated|HTTP 40[13]|会话鉴权失效|会话已失效/i.test(msg);
+}
+
+/**
+ * 个人号无团队 billing 明细；有 teamId / isTeamMember 才打 v2。
+ * @param {{ teamId?: number | null, isTeamMember?: boolean } | null | undefined} plan
+ */
+export function shouldFetchV2Billing(plan) {
+  if (!plan) return true;
+  if (plan.isTeamMember === true) return true;
+  const teamId = Number(plan.teamId);
+  return Number.isFinite(teamId) && teamId > 0;
+}
+
+/**
+ * 工厂函数按批并行，批间留间隔，降低突发请求密度。
+ * @template T
+ * @param {Array<() => Promise<T>>} factories
+ * @param {{ batchSize?: number, gapMs?: number }} [opts]
+ * @returns {Promise<T[]>}
+ */
+export async function settleInBatches(factories, opts = {}) {
+  const batchSize = Math.max(1, Number(opts.batchSize) || SNAPSHOT_API_BATCH_SIZE);
+  const gapMs = Math.max(0, Number(opts.gapMs) || SNAPSHOT_API_BATCH_GAP_MS);
+  /** @type {T[]} */
+  const out = [];
+  for (let i = 0; i < factories.length; i += batchSize) {
+    if (i > 0 && gapMs > 0) await sleep(gapMs);
+    const chunk = factories.slice(i, i + batchSize);
+    out.push(...(await Promise.all(chunk.map((fn) => fn()))));
+  }
+  return out;
 }
 
 /**
@@ -1725,6 +1760,8 @@ export async function fetchV2BillingItems(session, startIso, endIso, opts = {}) 
         },
       },
     );
+    // 个人号常见：200 + missing_team_id，没有可翻页的明细。
+    if (String(data?.availability || '') === 'missing_team_id') return events;
     const batch = Array.isArray(data?.data) ? data.data : [];
     for (const item of batch) {
       const row = billingItemToEvent(item);
@@ -1932,8 +1969,9 @@ export function mergeUsageEventsById(...lists) {
  * @param {{ cookieValue: string }} session
  * @param {number} startMs
  * @param {number} endMs
+ * @param {{ skipBilling?: boolean }} [opts]
  */
-export async function fetchUsageEventsMerged(session, startMs, endMs) {
+export async function fetchUsageEventsMerged(session, startMs, endMs, opts = {}) {
   const startIso = new Date(startMs).toISOString();
   const endIso = new Date(Math.max(endMs, startMs)).toISOString();
   // 串行拉两路，避免和刷新其它接口叠成突发请求。
@@ -1950,10 +1988,12 @@ export async function fetchUsageEventsMerged(session, startMs, endMs) {
   } catch (e) {
     legacyErr = e instanceof Error ? e : new Error(String(e));
   }
-  try {
-    billing = await fetchV2BillingItems(session, startIso, endIso, { maxPages: MAX_PAGES });
-  } catch (e) {
-    billingErr = e instanceof Error ? e : new Error(String(e));
+  if (!opts.skipBilling) {
+    try {
+      billing = await fetchV2BillingItems(session, startIso, endIso, { maxPages: MAX_PAGES });
+    } catch (e) {
+      billingErr = e instanceof Error ? e : new Error(String(e));
+    }
   }
   // 任一路失败都不落半套，否则 watermark 前移后漏掉的事件补不回来。
   if (legacyErr || billingErr) throw legacyErr || billingErr;
@@ -2136,29 +2176,36 @@ export async function fetchMemberSnapshot(cookieValue, opts = {}) {
   const planInfo = await optional('计划信息', fetchPlanInfo(session), null);
   const isMerged = planInfo?.isMerged === true;
 
+  const planFallback = {
+    membershipType: 'unknown',
+    daysRemainingOnTrial: null,
+    teamId: null,
+    isTeamMember: false,
+    customerBalance: null,
+    stripePrepaidCents: 0,
+  };
+  // 每批 2 个、批间留间隔：官网也不会一次齐开八个接口。
   const [me, plan, quota, hardLimit, usageSummary, periodUsage, grokBot, creditGrants, complatCredits] =
-    await Promise.all([
-      fetchMe(session),
-      optional('套餐', fetchStripeProfile(session), {
-        membershipType: 'unknown',
-        daysRemainingOnTrial: null,
-        teamId: null,
-        isTeamMember: false,
-        customerBalance: null,
-        stripePrepaidCents: 0,
-      }),
-      optional('请求额度', fetchPlanQuota(session), null),
-      optional('按量上限', fetchHardLimit(session), null),
-      optional('用量摘要', fetchUsageSummary(session), null),
-      fetchCurrentPeriodUsage(session),
-      isMerged ? Promise.resolve(null) : fetchGrokBotUsage(session),
-      isMerged
-        ? Promise.resolve(null)
-        : optional('积分余额', fetchCreditGrantsBalance(session), null),
-      isMerged
-        ? optional('统一积分', fetchComplatCreditBalance(session), null)
-        : Promise.resolve(null),
-    ]);
+    await settleInBatches(
+      [
+        () => fetchMe(session),
+        () => optional('套餐', fetchStripeProfile(session), planFallback),
+        () => optional('请求额度', fetchPlanQuota(session), null),
+        () => optional('按量上限', fetchHardLimit(session), null),
+        () => optional('用量摘要', fetchUsageSummary(session), null),
+        () => fetchCurrentPeriodUsage(session),
+        () => (isMerged ? Promise.resolve(null) : fetchGrokBotUsage(session)),
+        () =>
+          isMerged
+            ? Promise.resolve(null)
+            : optional('积分余额', fetchCreditGrantsBalance(session), null),
+        () =>
+          isMerged
+            ? optional('统一积分', fetchComplatCreditBalance(session), null)
+            : Promise.resolve(null),
+      ],
+      { batchSize: SNAPSHOT_API_BATCH_SIZE, gapMs: SNAPSHOT_API_BATCH_GAP_MS },
+    );
 
   const credits = isMerged
     ? complatCredits
@@ -2229,7 +2276,9 @@ export async function fetchMemberSnapshot(cookieValue, opts = {}) {
   /** @type {any[]} */
   let allEvents = [];
   try {
-    allEvents = await fetchUsageEventsMerged(session, fetchStart, fetchEnd);
+    allEvents = await fetchUsageEventsMerged(session, fetchStart, fetchEnd, {
+      skipBilling: !shouldFetchV2Billing(plan),
+    });
   } catch (error) {
     // 429 必须冒泡：吞掉会把刷新标成功，自动扫描继续打，限流更重。
     if (isCursorRateLimited(error)) throw error;

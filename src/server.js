@@ -658,6 +658,8 @@ function noteRefreshFailure(id, error, opts = {}) {
  */
 function isMemberDue(member, intervalSec, nowMs = Date.now()) {
   if (member?.id && isRefreshHeld(refreshHoldById.get(member.id), nowMs)) return false;
+  // 鉴权失败等人工换票；自动扫描再打只会白烧 401。
+  if (member.lastError && isCursorAuthFailure({ message: member.lastError })) return false;
   // 瞬时错误红条尽快再试，不必等满同步周期（仍受上方 hold 约束）
   if (member.lastError && isTransientCursorError({ message: member.lastError })) return true;
   return isMemberDueByInterval(member, intervalSec, nowMs);

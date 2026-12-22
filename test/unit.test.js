@@ -57,8 +57,12 @@ import {
   spendCellFromEvents,
   fetchV2BillingItems,
   fetchMemberSnapshot,
+  fetchUsageEventsMerged,
   isCursorRateLimited,
+  shouldFetchV2Billing,
+  settleInBatches,
   USAGE_EVENTS_PAGE_GAP_MS,
+  SNAPSHOT_API_BATCH_GAP_MS,
 } from '../src/cursor-api.js';
 import {
   formatPlanLabel,
@@ -1371,6 +1375,7 @@ test('isCursorAuthFailure 区分吊销与网络抖动', async () => {
   const { isCursorAuthFailure } = await import('../src/cursor-api.js');
   assert.equal(isCursorAuthFailure({ status: 401, message: 'x' }), true);
   assert.equal(isCursorAuthFailure({ message: '会话鉴权失效：用量摘要返回未认证' }), true);
+  assert.equal(isCursorAuthFailure({ message: '会话已失效，需重新登录' }), true);
   assert.equal(isCursorAuthFailure({ status: 500, message: 'boom' }), false);
 });
 
@@ -4900,6 +4905,79 @@ test('用量事件翻页留间隔，快照遇到 429 不吞掉', async () => {
       fetchMemberSnapshot(session.cookieValue),
       (err) => isCursorRateLimited(err),
     );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('快照批处理留间隔；个人号跳过 v2 billing', async () => {
+  assert.equal(shouldFetchV2Billing({ isTeamMember: true }), true);
+  assert.equal(shouldFetchV2Billing({ teamId: 12 }), true);
+  assert.equal(shouldFetchV2Billing({ isTeamMember: false, teamId: null }), false);
+  assert.equal(shouldFetchV2Billing({ isTeamMember: false, teamId: 0 }), false);
+
+  const stamps = [];
+  await settleInBatches(
+    [
+      async () => {
+        stamps.push(Date.now());
+        return 1;
+      },
+      async () => {
+        stamps.push(Date.now());
+        return 2;
+      },
+      async () => {
+        stamps.push(Date.now());
+        return 3;
+      },
+    ],
+    { batchSize: 2, gapMs: SNAPSHOT_API_BATCH_GAP_MS },
+  );
+  assert.equal(stamps.length, 3);
+  assert.ok(stamps[2] - stamps[0] >= SNAPSHOT_API_BATCH_GAP_MS);
+
+  const session = { cookieValue: buildCookieValue('user_solo', 'h.p.s') };
+  const realFetch = globalThis.fetch;
+  const hits = [];
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      hits.push(u);
+      if (u.includes('get-filtered-usage-events')) {
+        return new Response(
+          JSON.stringify({
+            usageEventsDisplay: [
+              {
+                id: 'e1',
+                timestamp: Date.now(),
+                model: 'auto',
+                tokenUsage: { inputTokens: 1 },
+              },
+            ],
+            totalUsageEventsCount: 1,
+          }),
+        );
+      }
+      if (u.includes('query-billing-items')) {
+        return new Response(JSON.stringify({ availability: 'missing_team_id' }));
+      }
+      return new Response(JSON.stringify({}));
+    };
+    const skipped = await fetchUsageEventsMerged(session, Date.now() - 86400000, Date.now(), {
+      skipBilling: true,
+    });
+    assert.equal(skipped.length, 1);
+    assert.equal(hits.some((u) => u.includes('query-billing-items')), false);
+
+    hits.length = 0;
+    const probed = await fetchV2BillingItems(
+      session,
+      '2026-12-20T00:00:00.000Z',
+      '2026-12-21T00:00:00.000Z',
+    );
+    assert.deepEqual(probed, []);
+    assert.equal(hits.filter((u) => u.includes('query-billing-items')).length, 1);
   } finally {
     globalThis.fetch = realFetch;
   }
