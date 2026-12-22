@@ -10,11 +10,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAccountUserLimits, getExpiringWithinDaysForSnapshot } from './config.js';
 import {
+  deleteAccountPresence,
+  deleteAccountPresenceByMember,
   listAppLogsForHydrate,
   listStoredReportEvents,
   listSwitchLogs,
   loadAccountPresenceMap,
-  saveAccountPresenceMap,
+  upsertAccountPresence,
 } from './store.js';
 import { PRESENCE_HYDRATE_MS } from './store-side-data.js';
 
@@ -52,7 +54,7 @@ async function importLegacyJsonOnce() {
     const parsed = JSON.parse(await readFile(LEGACY_FILE, 'utf8'));
     if (!parsed || typeof parsed !== 'object' || !Object.keys(parsed).length) return;
     cache = parsed;
-    await saveAccountPresenceMap(cache);
+    await persistRows(cache);
     try {
       await rename(LEGACY_FILE, `${LEGACY_FILE}.migrated`);
     } catch {
@@ -70,12 +72,40 @@ async function importLegacyJsonOnce() {
   }
 }
 
-async function persist() {
-  writeChain = writeChain.catch(() => {}).then(async () => {
-    await saveAccountPresenceMap(cache || {});
+function enqueueWrite(fn) {
+  writeChain = writeChain.catch(() => {}).then(fn);
+  return writeChain;
+}
+
+/** @param {string} key @param {any} row */
+async function persistRow(key, row) {
+  return enqueueWrite(async () => {
+    await upsertAccountPresence(key, row);
     cacheAt = Date.now();
   });
-  return writeChain;
+}
+
+/** @param {string} key */
+async function persistDelete(key) {
+  return enqueueWrite(async () => {
+    await deleteAccountPresence(key);
+    cacheAt = Date.now();
+  });
+}
+
+/** @param {string} memberId */
+async function persistDeleteMember(memberId) {
+  return enqueueWrite(async () => {
+    await deleteAccountPresenceByMember(memberId);
+    cacheAt = Date.now();
+  });
+}
+
+/** 启动回填/纠正只写触及的主机，避免整表覆盖把其它进程刚写入的席位抹掉。 */
+async function persistRows(rows) {
+  for (const [key, row] of Object.entries(rows || {})) {
+    if (row?.memberId) await persistRow(key, row);
+  }
 }
 
 /** 距额度重置日的天数（含到期日）；无有效 resetIso 返回 null。 */
@@ -251,7 +281,7 @@ export async function recordAccountPresence(input) {
     label: identity.label || hostname,
     lastSeenAt: new Date().toISOString(),
   };
-  await persist();
+  await persistRow(key, rows[key]);
 }
 
 /**
@@ -270,7 +300,7 @@ export async function removeMemberPresence(memberId, hostname) {
   const row = rows[key];
   if (!row || row.memberId !== id) return false;
   delete rows[key];
-  await persist();
+  await persistDelete(key);
   return true;
 }
 
@@ -290,7 +320,7 @@ export async function clearPresenceForMember(memberId) {
       n += 1;
     }
   }
-  if (n) await persist();
+  if (n) await persistDeleteMember(id);
   return n;
 }
 
@@ -372,6 +402,8 @@ export async function reconcilePresenceFromActivity() {
   }
 
   let wrote = 0;
+  /** @type {string[]} */
+  const changed = [];
   for (const [key, ev] of latest) {
     const cur = rows[key];
     // 库里没有 = 已删或从未占座，等真实上报/切换再写入
@@ -393,11 +425,12 @@ export async function reconcilePresenceFromActivity() {
       label: ev.label,
       lastSeenAt: new Date(evAt || Date.now()).toISOString(),
     };
+    changed.push(key);
     wrote += 1;
   }
   if (wrote) {
     cache = rows;
-    await persist();
+    await persistRows(Object.fromEntries(changed.map((key) => [key, rows[key]])));
   }
   return wrote;
 }
@@ -465,7 +498,10 @@ export async function hydratePresenceFromAppLog(now = Date.now()) {
       applyLine(line, seenMs);
     }
   }
-  if (changed) await persist();
+  if (changed) {
+    cache = rows;
+    await persistRows(rows);
+  }
 }
 
 /** 用户名 → 当前所在账号（粘性席位），供用户管理列表展示。 */

@@ -66,8 +66,8 @@ export function assertValidUsername(username) {
 /** @param {string} password */
 export function assertValidPassword(password, { allowDefault = false } = {}) {
   const next = String(password || '');
-  if (next.length < 4) throw new Error('密码至少 4 位');
   if (!allowDefault && next === 'admin') throw new Error('请勿继续使用默认密码 admin');
+  if (next.length < 8) throw new Error('密码至少 8 位');
   return next;
 }
 
@@ -257,13 +257,21 @@ export async function createUser(input) {
 
 /**
  * 本人改密；禁止继续使用默认密码 admin。
+ * 强制改密时刚用旧口令登录过，不再要一遍；平时改密必须核对当前密码。
  * @param {string} username
  * @param {string} password
+ * @param {string} [currentPassword]
  */
-export async function changeOwnPassword(username, password) {
+export async function changeOwnPassword(username, password, currentPassword) {
   const name = normalizeUsername(username);
   const user = await getConsoleUser(name);
   if (!user) throw new Error('用户不存在');
+  const forced = Boolean(user.mustChangePassword) || isDefaultPassword(user);
+  if (!forced && !verifyPassword(String(currentPassword || ''), user)) {
+    const err = new Error('当前密码错误');
+    err.status = 403;
+    throw err;
+  }
   const next = assertValidPassword(password);
   user.salt = newSalt();
   user.passwordHash = hashPassword(next, user.salt);

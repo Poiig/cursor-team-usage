@@ -67,6 +67,7 @@ import {
   clearSessionCookie,
   issueSessionToken,
   readSessionFromRequest,
+  sessionMatchesPassword,
   setSessionCookie,
 } from './session-auth.js';
 import {
@@ -76,6 +77,7 @@ import {
   deleteMember,
   findMemberByUserId,
   getAllMembersInternal,
+  getConsoleUser,
   getMemberInternal,
   getUsageEventsMeta,
   markUsageEventsCatchup,
@@ -110,6 +112,7 @@ import {
   syncConsoleSessionFromMember,
 } from './member-sessions.js';
 import {
+  canOperatorQueryHomeAccount,
   claimAccountSwitch,
   createAccountSwitch,
   finishAccountSwitch,
@@ -338,6 +341,37 @@ async function trustedOperatorName(username, proof) {
 }
 
 /**
+ * 席位和本机账号只认该使用人已登记的插件主机，请求里自报的 hostname 不能改绑。
+ * @param {string} operatorUsername
+ * @param {unknown} requested
+ */
+async function operatorBoundHostname(operatorUsername, requested) {
+  const plugin = await getPluginClientView(operatorUsername);
+  const locked = String(plugin?.hostname || '').trim();
+  if (locked) return locked;
+  return String(requested || '').trim();
+}
+
+/**
+ * 校验控制台 Cookie：账号仍有效且口令指纹匹配。给不走 requiresConsoleAuth 的下载口用。
+ * @param {import('node:http').IncomingMessage} req
+ */
+async function readValidConsoleAccount(req) {
+  const session = readSessionFromRequest(req);
+  if (!session) return null;
+  const account = await getConsoleUser(session.username);
+  if (
+    !account ||
+    account.disabled ||
+    account.pending ||
+    !sessionMatchesPassword(session, account.passwordHash)
+  ) {
+    return null;
+  }
+  return account;
+}
+
+/**
  * @param {import('node:http').ServerResponse} res
  * @param {number} status
  * @param {unknown} data
@@ -347,6 +381,9 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'same-origin',
+  // 脚本只许本站；进度条宽度仍走内联 style。本机桥和 blob 下载要单独放行。
+  'Content-Security-Policy':
+    "default-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:3781 http://localhost:3781; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
 };
 
 function sendJson(res, status, data, extraHeaders = {}) {
@@ -1111,6 +1148,7 @@ function requiresAdmin(pathname, method) {
   if (pathname === '/api/account-logs') return true;
   if (pathname === '/api/app-logs') return true;
   if (pathname === '/api/refresh-all' && method === 'POST') return true;
+  if (pathname.match(/^\/api\/members\/[^/]+\/refresh$/) && method === 'POST') return true;
   const memberWrite = pathname.match(/^\/api\/members\/[^/]+$/);
   if (memberWrite && (method === 'PUT' || method === 'DELETE')) return true;
   // 管理员手动移除账号使用人席位
@@ -1211,20 +1249,34 @@ const server = http.createServer(async (req, res) => {
         if (pathname.startsWith('/api/')) {
           return sendJson(res, 401, { error: '未登录', code: 'UNAUTHORIZED' });
         }
-        res.writeHead(302, { Location: loginRedirectUrl(url) });
+        res.writeHead(302, { Location: loginRedirectUrl(url), ...SECURITY_HEADERS });
         res.end();
         return;
       }
-      const me = await getPublicUser(session.username);
-      if (!me || me.disabled || me.pending) {
+      const account = await getConsoleUser(session.username);
+      if (
+        !account ||
+        account.disabled ||
+        account.pending ||
+        !sessionMatchesPassword(session, account.passwordHash)
+      ) {
         if (pathname.startsWith('/api/')) {
           return sendJson(res, 401, { error: '未登录', code: 'UNAUTHORIZED' });
         }
-        res.writeHead(302, { Location: loginRedirectUrl(url) });
+        res.writeHead(302, { Location: loginRedirectUrl(url), ...SECURITY_HEADERS });
         res.end();
         return;
       }
-      req.consoleUser = me.username;
+      req.consoleUser = account.username;
+      if (
+        pathname.startsWith('/api/') &&
+        (await mustChangePasswordFor(account.username)) &&
+        pathname !== '/api/auth/me' &&
+        pathname !== '/api/auth/change-password' &&
+        pathname !== '/api/auth/logout'
+      ) {
+        return sendJson(res, 403, { error: '请先修改密码', code: 'PASSWORD_CHANGE_REQUIRED' });
+      }
       if (requiresAdmin(pathname, method)) {
         await assertAdmin(req);
       }
@@ -1297,22 +1349,26 @@ const server = http.createServer(async (req, res) => {
       const token = String(url.searchParams.get('token') || '');
       const row = consumeInstallToken(token);
       if (!row) {
-        // 已登录管理员也可直接拉（面板调试）
-        const session = readSessionFromRequest(req);
-        if (!session || !(await isAdminUsername(session.username))) {
+        // 已登录管理员也可直接拉（面板调试）；改密后的旧 Cookie 不能再下安装包
+        const account = await readValidConsoleAccount(req);
+        if (
+          !account ||
+          !(await isAdminUsername(account.username)) ||
+          (await mustChangePasswordFor(account.username))
+        ) {
           await writeAppLog('下载插件', { 步骤: '拒绝', 原因: '安装令牌无效或已过期' });
           return sendJson(res, 401, { error: '安装令牌无效或已过期', code: 'INSTALL_TOKEN' });
         }
         const apiBaseUrl = getConfiguredPublicBaseUrl();
-        await logAppStep('下载插件', '打包', { 操作者: session.username, 来源: '管理员会话' });
+        await logAppStep('下载插件', '打包', { 操作者: account.username, 来源: '管理员会话' });
         const packed = await buildPatchedVsix({
           apiBaseUrl,
-          operatorUsername: session.username,
+          operatorUsername: account.username,
         });
-        await recordPluginInstall(session.username, packed);
+        await recordPluginInstall(account.username, packed);
         await writeAppLog('下载插件', {
           步骤: '完成',
-          操作者: session.username,
+          操作者: account.username,
           来源: '管理员会话',
           版本: packed.version,
         });
@@ -1388,7 +1444,7 @@ const server = http.createServer(async (req, res) => {
         throw err;
       }
       await logAppStep('登录', '签发会话', { 用户: user.username });
-      const token = issueSessionToken(user.username);
+      const token = issueSessionToken(user.username, user.passwordHash);
       setSessionCookie(res, token);
       await writeAppLog('登录', {
         步骤: '完成',
@@ -1456,10 +1512,17 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/auth/me') {
       const session = readSessionFromRequest(req);
       if (!session) return sendJson(res, 401, { error: '未登录', code: 'UNAUTHORIZED' });
-      const me = await getPublicUser(session.username);
-      if (!me || me.disabled || me.pending) {
+      const account = await getConsoleUser(session.username);
+      if (
+        !account ||
+        account.disabled ||
+        account.pending ||
+        !sessionMatchesPassword(session, account.passwordHash)
+      ) {
         return sendJson(res, 401, { error: '未登录', code: 'UNAUTHORIZED' });
       }
+      const me = await getPublicUser(account.username);
+      if (!me) return sendJson(res, 401, { error: '未登录', code: 'UNAUTHORIZED' });
       const [extMeta, plugin] = await Promise.all([
         getExtensionBuildMeta(),
         getPluginClientView(me.username),
@@ -1551,7 +1614,13 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readBody(req);
       await logAppStep('改密', '开始', { 用户: session.username });
-      const user = await changeOwnPassword(session.username, String(body?.password || ''));
+      const user = await changeOwnPassword(
+        session.username,
+        String(body?.password || ''),
+        String(body?.currentPassword || ''),
+      );
+      const account = await getConsoleUser(session.username);
+      if (account) setSessionCookie(res, issueSessionToken(account.username, account.passwordHash));
       await writeAppLog('改密', { 步骤: '完成', 用户: session.username });
       return sendJson(res, 200, { ok: true, user });
     }
@@ -1926,13 +1995,13 @@ const server = http.createServer(async (req, res) => {
           code: 'OPERATOR_PROOF',
         });
       }
-      await recordPluginReport(operatorUsername, {
+      const pluginView = await recordPluginReport(operatorUsername, {
         version: body?.pluginVersion,
         build: body?.pluginBuild,
         hostname: body?.hostname,
       });
       const droppedToken = body?.sessionToken || body?.refreshToken ? '已丢弃(旧插件)' : undefined;
-      const host = String(body?.hostname || '').trim();
+      const host = String(pluginView?.hostname || body?.hostname || '').trim();
       // 切换后席位粘住；仅「切换完成之后才开始」的上报可改席位（旧插件无时间戳仍按上报）
       const applyPresence = host
         ? await shouldApplyReportPresence(host, body?.clientStartedAt)
@@ -1978,14 +2047,14 @@ const server = http.createServer(async (req, res) => {
         await logAppStep('上报', '写入席位', {
           账号: memberLogLabel(member),
           使用人: operatorUsername,
-          主机名: body?.hostname || undefined,
+          主机名: host || undefined,
         });
         await recordAccountPresence({
           memberId: member.id,
           memberDisplayName: member.displayName,
-          hostname: body?.hostname,
+          hostname: host,
           username: operatorUsername,
-          label: operatorUsername || body?.displayName || body?.hostname,
+          label: operatorUsername || body?.displayName || host,
         });
       }
       await writeAppLog('上报', {
@@ -1995,7 +2064,7 @@ const server = http.createServer(async (req, res) => {
         携带Token: droppedToken,
         来源: member.source || undefined,
         使用人: operatorUsername,
-        主机名: body?.hostname || member.hostname || undefined,
+        主机名: host || member.hostname || undefined,
         邮箱: body?.email || member.email || undefined,
         插件版本: body?.pluginVersion || undefined,
         插件构建: body?.pluginBuild || undefined,
@@ -2032,7 +2101,7 @@ const server = http.createServer(async (req, res) => {
         memberId: member.id,
         memberDisplayName: member.displayName,
         memberEmail: body?.email || member.email || null,
-        hostname: String(body?.hostname || '').trim() || null,
+        hostname: host || null,
         hostRemark: String(body?.displayName || '').trim() || null,
         pluginVersion: String(body?.pluginVersion || '').trim() || null,
         pluginBuild: String(body?.pluginBuild || '').trim() || null,
@@ -2045,7 +2114,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         created: false,
         member: refreshed,
-        hostname: body?.hostname || null,
+        hostname: host || null,
         operatorVerified: true,
         operatorError: null,
       });
@@ -2054,13 +2123,37 @@ const server = http.createServer(async (req, res) => {
     // 无本地 home 备份时：按成员表首次上报 hostname 找回本机原账号
     if (method === 'GET' && pathname === '/api/agent/home-account') {
       assertAccessKey(req);
+      const operatorUsername = await trustedOperatorName(
+        req.headers['x-console-user'],
+        req.headers['x-operator-proof'],
+      );
+      if (!operatorUsername) {
+        await writeAppLog('查询本机账号', { 步骤: '拒绝', 原因: '插件使用人签名无效' });
+        return sendJson(res, 401, { error: '插件使用人签名无效', code: 'OPERATOR_PROOF' });
+      }
       const hostname = String(url.searchParams.get('hostname') || '').trim();
       if (!hostname) {
         const err = new Error('缺少 hostname');
         err.status = 400;
         throw err;
       }
-      await logAppStep('查询本机账号', '开始', { 主机名: hostname });
+      const plugin = await getPluginClientView(operatorUsername);
+      const presence = (await loadAccountPresenceMap())[hostname.toLowerCase()];
+      if (
+        !canOperatorQueryHomeAccount(operatorUsername, hostname, {
+          pluginHostname: plugin?.hostname,
+          presenceUsername: presence?.username,
+        })
+      ) {
+        await writeAppLog('查询本机账号', {
+          步骤: '拒绝',
+          操作者: operatorUsername,
+          主机名: hostname,
+          原因: '只能查询本机账号',
+        });
+        return sendJson(res, 403, { error: '只能查询本机账号' });
+      }
+      await logAppStep('查询本机账号', '开始', { 操作者: operatorUsername, 主机名: hostname });
       const home = await resolveHomeAccountForHostname(hostname);
       if (!home) {
         await writeAppLog('查询本机账号', { 步骤: '完成', 主机名: hostname, 结果: '未找到' });
@@ -2086,19 +2179,30 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/agent/switch/claim') {
       assertAccessKey(req);
       const body = await readBody(req);
+      const operatorUsername = await trustedOperatorName(
+        body?.operatorUsername,
+        body?.operatorProof,
+      );
+      if (!operatorUsername) {
+        await writeAppLog('切换领取', { 步骤: '拒绝', 原因: '插件使用人签名无效' });
+        return sendJson(res, 401, { error: '插件使用人签名无效', code: 'OPERATOR_PROOF' });
+      }
+      const claimHost = await operatorBoundHostname(operatorUsername, body?.hostname);
       await logAppStep('切换领取', '开始', {
-        主机名: body?.hostname || undefined,
+        操作者: operatorUsername,
+        主机名: claimHost || undefined,
         票据: body?.ticketId || undefined,
       });
       const claimed = await claimAccountSwitch({
         ticketId: body?.ticketId,
-        hostname: body?.hostname,
+        hostname: claimHost,
+        operatorUsername,
       });
       await writeAppLog('切换领取', {
         步骤: '完成',
         操作者: claimed.operatorUsername,
         账号: claimed.displayName,
-        主机名: body?.hostname || undefined,
+        主机名: claimHost || undefined,
         票据: claimed.ticketId,
       });
       return sendJson(res, 200, { ok: true, ...claimed });
@@ -2165,16 +2269,27 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/agent/switch/result') {
       assertAccessKey(req);
       const body = await readBody(req);
+      const operatorUsername = await trustedOperatorName(
+        body?.operatorUsername,
+        body?.operatorProof,
+      );
+      if (!operatorUsername) {
+        await writeAppLog('切换结果', { 步骤: '拒绝', 原因: '插件使用人签名无效' });
+        return sendJson(res, 401, { error: '插件使用人签名无效', code: 'OPERATOR_PROOF' });
+      }
+      const resultHost = await operatorBoundHostname(operatorUsername, body?.hostname);
       await logAppStep('切换结果', '开始', {
+        操作者: operatorUsername,
         记录: body?.logId || undefined,
-        主机名: body?.hostname || undefined,
+        主机名: resultHost || undefined,
         上报成功: body?.ok !== false,
       });
       const log = await finishAccountSwitch({
         logId: body?.logId,
         ok: body?.ok !== false,
         error: body?.error,
-        hostname: body?.hostname,
+        hostname: resultHost,
+        operatorUsername,
       });
       if (log.status === 'success') {
         await logAppStep('切换结果', '写入席位', {
@@ -2214,13 +2329,14 @@ const server = http.createServer(async (req, res) => {
         await writeAppLog('恢复本机账号', { 步骤: '拒绝', 原因: '插件使用人签名无效' });
         return sendJson(res, 401, { error: '插件使用人签名无效', code: 'OPERATOR_PROOF' });
       }
+      const restoreHost = await operatorBoundHostname(operatorUsername, body?.hostname);
       await logAppStep('恢复本机账号', '开始', {
         操作者: operatorUsername,
-        主机名: body?.hostname || undefined,
+        主机名: restoreHost || undefined,
       });
       const log = await recordHomeAccountRestore({
         operatorUsername,
-        hostname: body?.hostname,
+        hostname: restoreHost,
         email: body?.email,
         userId: body?.userId,
         memberId: body?.memberId,
@@ -2283,20 +2399,36 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/members') {
+      const users = await listPublicUsers();
       const named = applyPresenceDisplayNames(
         await enrichMembersWithPresence(await listMembers()),
         new Map(
-          (await listPublicUsers())
+          users
             .filter((user) => user.alias)
             .map((user) => [user.username.toLowerCase(), user.alias]),
         ),
       );
-      // 列表也按本地事件校正今日用量（官方事件接口失败时快照可能被写成 0）
+      // 事件汇总与席位票互不依赖，并行做，避免列表先等完所有账号的事件再补席位
+      const [eventMembers, sessionMembers] = await Promise.all([
+        Promise.all(named.map((m) => enrichPublicMemberFromEvents(m).then((row) => row || m))),
+        enrichMembersSessions(named),
+      ]);
+      const sessionsById = new Map(sessionMembers.map((m) => [m.id, m]));
       const members = attachAddedByLabels(
-        await enrichMembersSessions(
-          await Promise.all(named.map((m) => enrichPublicMemberFromEvents(m).then((row) => row || m))),
-        ),
-        await listPublicUsers(),
+        eventMembers.map((m) => {
+          const sess = sessionsById.get(m.id);
+          if (!sess) return m;
+          return {
+            ...m,
+            switchableTotal: sess.switchableTotal,
+            switchableIdle: sess.switchableIdle,
+            switchableOccupied: sess.switchableOccupied,
+            switchableDead: sess.switchableDead,
+            sessions: sess.sessions,
+            consoleTokenKey: sess.consoleTokenKey,
+          };
+        }),
+        users,
       );
       const recommended = recommendSwitchMember(members);
       return sendJson(res, 200, {
@@ -2330,6 +2462,7 @@ const server = http.createServer(async (req, res) => {
         displayName: body?.displayName,
         memberId: memberId || undefined,
         purpose,
+        startedBy: req.consoleUser,
       });
       await writeAppLog('添加账号', {
         步骤: '等待浏览器确认',
@@ -2353,7 +2486,7 @@ const server = http.createServer(async (req, res) => {
       }
       const loginId = String(url.searchParams.get('loginId') || '').trim();
       if (!loginId) throw new Error('缺少 loginId');
-      const polled = await pollCursorOAuthLogin(loginId);
+      const polled = await pollCursorOAuthLogin(loginId, req.consoleUser);
       // pending 每 2 秒一次不记；只记终态失败，便于排查「点了登录却没入池」
       if (polled.status === 'error' || polled.status === 'expired') {
         await writeAppLog('添加账号', {
@@ -2641,6 +2774,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (method === 'POST' && suffix === '/refresh') {
+        await assertAdmin(req);
         await logAppStep('刷新', '控制台单账号', { 账号: id, 操作者: req.consoleUser });
         const member = await refreshOne(id, { source: '控制台', trigger: '单账号刷新' });
         return sendJson(res, 200, { member });
@@ -2709,14 +2843,14 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' || method === 'HEAD') {
       if (pathname === '/' || pathname === '/index.html') {
         if (!readSessionFromRequest(req)) {
-          res.writeHead(302, { Location: loginRedirectUrl(url) });
+          res.writeHead(302, { Location: loginRedirectUrl(url), ...SECURITY_HEADERS });
           res.end();
           return;
         }
       }
       const rel = pathname === '/' ? '/index.html' : pathname;
       if (!PUBLIC_STATIC.has(rel) && requiresConsoleAuth(rel, method) && !readSessionFromRequest(req)) {
-        res.writeHead(302, { Location: loginRedirectUrl(url) });
+        res.writeHead(302, { Location: loginRedirectUrl(url), ...SECURITY_HEADERS });
         res.end();
         return;
       }

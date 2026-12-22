@@ -504,6 +504,51 @@ export async function saveAccountPresenceMap(map) {
   }
 }
 
+/**
+ * 按主机写入一行席位，不碰其它主机，避免本机+生产共用库时整表互踩。
+ * @param {string} key
+ * @param {any} row
+ */
+export async function upsertAccountPresence(key, row) {
+  const hostnameKey = String(key || '').trim().toLowerCase();
+  if (!hostnameKey || !row?.memberId) return;
+  await db().query(
+    `INSERT INTO account_presence
+      (hostname_key, hostname, member_id, member_display_name, username, label, last_seen_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)
+     ON CONFLICT (hostname_key) DO UPDATE SET
+       hostname = EXCLUDED.hostname,
+       member_id = EXCLUDED.member_id,
+       member_display_name = EXCLUDED.member_display_name,
+       username = EXCLUDED.username,
+       label = EXCLUDED.label,
+       last_seen_at = EXCLUDED.last_seen_at`,
+    [
+      hostnameKey,
+      String(row.hostname || hostnameKey),
+      String(row.memberId),
+      row.memberDisplayName != null ? String(row.memberDisplayName) : null,
+      row.username != null ? String(row.username) : null,
+      String(row.label || row.hostname || hostnameKey),
+      String(row.lastSeenAt || new Date().toISOString()),
+    ],
+  );
+}
+
+/** @param {string} key */
+export async function deleteAccountPresence(key) {
+  const hostnameKey = String(key || '').trim().toLowerCase();
+  if (!hostnameKey) return;
+  await db().query('DELETE FROM account_presence WHERE hostname_key = $1', [hostnameKey]);
+}
+
+/** @param {string} memberId */
+export async function deleteAccountPresenceByMember(memberId) {
+  const id = String(memberId || '').trim();
+  if (!id) return;
+  await db().query('DELETE FROM account_presence WHERE member_id = $1', [id]);
+}
+
 /** 把遗留 console_admin 迁入 console_users。 */
 async function migrateConsoleAdminToUsers() {
   const { rows: existing } = await db().query('SELECT 1 AS x FROM console_users LIMIT 1');

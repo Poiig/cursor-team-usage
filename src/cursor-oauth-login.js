@@ -46,6 +46,7 @@ export function setOAuthFetchForTests(fn) {
  *   memberId: string | null,
  *   purpose: string,
  *   batchId: string | null,
+ *   startedBy: string | null,
  *   createdAt: number,
  *   expiresAt: number,
  *   stage: 'pending' | 'done',
@@ -109,7 +110,7 @@ export function resetOAuthLoginsForTests() {
 
 /**
  * 开启一轮浏览器登录；返回授权 URL 供前端打开。
- * @param {{ displayName?: string, memberId?: string, purpose?: string, batchId?: string }} [input]
+ * @param {{ displayName?: string, memberId?: string, purpose?: string, batchId?: string, startedBy?: string }} [input]
  */
 export function startCursorOAuthLogin(input = {}) {
   pruneExpired();
@@ -126,6 +127,7 @@ export function startCursorOAuthLogin(input = {}) {
     memberId: String(input.memberId || '').trim() || null,
     purpose: String(input.purpose || '').trim() || 'console',
     batchId: String(input.batchId || '').trim() || null,
+    startedBy: String(input.startedBy || '').trim() || null,
     createdAt: now,
     expiresAt: now + OAUTH_LOGIN_TTL_MS,
     stage: 'pending',
@@ -274,12 +276,17 @@ export async function fetchCursorAuthPollOnce(session) {
 /**
  * 轮询一次；未完成返回 pending，成功返回 cookie 供入池。
  * @param {string} loginId
+ * @param {string} [startedBy]
  */
-export async function pollCursorOAuthLogin(loginId) {
+export async function pollCursorOAuthLogin(loginId, startedBy) {
   pruneExpired();
   const id = String(loginId || '').trim();
   const session = pendingLogins.get(id);
   if (!session) {
+    return { status: 'expired', error: '登录会话不存在或已过期，请重新开始' };
+  }
+  // 登录会话只给发起人轮询，避免旁人拿到 loginId 截走入池票据
+  if (session.startedBy && String(startedBy || '').trim() !== session.startedBy) {
     return { status: 'expired', error: '登录会话不存在或已过期，请重新开始' };
   }
   if (Date.now() > session.expiresAt) {

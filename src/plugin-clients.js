@@ -41,6 +41,16 @@ function cleanHostname(value) {
 }
 
 /**
+ * 首次心跳/上报记下主机名后不再改写，避免伪造别人的机器名去领本机账号。
+ * shortcut: 换电脑要重新从看板安装插件才会清空主机名，未做自助解锁。
+ */
+function lockedHostname(prevHostname, incoming) {
+  const locked = cleanHostname(prevHostname);
+  if (locked) return locked;
+  return cleanHostname(incoming) || null;
+}
+
+/**
  * 最近心跳（或顺带写心跳的上报）是否仍在在线窗口内。
  * @param {string | null | undefined} heartbeatAt
  * @param {number} [now]
@@ -93,6 +103,7 @@ export async function recordPluginInstall(username, info) {
     version,
     build: cleanToken(info?.build, 64) || null,
     installedAt: new Date().toISOString(),
+    hostname: null,
   };
   await savePluginClient(name, next);
   return pluginClientView(next);
@@ -118,7 +129,7 @@ export async function recordPluginReport(username, info) {
     reportBuild: cleanToken(info?.build, 64) || prev.reportBuild || null,
     reportedAt: now,
     heartbeatAt: now,
-    hostname: cleanHostname(info?.hostname) || prev.hostname || null,
+    hostname: lockedHostname(prev.hostname, info?.hostname),
   };
   await savePluginClient(name, next);
   return pluginClientView(next);
@@ -141,7 +152,7 @@ export async function recordPluginHeartbeat(username, info) {
     ...prev,
     version: prev.version || version,
     heartbeatAt: new Date().toISOString(),
-    hostname: cleanHostname(info?.hostname) || prev.hostname || null,
+    hostname: lockedHostname(prev.hostname, info?.hostname),
   };
   await savePluginClient(name, next);
   return pluginClientView(next);

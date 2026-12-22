@@ -838,3 +838,32 @@ export async function saveAccountPresenceMap(map) {
   await mkdir(DATA_DIR, { recursive: true });
   await writeFile(PRESENCE_PATH, JSON.stringify(map || {}, null, 2) + '\n', 'utf8');
 }
+
+/** @param {string} key @param {any} row */
+export async function upsertAccountPresence(key, row) {
+  const hostnameKey = String(key || '').trim().toLowerCase();
+  if (!hostnameKey || !row?.memberId) return;
+  const map = await loadAccountPresenceMap();
+  map[hostnameKey] = row;
+  await saveAccountPresenceMap(map);
+}
+
+/** @param {string} key */
+export async function deleteAccountPresence(key) {
+  const hostnameKey = String(key || '').trim().toLowerCase();
+  if (!hostnameKey) return;
+  const map = await loadAccountPresenceMap();
+  delete map[hostnameKey];
+  await saveAccountPresenceMap(map);
+}
+
+/** @param {string} memberId */
+export async function deleteAccountPresenceByMember(memberId) {
+  const id = String(memberId || '').trim();
+  if (!id) return;
+  const map = await loadAccountPresenceMap();
+  for (const [key, row] of Object.entries(map)) {
+    if (row?.memberId === id) delete map[key];
+  }
+  await saveAccountPresenceMap(map);
+}

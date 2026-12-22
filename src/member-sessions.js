@@ -19,6 +19,7 @@ import {
 } from './cursor-api.js';
 import { noSeatTicketReason } from '../public/shared.js';
 import {
+  getAllMembersInternal,
   getMemberInternal,
   getMemberSession,
   listMemberSessions,
@@ -108,11 +109,14 @@ export async function verifySessionTicket(cookieValue, opts = {}) {
   }
 }
 
-/** @param {any} member */
-export async function ensureConsoleSession(member) {
+/**
+ * @param {any} member
+ * @param {MemberSession[]} [rows] 列表批量补全时传入已查出的会话，避免按账号再查一遍
+ */
+export async function ensureConsoleSession(member, rows) {
   if (!member?.id || !member.cookieValue) return null;
-  const rows = await listMemberSessions(member.id);
-  const existing = rows.find((r) => r.role === 'console');
+  const list = rows || (await listMemberSessions(member.id));
+  const existing = list.find((r) => r.role === 'console');
   const now = new Date().toISOString();
   if (existing) {
     if (existing.cookieValue !== member.cookieValue) {
@@ -245,8 +249,30 @@ export async function enrichMemberSessions(member) {
 
 /** @param {any[]} members */
 export async function enrichMembersSessions(members) {
+  const list = members || [];
+  if (!list.length) return [];
+  const internals = new Map((await getAllMembersInternal()).map((m) => [m.id, m]));
+  // 一次读出全部席位，收回过期预留后按账号分组，避免列表按人串行查库
+  const allRows = await listMemberSessions();
+  await releaseStaleReservationRows(allRows, Date.now());
+  const grouped = new Map();
+  for (const row of allRows) {
+    const arr = grouped.get(row.memberId) || [];
+    arr.push(row);
+    grouped.set(row.memberId, arr);
+  }
   const out = [];
-  for (const m of members || []) out.push(await enrichMemberSessions(m));
+  for (const member of list) {
+    const internal = internals.get(member.id);
+    const rows = grouped.get(member.id) || [];
+    if (internal) await ensureConsoleSession(internal, rows);
+    const consoleCookie = internal?.cookieValue || member.cookieValue;
+    out.push({
+      ...member,
+      ...summarizeSessions(rows),
+      consoleTokenKey: consoleCookie ? sessionDisplayKey(consoleCookie) : member.consoleTokenKey || null,
+    });
+  }
   return out;
 }
 
@@ -265,7 +291,7 @@ async function releaseStaleReservationRows(rows, nowMs) {
     if (row.status !== 'reserved') continue;
     const until = Date.parse(row.reservedUntil || '');
     if (Number.isFinite(until) && until > nowMs) continue;
-    await saveMemberSession({
+    const saved = await saveMemberSession({
       ...row,
       status: 'idle',
       reservedUntil: null,
@@ -274,6 +300,7 @@ async function releaseStaleReservationRows(rows, nowMs) {
       occupiedUsername: null,
       updatedAt: new Date().toISOString(),
     });
+    Object.assign(row, saved);
   }
 }
 

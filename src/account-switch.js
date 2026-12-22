@@ -176,6 +176,30 @@ export function pickHomeMemberByHostname(members, hostname) {
 }
 
 /**
+ * 本机账号查询必须对上该使用人已登记的插件主机；席位若已记别人则拒绝。
+ * @param {string} operatorUsername
+ * @param {string} hostname
+ * @param {{ pluginHostname?: string | null, presenceUsername?: string | null }} [ctx]
+ */
+export function canOperatorQueryHomeAccount(operatorUsername, hostname, ctx = {}) {
+  const operator = String(operatorUsername || '')
+    .trim()
+    .toLowerCase();
+  const host = String(hostname || '')
+    .trim()
+    .toLowerCase();
+  if (!operator || !host) return false;
+  const pluginHost = String(ctx.pluginHostname || '')
+    .trim()
+    .toLowerCase();
+  if (!pluginHost || pluginHost !== host) return false;
+  const presenceUser = String(ctx.presenceUsername || '')
+    .trim()
+    .toLowerCase();
+  return !presenceUser || presenceUser === operator;
+}
+
+/**
  * 无本地 home 备份时：用主机名在号池里找回本机原注册账号的可写入会话。
  * @param {string} hostname
  * @returns {Promise<null | { memberId: string, displayName: string, email: string | null, auth: ReturnType<typeof buildLocalAuthPayload> }>}
@@ -492,8 +516,8 @@ export async function createAccountSwitch(input) {
 }
 
 /**
- * 扩展用 Access Key 领取票据；一次性，领取后内存票据标记 claimed。
- * @param {{ ticketId: string, hostname?: string }} input
+ * 扩展用 Access Key + 使用人签名领取票据；一次性，领取后内存票据标记 claimed。
+ * @param {{ ticketId: string, hostname?: string, operatorUsername?: string }} input
  */
 export async function claimAccountSwitch(input) {
   await sweepExpiredTickets();
@@ -525,6 +549,21 @@ export async function claimAccountSwitch(input) {
     err.status = 410;
     throw err;
   }
+  const claimer = String(input.operatorUsername || '').trim();
+  // 签名已在接口层校验；这里挡住拿别人票据来领 Token
+  if (!claimer || claimer !== ticket.operatorUsername) {
+    await writeAppLog('切换领取', {
+      步骤: '失败',
+      票据: ticketId,
+      操作者: claimer || undefined,
+      错误: '切换票据不属于当前使用人',
+    });
+    const err = new Error('切换票据不属于当前使用人');
+    err.status = 403;
+    throw err;
+  }
+  // 先占住再 await，避免并发两次都通过未领取检查
+  ticket.claimed = true;
   const operator = await getPublicUser(ticket.operatorUsername);
   if (!operator || operator.disabled || operator.pending) {
     tickets.delete(ticketId);
@@ -537,8 +576,6 @@ export async function claimAccountSwitch(input) {
     err.status = 403;
     throw err;
   }
-
-  ticket.claimed = true;
   const hostname = input.hostname ? String(input.hostname).trim() : null;
   await writeAppLog('切换领取', {
     步骤: '绑定主机',
@@ -637,14 +674,20 @@ export async function recordHomeAccountRestore(input) {
 
 /**
  * 扩展回报切换结果（成功或失败）。
- * @param {{ logId: string, ok: boolean, error?: string, hostname?: string }} input
+ * @param {{ logId: string, ok: boolean, error?: string, hostname?: string, operatorUsername?: string }} input
  */
 export async function finishAccountSwitch(input) {
   const logId = String(input.logId || '').trim();
   const log = await getSwitchLog(logId);
   if (!log) throw new Error('切换记录不存在');
+  const reporter = String(input.operatorUsername || '').trim();
+  if (!reporter || reporter !== log.operatorUsername) {
+    const err = new Error('切换记录不属于当前使用人');
+    err.status = 403;
+    throw err;
+  }
   if (log.status === 'success' || log.status === 'failed') {
-    return log;
+    return publicSwitchLog(log);
   }
   const finishedAt = new Date().toISOString();
   if (input.ok) {
@@ -670,12 +713,14 @@ export async function finishAccountSwitch(input) {
       });
       await recycleSeatsForHostname(hostname, { exceptMemberId: log.memberId });
     }
-    return updateSwitchLog(logId, {
-      status: 'success',
-      error: null,
-      hostname,
-      finishedAt,
-    });
+    return publicSwitchLog(
+      await updateSwitchLog(logId, {
+        status: 'success',
+        error: null,
+        hostname,
+        finishedAt,
+      }),
+    );
   }
   const failedTicket = [...tickets.values()].find((t) => t.logId === logId);
   if (failedTicket?.sessionId && !failedTicket.reusedOccupied) {
@@ -686,18 +731,27 @@ export async function finishAccountSwitch(input) {
     });
     await releaseSeatReservation(failedTicket.sessionId, failedTicket.id);
   }
-  return updateSwitchLog(logId, {
-    status: 'failed',
-    error: String(input.error || '切换失败'),
-    hostname: input.hostname ?? log.hostname,
-    finishedAt,
-  });
+  return publicSwitchLog(
+    await updateSwitchLog(logId, {
+      status: 'failed',
+      error: String(input.error || '切换失败'),
+      hostname: input.hostname ?? log.hostname,
+      finishedAt,
+    }),
+  );
+}
+
+/** 对外日志去掉一次性票据，避免旁人拿 ticketId 去领 Token。 */
+export function publicSwitchLog(log) {
+  if (!log || typeof log !== 'object') return log;
+  const { ticketId, ...rest } = log;
+  return rest;
 }
 
 /** @param {{ limit?: number }} [opts] */
 export async function listAccountSwitchLogs(opts) {
   await sweepExpiredTickets();
-  return listSwitchLogs(opts);
+  return (await listSwitchLogs(opts)).map(publicSwitchLog);
 }
 
 /**
@@ -710,7 +764,7 @@ export async function getSwitchReport(opts = {}) {
   const logs = await listSwitchLogs({ limit });
   return {
     operators: buildSwitchReport(logs),
-    recent: logs.slice(0, 100),
+    recent: logs.slice(0, 100).map(publicSwitchLog),
     sampled: logs.length,
   };
 }

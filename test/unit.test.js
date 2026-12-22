@@ -1742,7 +1742,8 @@ test('用户名与密码校验', async () => {
   const { assertValidUsername, assertValidPassword, toPublicUser } = await import('../src/users.js');
   assert.equal(assertValidUsername('张三'), '张三');
   assert.throws(() => assertValidUsername('bad name!'), /用户名/);
-  assert.equal(assertValidPassword('abcd'), 'abcd');
+  assert.equal(assertValidPassword('abcdefgh'), 'abcdefgh');
+  assert.throws(() => assertValidPassword('abcd'), /至少 8 位/);
   assert.throws(() => assertValidPassword('admin'), /默认密码/);
   const pub = toPublicUser({
     username: 'u1',
@@ -2231,6 +2232,12 @@ test('reconcile 不复活已删除席位；仅纠正库内错误归属', async (
 
     // 库内仍占着、但审计显示已切到别的号 → 应纠正
     await presence.recordAccountPresence({
+      memberId: 'm-other',
+      memberDisplayName: '旁路',
+      hostname: 'PC-OTHER',
+      username: 'carol',
+    });
+    await presence.recordAccountPresence({
       memberId: 'm-old',
       memberDisplayName: '旧',
       hostname: 'PC-KEEP',
@@ -2251,6 +2258,7 @@ test('reconcile 不复活已删除席位；仅纠正库内错误归属', async (
     assert.equal((await presence.getMemberCapacity({ id: 'm1' })).activeUserCount, 0);
     assert.equal((await presence.getMemberCapacity({ id: 'm-old' })).activeUserCount, 0);
     assert.equal((await presence.getMemberCapacity({ id: 'm-new' })).activeUserCount, 1);
+    assert.equal((await presence.getMemberCapacity({ id: 'm-other' })).activeUserCount, 1);
   } finally {
     presence.resetPresenceCacheForTests();
     const sqlite = await import('../src/store-sqlite.js');
@@ -2339,7 +2347,12 @@ test('插件使用人签名与版本展示', async () => {
     hostname: 'PC-1',
   });
   assert.equal(reported.state, 'reported');
-  assert.equal(reported.hostname, 'PC-1');
+  assert.equal(reported.hostname, 'PC-HB');
+  const spoofed = await recordPluginHeartbeat(name, { version: '0.2.8', hostname: 'PC-VICTIM' });
+  assert.equal(spoofed?.hostname, 'PC-HB');
+  await recordPluginInstall(name, { version: '0.2.8', build: 'abc' });
+  const rebound = await recordPluginHeartbeat(name, { version: '0.2.8', hostname: 'PC-NEW' });
+  assert.equal(rebound?.hostname, 'PC-NEW');
   assert.equal(reported.online, true);
   assert.ok(reported.heartbeatAt);
   await recordPluginReport(name, { version: '<bad>', build: 'def' });
@@ -3041,6 +3054,13 @@ test('Cursor OAuth：优先 POST poll，无路由时回退 GET', async () => {
     const wait = await pollCursorOAuthLogin(s2.loginId);
     assert.equal(wait.status, 'pending');
     assert.deepEqual(calls, ['POST']);
+
+    resetOAuthLoginsForTests();
+    const owned = startCursorOAuthLogin({ startedBy: 'alice' });
+    const stolen = await pollCursorOAuthLogin(owned.loginId, 'bob');
+    assert.equal(stolen.status, 'expired');
+    const ownWait = await pollCursorOAuthLogin(owned.loginId, 'alice');
+    assert.equal(ownWait.status, 'pending');
   } finally {
     setOAuthFetchForTests(null);
     resetOAuthLoginsForTests();
@@ -5198,5 +5218,352 @@ test('看板发版信息来自 git commit 与构建时间', () => {
     else process.env.GIT_SHA = prevSha;
     if (prevDate == null) delete process.env.RELEASED_AT;
     else process.env.RELEASED_AT = prevDate;
+  }
+});
+
+test('会话带口令指纹，改密后旧票失效', async () => {
+  await loadAppConfig();
+  const { issueSessionToken, verifySessionToken, sessionMatchesPassword } = await import(
+    '../src/session-auth.js'
+  );
+  const token = issueSessionToken('alice', 'hash-old');
+  const session = verifySessionToken(token);
+  assert.equal(session?.username, 'alice');
+  assert.equal(sessionMatchesPassword(session, 'hash-old'), true);
+  assert.equal(sessionMatchesPassword(session, 'hash-new'), false);
+  assert.equal(verifySessionToken('not-a-token'), null);
+});
+
+test('本机账号查询：必须对上已登记插件主机，席位被别人占用则拒绝', async () => {
+  const { canOperatorQueryHomeAccount, publicSwitchLog } = await import('../src/account-switch.js');
+  assert.equal(
+    canOperatorQueryHomeAccount('alice', 'PC-A', { pluginHostname: 'PC-A' }),
+    true,
+  );
+  assert.equal(
+    canOperatorQueryHomeAccount('alice', 'PC-A', {
+      pluginHostname: 'PC-A',
+      presenceUsername: 'alice',
+    }),
+    true,
+  );
+  assert.equal(
+    canOperatorQueryHomeAccount('bob', 'PC-A', {
+      pluginHostname: 'PC-A',
+      presenceUsername: 'alice',
+    }),
+    false,
+  );
+  assert.equal(
+    canOperatorQueryHomeAccount('alice', 'PC-A', { presenceUsername: 'alice' }),
+    false,
+  );
+  assert.equal(
+    canOperatorQueryHomeAccount('alice', 'PC-B', { pluginHostname: 'PC-A' }),
+    false,
+  );
+  assert.equal('ticketId' in publicSwitchLog({ id: '1', ticketId: 'secret' }), false);
+});
+
+test('改密：强制改密可跳过当前密码，平时必须核对', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-password-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const { initUsers, createUser, changeOwnPassword, authenticateUser } = await import(
+      '../src/users.js'
+    );
+    await initUsers();
+    await createUser({ username: 'alice', password: 'alice-old' });
+    await changeOwnPassword('alice', 'alice-new1');
+    await assert.rejects(() => changeOwnPassword('alice', 'alice-new2'), /当前密码错误/);
+    await assert.rejects(
+      () => changeOwnPassword('alice', 'alice-new2', 'wrong-pass'),
+      /当前密码错误/,
+    );
+    await changeOwnPassword('alice', 'alice-new2', 'alice-new1');
+    assert.equal((await authenticateUser('alice', 'alice-new2'))?.username, 'alice');
+    assert.equal(await authenticateUser('alice', 'alice-new1'), null);
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('席位按行写入：更新一台主机不会抹掉其它主机', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-presence-row-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const now = new Date().toISOString();
+    await store.saveAccountPresenceMap({
+      'pc-a': {
+        memberId: 'm1',
+        hostname: 'PC-A',
+        username: 'alice',
+        label: 'alice',
+        lastSeenAt: now,
+      },
+      'pc-b': {
+        memberId: 'm2',
+        hostname: 'PC-B',
+        username: 'bob',
+        label: 'bob',
+        lastSeenAt: now,
+      },
+    });
+    await store.upsertAccountPresence('pc-a', {
+      memberId: 'm3',
+      hostname: 'PC-A',
+      username: 'carol',
+      label: 'carol',
+      lastSeenAt: now,
+    });
+    const afterUpsert = await store.loadAccountPresenceMap();
+    assert.equal(afterUpsert['pc-a'].memberId, 'm3');
+    assert.equal(afterUpsert['pc-b'].memberId, 'm2');
+    await store.deleteAccountPresence('pc-a');
+    const afterDelete = await store.loadAccountPresenceMap();
+    assert.equal(afterDelete['pc-a'], undefined);
+    assert.equal(afterDelete['pc-b'].username, 'bob');
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('切换领取：使用人必须匹配，并发只能领到一次，列表不回 ticketId', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-claim-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const liveJwt =
+    'eyJhbGciOiJub25lIn0.' +
+    Buffer.from(
+      JSON.stringify({ sub: 'auth0|u-claim', exp: Math.floor(Date.now() / 1000) + 86400 }),
+    ).toString('base64url') +
+    '.x';
+  const liveCookie = buildCookieValue('u-claim', liveJwt);
+  const realFetch = globalThis.fetch;
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const { initUsers } = await import('../src/users.js');
+    await initUsers();
+    const added = await store.addMember({
+      displayName: '领取测',
+      sessionToken: liveCookie,
+    });
+    const now = new Date().toISOString();
+    await store.saveMemberSession({
+      id: 's-claim',
+      memberId: added.id,
+      role: 'seat',
+      cookieValue: liveCookie,
+      refreshToken: null,
+      tokenExpiresAt: new Date(Date.now() + 86400000).toISOString(),
+      status: 'idle',
+      lastError: null,
+      occupiedHostname: null,
+      occupiedUsername: null,
+      reservedUntil: null,
+      ticketId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/api/auth/me')) {
+        return new Response(JSON.stringify({ email: 'claim@example.com' }), { status: 200 });
+      }
+      return realFetch(url);
+    };
+    const { createAccountSwitch, claimAccountSwitch, listAccountSwitchLogs, finishAccountSwitch } =
+      await import('../src/account-switch.js');
+    const created = await createAccountSwitch({
+      memberId: added.id,
+      operatorUsername: 'admin',
+    });
+    assert.ok(created.ticketId);
+    const listed = await listAccountSwitchLogs({ limit: 10 });
+    assert.equal(listed.some((row) => row.ticketId), false);
+
+    await assert.rejects(
+      () =>
+        claimAccountSwitch({
+          ticketId: created.ticketId,
+          hostname: 'PC-A',
+          operatorUsername: 'bob',
+        }),
+      /不属于当前使用人/,
+    );
+
+    const raced = await Promise.allSettled([
+      claimAccountSwitch({
+        ticketId: created.ticketId,
+        hostname: 'PC-A',
+        operatorUsername: 'admin',
+      }),
+      claimAccountSwitch({
+        ticketId: created.ticketId,
+        hostname: 'PC-A',
+        operatorUsername: 'admin',
+      }),
+    ]);
+    const won = raced.filter((row) => row.status === 'fulfilled');
+    const lost = raced.filter((row) => row.status === 'rejected');
+    assert.equal(won.length, 1);
+    assert.equal(lost.length, 1);
+    assert.match(String(lost[0].reason?.message || lost[0].reason), /已被领取/);
+
+    await assert.rejects(
+      () =>
+        finishAccountSwitch({
+          logId: created.logId,
+          ok: true,
+          hostname: 'PC-A',
+          operatorUsername: 'bob',
+        }),
+      /不属于当前使用人/,
+    );
+    const finished = await finishAccountSwitch({
+      logId: created.logId,
+      ok: true,
+      hostname: 'PC-A',
+      operatorUsername: 'admin',
+    });
+    assert.equal(finished.status, 'success');
+    assert.equal('ticketId' in finished, false);
+  } finally {
+    globalThis.fetch = realFetch;
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('列表批量补席位：一次汇总各账号，并收回过期预留', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-enrich-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const liveJwt = (sub) =>
+    'eyJhbGciOiJub25lIn0.' +
+    Buffer.from(JSON.stringify({ sub, exp: Math.floor(Date.now() / 1000) + 86400 })).toString(
+      'base64url',
+    ) +
+    '.x';
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const cookieA = buildCookieValue('u-enrich-a', liveJwt('auth0|u-enrich-a'));
+    const cookieB = buildCookieValue('u-enrich-b', liveJwt('auth0|u-enrich-b'));
+    const a = await store.addMember({ displayName: '甲', sessionToken: cookieA });
+    const b = await store.addMember({ displayName: '乙', sessionToken: cookieB });
+    const now = new Date().toISOString();
+    const seat = (id, memberId, cookie, status, extra = {}) => ({
+      id,
+      memberId,
+      role: 'seat',
+      cookieValue: cookie,
+      refreshToken: null,
+      tokenExpiresAt: new Date(Date.now() + 86400000).toISOString(),
+      status,
+      lastError: null,
+      occupiedHostname: extra.occupiedHostname || null,
+      occupiedUsername: extra.occupiedUsername || null,
+      reservedUntil: extra.reservedUntil || null,
+      ticketId: extra.ticketId || null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await store.saveMemberSession(seat('seat-a-idle', a.id, cookieA, 'idle'));
+    await store.saveMemberSession(
+      seat('seat-a-stale', a.id, cookieA, 'reserved', {
+        reservedUntil: new Date(Date.now() - 1000).toISOString(),
+        ticketId: 'stale-ticket',
+        occupiedHostname: 'PC-OLD',
+      }),
+    );
+    await store.saveMemberSession(
+      seat('seat-b-occ', b.id, cookieB, 'occupied', {
+        occupiedHostname: 'PC-B',
+        occupiedUsername: 'bob',
+      }),
+    );
+    const { enrichMembersSessions } = await import('../src/member-sessions.js');
+    const listed = await store.listMembers();
+    const enriched = await enrichMembersSessions(listed);
+    const byId = new Map(enriched.map((m) => [m.id, m]));
+    assert.equal(byId.get(a.id).switchableTotal, 2);
+    assert.equal(byId.get(a.id).switchableIdle, 2);
+    assert.equal(byId.get(a.id).switchableOccupied, 0);
+    assert.equal(byId.get(b.id).switchableTotal, 1);
+    assert.equal(byId.get(b.id).switchableOccupied, 1);
+    assert.ok(byId.get(a.id).consoleTokenKey);
+    const stale = await store.getMemberSession('seat-a-stale');
+    assert.equal(stale.status, 'idle');
+    assert.equal(stale.ticketId, null);
+    const consoles = (await store.listMemberSessions()).filter((r) => r.role === 'console');
+    assert.equal(consoles.length, 2);
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
   }
 });

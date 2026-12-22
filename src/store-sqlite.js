@@ -192,11 +192,17 @@ function database() {
   return db;
 }
 
-/** 把内存库写回磁盘，保证进程退出前改动不丢。 */
+let persistChain = Promise.resolve();
+
+/** 把内存库写回磁盘；串行导出，避免并发 persist 互相覆盖半成品文件。 */
 async function persist() {
-  const data = database().export();
-  await mkdir(path.dirname(dbPath), { recursive: true });
-  await writeFile(dbPath, Buffer.from(data));
+  const run = persistChain.catch(() => {}).then(async () => {
+    const data = database().export();
+    await mkdir(path.dirname(dbPath), { recursive: true });
+    await writeFile(dbPath, Buffer.from(data));
+  });
+  persistChain = run;
+  return run;
 }
 
 /**
@@ -484,6 +490,54 @@ export async function saveAccountPresenceMap(map) {
       ],
     );
   }
+  await persist();
+}
+
+/**
+ * 按主机写入一行席位，不碰其它主机，避免本机+生产共用库时整表互踩。
+ * @param {string} key
+ * @param {any} row
+ */
+export async function upsertAccountPresence(key, row) {
+  const hostnameKey = String(key || '').trim().toLowerCase();
+  if (!hostnameKey || !row?.memberId) return;
+  run(
+    `INSERT INTO account_presence
+      (hostname_key, hostname, member_id, member_display_name, username, label, last_seen_at)
+     VALUES (?,?,?,?,?,?,?)
+     ON CONFLICT(hostname_key) DO UPDATE SET
+       hostname = excluded.hostname,
+       member_id = excluded.member_id,
+       member_display_name = excluded.member_display_name,
+       username = excluded.username,
+       label = excluded.label,
+       last_seen_at = excluded.last_seen_at`,
+    [
+      hostnameKey,
+      String(row.hostname || hostnameKey),
+      String(row.memberId),
+      row.memberDisplayName != null ? String(row.memberDisplayName) : null,
+      row.username != null ? String(row.username) : null,
+      String(row.label || row.hostname || hostnameKey),
+      String(row.lastSeenAt || new Date().toISOString()),
+    ],
+  );
+  await persist();
+}
+
+/** @param {string} key */
+export async function deleteAccountPresence(key) {
+  const hostnameKey = String(key || '').trim().toLowerCase();
+  if (!hostnameKey) return;
+  run('DELETE FROM account_presence WHERE hostname_key = ?', [hostnameKey]);
+  await persist();
+}
+
+/** @param {string} memberId */
+export async function deleteAccountPresenceByMember(memberId) {
+  const id = String(memberId || '').trim();
+  if (!id) return;
+  run('DELETE FROM account_presence WHERE member_id = ?', [id]);
   await persist();
 }
 

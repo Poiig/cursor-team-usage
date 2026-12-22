@@ -120,11 +120,18 @@ export async function fetchHomeAccountFromBoard(
   config: ReporterConfig,
 ): Promise<AuthBackupRecord | null> {
   if (!config.apiBaseUrl || !config.accessKey) return null;
+  if (!config.operatorUsername || !config.operatorProof) {
+    throw new Error('未绑定看板用户（请用个性化安装包重装）');
+  }
   const hostname = os.hostname();
   const url = `${config.apiBaseUrl}/api/agent/home-account?hostname=${encodeURIComponent(hostname)}`;
   const res = await fetch(url, {
     signal: AbortSignal.timeout(15_000),
-    headers: { 'X-Access-Key': config.accessKey },
+    headers: {
+      'X-Access-Key': config.accessKey,
+      'X-Console-User': config.operatorUsername,
+      'X-Operator-Proof': config.operatorProof,
+    },
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
@@ -241,6 +248,9 @@ export async function claimSwitchTicket(
   auth: LocalAuthPayload;
 }> {
   assertReporterConfig(config);
+  if (!config.operatorUsername || !config.operatorProof) {
+    throw new Error('未绑定看板用户（请用个性化安装包重装）');
+  }
   const res = await fetch(`${config.apiBaseUrl}/api/agent/switch/claim`, {
     signal: AbortSignal.timeout(30_000),
     method: 'POST',
@@ -251,6 +261,8 @@ export async function claimSwitchTicket(
     body: JSON.stringify({
       ticketId,
       hostname: os.hostname(),
+      operatorUsername: config.operatorUsername,
+      operatorProof: config.operatorProof,
     }),
   });
   const data = (await res.json().catch(() => ({}))) as {
@@ -283,6 +295,9 @@ export async function reportSwitchResult(
   input: { logId: string; ok: boolean; error?: string },
 ): Promise<void> {
   assertReporterConfig(config);
+  if (!config.operatorUsername || !config.operatorProof) {
+    throw new Error('未绑定看板用户（请用个性化安装包重装）');
+  }
   const res = await fetch(`${config.apiBaseUrl}/api/agent/switch/result`, {
     signal: AbortSignal.timeout(30_000),
     method: 'POST',
@@ -295,6 +310,8 @@ export async function reportSwitchResult(
       ok: input.ok,
       error: input.error,
       hostname: os.hostname(),
+      operatorUsername: config.operatorUsername,
+      operatorProof: config.operatorProof,
     }),
   });
   if (!res.ok) {

@@ -949,7 +949,11 @@ function renderAccountRow(member) {
               : `<button type="button" class="btn sm primary" data-action="switch" title="${escapeHtml(policyBlocked ? `管理员不受限：${policyBlocked}` : '使用此账号登录本机 Grok Build')}">${isRecommended ? '推荐使用' : '使用'}</button>`
           }
           <button type="button" class="btn icon" data-action="rules" title="查看用户规则" aria-label="查看用户规则"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
-          <button type="button" class="btn icon" data-action="refresh" title="刷新">↻</button>
+          ${
+            isAdmin()
+              ? '<button type="button" class="btn icon" data-action="refresh" title="刷新">↻</button>'
+              : ''
+          }
           ${
             isAdmin()
               ? `<button type="button" class="btn icon" data-action="edit" title="更新账号">✎</button>
@@ -3704,7 +3708,7 @@ els.btnSaveUser?.addEventListener('click', async () => {
   const password = els.fieldUserPassword?.value || '';
   const role = els.fieldUserRole?.value || 'user';
   if (!username) return toast('请填写用户名');
-  if (password.length < 4) return toast('密码至少 4 位');
+  if (password.length < 8) return toast('密码至少 8 位');
   setBusy(els.btnSaveUser, true, '创建中…');
   try {
     await api('/api/users', {
@@ -3784,9 +3788,9 @@ els.userTableBody?.addEventListener('click', async (event) => {
   }
 
   if (action === 'reset') {
-    const password = prompt(`为「${username}」设置新密码（至少 4 位）：`);
+    const password = prompt(`为「${username}」设置新密码（至少 8 位）：`);
     if (password == null) return;
-    if (password.length < 4) return toast('密码至少 4 位');
+    if (password.length < 8) return toast('密码至少 8 位');
     setBusy(btn, true, '…');
     try {
       await api(`/api/users/${encodeURIComponent(username)}/reset-password`, {
@@ -3943,9 +3947,9 @@ els.btnForceChangePassword?.addEventListener('click', async () => {
     els.forcePasswordError.classList.add('hidden');
     els.forcePasswordError.textContent = '';
   }
-  if (p1.length < 4) {
+  if (p1.length < 8) {
     if (els.forcePasswordError) {
-      els.forcePasswordError.textContent = '密码至少 4 位';
+      els.forcePasswordError.textContent = '密码至少 8 位';
       els.forcePasswordError.classList.remove('hidden');
     }
     return;
@@ -3967,6 +3971,7 @@ els.btnForceChangePassword?.addEventListener('click', async () => {
     forcePasswordRequired = false;
     if (els.forcePasswordDialog?.open) els.forcePasswordDialog.close();
     toast('密码已更新，可继续使用');
+    await load();
     const stillBlocked = await refreshPluginGateFromMe().catch(() => false);
     if (!stillBlocked) maybeStartOnboarding();
   } catch (e) {
@@ -4305,6 +4310,7 @@ els.btnSettingsCancel?.addEventListener('click', closeSettingsDialog);
 applySettingsToForm();
 ensurePasswordPolicy()
   .then(async () => {
+    if (forcePasswordRequired) return;
     await load();
     maybeStartOnboarding();
   })

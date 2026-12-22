@@ -246,6 +246,21 @@ export async function saveAccountPresenceMap(map) {
   return api().saveAccountPresenceMap(map);
 }
 
+/** @param {string} key @param {any} row */
+export async function upsertAccountPresence(key, row) {
+  return api().upsertAccountPresence(key, row);
+}
+
+/** @param {string} key */
+export async function deleteAccountPresence(key) {
+  return api().deleteAccountPresence(key);
+}
+
+/** @param {string} memberId */
+export async function deleteAccountPresenceByMember(memberId) {
+  return api().deleteAccountPresenceByMember(memberId);
+}
+
 export async function loadPluginClientsMap() {
   return api().loadPluginClientsMap();
 }

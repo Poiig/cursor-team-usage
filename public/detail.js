@@ -788,6 +788,11 @@ if (!memberId) {
   els.sub.textContent = '请从列表页点击账号进入';
 } else {
   setupEventsInfiniteScroll();
+  void api('/api/auth/me')
+    .then((me) => {
+      if (me?.role === 'admin') els.btnRefresh?.classList.remove('hidden');
+    })
+    .catch(() => {});
   loadMember()
     .then(async () => {
       // 周订阅「今天」常无 Cursor 事件；默认拉近 30 天才有明细

@@ -40,6 +40,10 @@ export async function api(path, options = {}) {
     location.href = `/login.html${next === '/' ? '' : `?next=${encodeURIComponent(next)}`}${location.hash}`;
     throw new Error('未登录');
   }
+  if (res.status === 403 && data.code === 'PASSWORD_CHANGE_REQUIRED') {
+    if (location.pathname !== '/' && location.pathname !== '/index.html') location.href = '/';
+    throw new Error(data.error || '请先修改密码');
+  }
   if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
   return data;
 }

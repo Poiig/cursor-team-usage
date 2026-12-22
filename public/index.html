@@ -87,7 +87,7 @@
             <button type="button" class="btn primary" id="btnSwitchRecommended" title="使用按当前消耗速度剩余最多的账号">推荐使用</button>
             <button type="button" class="btn" id="btnRestoreLocal" title="恢复首次切换前记下的本机 Grok Build 账号">恢复本机账号</button>
             <button type="button" class="btn admin-only hidden" id="btnExport" title="导出账号列表 JSON">导出</button>
-            <button type="button" class="btn" id="btnRefreshAll" title="从额度更新时间最早的账号开始逐个刷新">刷新用量</button>
+            <button type="button" class="btn admin-only hidden" id="btnRefreshAll" title="从额度更新时间最早的账号开始逐个刷新">刷新用量</button>
             <button type="button" class="btn primary" id="btnAdd">+ 添加账号</button>
           </div>
         </div>
@@ -444,7 +444,7 @@
         </label>
         <label>
           初始密码
-          <input id="fieldUserPassword" type="password" placeholder="至少 4 位" autocomplete="new-password" />
+          <input id="fieldUserPassword" type="password" placeholder="至少 8 位" autocomplete="new-password" />
         </label>
         <label>
           角色
@@ -604,7 +604,7 @@
         </p>
         <label>
           新密码
-          <input id="forceNewPassword" type="password" placeholder="至少 4 位，勿再用 admin" autocomplete="new-password" />
+          <input id="forceNewPassword" type="password" placeholder="至少 8 位，勿再用 admin" autocomplete="new-password" />
         </label>
         <label>
           确认新密码

@@ -8,19 +8,31 @@ import { getSessionSecret } from './config.js';
 const COOKIE_NAME = 'ctu_session';
 const TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** 口令指纹进会话，改密后旧 Cookie 立刻失效。 */
+export function passwordStamp(passwordHash) {
+  return createHmac('sha256', getSessionSecret())
+    .update(`pw:${String(passwordHash || '')}`)
+    .digest('base64url')
+    .slice(0, 16);
+}
+
 /**
  * @param {string} username
+ * @param {string} passwordHash
  */
-export function issueSessionToken(username) {
+export function issueSessionToken(username, passwordHash) {
   const exp = Date.now() + TTL_MS;
-  const payload = Buffer.from(JSON.stringify({ u: username, exp }), 'utf8').toString('base64url');
+  const payload = Buffer.from(
+    JSON.stringify({ u: username, exp, p: passwordStamp(passwordHash) }),
+    'utf8',
+  ).toString('base64url');
   const sig = createHmac('sha256', getSessionSecret()).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
 /**
  * @param {string} token
- * @returns {{ username: string } | null}
+ * @returns {{ username: string, passwordStamp: string } | null}
  */
 export function verifySessionToken(token) {
   if (!token || !token.includes('.')) return null;
@@ -33,10 +45,24 @@ export function verifySessionToken(token) {
   try {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     if (!data?.u || !data?.exp || Number(data.exp) < Date.now()) return null;
-    return { username: String(data.u) };
+    // 升级前签发的会话没有口令指纹，一律作废，避免改密后旧票还能用
+    if (!data?.p) return null;
+    return { username: String(data.u), passwordStamp: String(data.p) };
   } catch {
     return null;
   }
+}
+
+/**
+ * @param {{ passwordStamp?: string } | null | undefined} session
+ * @param {string} passwordHash
+ */
+export function sessionMatchesPassword(session, passwordHash) {
+  const given = String(session?.passwordStamp || '');
+  const expect = passwordStamp(passwordHash);
+  const a = Buffer.from(given);
+  const b = Buffer.from(expect);
+  return a.length === b.length && a.length > 0 && timingSafeEqual(a, b);
 }
 
 /**
