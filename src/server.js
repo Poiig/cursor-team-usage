@@ -168,7 +168,7 @@ import {
 } from './plugin-clients.js';
 import { recordPluginUpgrade } from './plugin-upgrade.js';
 import { listReportEvents, recordReportEvent } from './report-log.js';
-import { runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
+import { pushSwitchApprovalNotice, runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
 import { getPersonDetail } from './people.js';
 import {
   approveUser,
@@ -2719,6 +2719,12 @@ const server = http.createServer(async (req, res) => {
         申请人: row.requester,
         账号: memberLogLabel(member),
       });
+      await pushSwitchApprovalNotice({
+        kind: row.status,
+        row,
+        member,
+        actor: String(req.consoleUser || ''),
+      });
       return sendJson(res, 200, { ok: true, status: row.status });
     }
 
@@ -2965,6 +2971,7 @@ const server = http.createServer(async (req, res) => {
             账号: memberLogLabel(member),
             审批人: member.addedBy || '管理员',
           });
+          await pushSwitchApprovalNotice({ kind: 'request', row, member });
         }
         return sendJson(res, 200, { ok: true, status: row.status, created });
       }

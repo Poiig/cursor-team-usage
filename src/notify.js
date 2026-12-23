@@ -1,15 +1,18 @@
 /**
  * 通知推送：目前仅企业微信群机器人 webhook。
  * 配置 NOTIFY_CHANNEL + NOTIFY_BOT_ID；定时推送临期且额度充足、可使用的账号。
+ * 使用审批发起 / 批准 / 拒绝时，用同一通道 @ 对应的人（看板用户名即企微英文名）。
  */
 
 import { computeUsagePace, isSessionRejected, needsReauth, TOKEN_EXPIRY_WARN_DAYS } from '../public/shared.js';
 import { enrichMembersWithPresence } from './account-presence.js';
 import { isExpiringMember, switchBlockReason, usageTotalPercentOf } from './account-switch.js';
+import { writeAppLog } from './app-log.js';
 import { getNotifyConfig, isWeeklyUsageSnapshot } from './config.js';
 import { enrichMembersSessions } from './member-sessions.js';
 import { listMembers } from './store.js';
-import { writeAppLog } from './app-log.js';
+import { approverOf } from './switch-approval.js';
+import { listPublicUsers } from './users.js';
 
 /** 没有账单窗口、算不出节奏时的兜底：已用超过此比例不算充足。 */
 export const SUFFICIENT_USED_MAX = 80;
@@ -131,6 +134,151 @@ function wecomFont(color, text) {
 /** 显示名进 markdown，去掉尖括号避免拆掉 font 标签。 */
 function wecomPlain(text) {
   return String(text ?? '').replace(/[<>]/g, '');
+}
+
+/** 看板用户名即企微英文名。正文必须写 <@userid>，写成 @userid 只是普通文字，提醒不到人。 */
+function wecomUserId(username) {
+  return String(username || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_\u4e00-\u9fff.-]/g, '');
+}
+
+/** @param {unknown} username */
+function wecomMention(username) {
+  const id = wecomUserId(username);
+  return id ? `<@${id}>` : '';
+}
+
+/** 审批推送用邮箱认账号；显示名经常就是录入人中文名，写成「申请使用 高山」会看不懂。 */
+function approvalAccountLabel(member) {
+  return wecomPlain(member?.email || member?.lastSnapshot?.email || member?.displayName || '未知');
+}
+
+/** @param {unknown} name */
+const lowerName = (name) => String(name || '').trim().toLowerCase();
+
+/**
+ * 库里的用户名可能大小写与 addedBy 不一致，@ 时用落库的原名。
+ * @param {Array<{ username: string }>} users
+ * @param {unknown} username
+ */
+function storedUsername(users, username) {
+  const u = users.find((x) => lowerName(x.username) === lowerName(username));
+  return u?.username || String(username || '').trim();
+}
+
+/** @param {Array<{ username: string, alias?: string }>} users @param {unknown} username */
+function userAlias(users, username) {
+  const u = users.find((x) => lowerName(x.username) === lowerName(username));
+  return wecomPlain(u?.alias || u?.username || username || '');
+}
+
+/**
+ * 审批企微正文：申请人用别名，@ 必须写成 <@userid> 才会在句子里生效。
+ * @param {{
+ *   kind: 'request' | 'approved' | 'rejected',
+ *   mentions?: string[],
+ *   requester?: string,
+ *   requesterLabel?: string,
+ *   owner?: string,
+ *   account?: string,
+ *   panelUrl?: string | null,
+ * }} input
+ */
+export function buildSwitchApprovalNotifyText(input) {
+  const account = wecomPlain(input.account || '未知');
+  const requesterLabel = wecomPlain(input.requesterLabel || input.requester || '');
+  const ownerAt = wecomMention(input.owner);
+  const added = ownerAt ? `${ownerAt} 添加的 ${account} 账号` : `管理员维护的 ${account} 账号`;
+  const panelUrl = String(input.panelUrl || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const mentionLine =
+    input.kind === 'request'
+      ? ownerAt || (input.mentions || []).map(wecomMention).filter(Boolean).join(' ')
+      : wecomMention(input.requester);
+  const lines = ['# 账号使用申请', ''];
+  if (mentionLine) lines.push(mentionLine, '');
+  if (input.kind === 'request') {
+    lines.push(`> ${requesterLabel} 申请使用 ${added}`);
+    lines.push('> 请到看板批准或拒绝。申请 24 小时内有效。');
+  } else if (input.kind === 'approved') {
+    lines.push(`> 你申请使用 ${added}已通过`);
+    lines.push('> 24 小时内可在看板使用一次。');
+  } else {
+    lines.push(`> 你申请使用 ${added}未通过`);
+  }
+  if (panelUrl) lines.push('', `[打开看板](${panelUrl})`);
+  return lines.join('\n');
+}
+
+/**
+ * 发起时 @ 审批人；录入人不可用则 @ 全部可用管理员。批准 / 拒绝只 @ 申请人。
+ * @param {'request' | 'approved' | 'rejected'} kind
+ * @param {{ member?: any, requester?: string }} input
+ * @param {Array<{ username: string, role?: string, disabled?: boolean, pending?: boolean }>} users
+ */
+export function switchApprovalNotifyMentions(kind, input, users) {
+  if (kind !== 'request') return [storedUsername(users, input.requester)].filter(Boolean);
+  const approver = approverOf(input.member, users);
+  if (approver) return [storedUsername(users, approver)];
+  return users.filter((u) => u.role === 'admin' && !u.disabled && !u.pending).map((u) => u.username);
+}
+
+/**
+ * 审批状态变了就推企微。未配置通道时跳过；失败只记日志，不挡审批本身。
+ * @param {{
+ *   kind: 'request' | 'approved' | 'rejected',
+ *   row: { requester: string },
+ *   member: any,
+ *   actor?: string,
+ * }} input
+ */
+export async function pushSwitchApprovalNotice(input) {
+  const cfg = getNotifyConfig();
+  if (!cfg.enabled) return;
+  try {
+    const users = await listPublicUsers();
+    const panelUrl = String(process.env.PUBLIC_BASE_URL || '')
+      .trim()
+      .replace(/\/+$/, '');
+    const mentions = switchApprovalNotifyMentions(
+      input.kind,
+      { member: input.member, requester: input.row.requester },
+      users,
+    );
+    const approver = approverOf(input.member, users);
+    const owner = approver ? storedUsername(users, approver) : '';
+    const account = approvalAccountLabel(input.member);
+    const text = buildSwitchApprovalNotifyText({
+      kind: input.kind,
+      mentions,
+      requester: storedUsername(users, input.row.requester),
+      requesterLabel: userAlias(users, input.row.requester),
+      owner,
+      account,
+      panelUrl,
+    });
+    const webhookUrl = resolveWecomWebhookUrl(cfg.botId);
+    if (!webhookUrl) throw new Error('未配置 NOTIFY_BOT_ID（企微机器人 key）');
+    await sendWecomMarkdown({ webhookUrl, text });
+    await writeAppLog('使用审批推送', {
+      步骤: '完成',
+      结果: '成功',
+      类型: input.kind,
+      申请人: input.row.requester,
+      账号: account,
+      提醒: mentions.join(',') || undefined,
+    });
+  } catch (e) {
+    console.error('使用审批推送失败:', e?.message || e);
+    await writeAppLog('使用审批推送', {
+      步骤: '失败',
+      类型: input.kind,
+      申请人: input.row?.requester,
+      错误: e?.message || String(e),
+    }).catch(() => {});
+  }
 }
 
 /**

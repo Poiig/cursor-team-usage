@@ -3270,6 +3270,71 @@ test('wecom expiring notify: filter and body', async () => {
   assert.ok(delay > 0 && delay < 2 * 3600 * 1000);
 });
 
+test('使用审批企微文案：@用户名，批准拒绝同步申请人', async () => {
+  const { buildSwitchApprovalNotifyText, switchApprovalNotifyMentions } = await import('../src/notify.js');
+  const users = [
+    { username: 'Owner', role: 'user' },
+    { username: 'admin', role: 'admin' },
+    { username: 'gone', role: 'admin', disabled: true },
+    { username: 'chenyao', role: 'user', alias: '陈瑶' },
+  ];
+  assert.deepEqual(switchApprovalNotifyMentions('request', { member: { addedBy: 'owner' } }, users), ['Owner']);
+  assert.deepEqual(switchApprovalNotifyMentions('request', { member: { addedBy: 'missing' } }, users), ['admin']);
+  assert.deepEqual(switchApprovalNotifyMentions('approved', { requester: 'ChenYao' }, users), ['chenyao']);
+
+  const request = buildSwitchApprovalNotifyText({
+    kind: 'request',
+    requester: 'chenyao',
+    requesterLabel: '陈瑶',
+    owner: 'allengao',
+    account: 'gaoshan960212@gmail.com',
+    panelUrl: 'http://192.168.1.1:3780/',
+  });
+  assert.equal(
+    request,
+    [
+      '# 账号使用申请',
+      '',
+      '<@allengao>',
+      '',
+      '> 陈瑶 申请使用 <@allengao> 添加的 gaoshan960212@gmail.com 账号',
+      '> 请到看板批准或拒绝。申请 24 小时内有效。',
+      '',
+      '[打开看板](http://192.168.1.1:3780)',
+    ].join('\n'),
+  );
+  assert.doesNotMatch(request, /使用审批|@allengao[^>]|申请使用 高山|看板：/);
+
+  const approved = buildSwitchApprovalNotifyText({
+    kind: 'approved',
+    requester: 'chenyao',
+    owner: 'allengao',
+    account: 'gaoshan960212@gmail.com',
+  });
+  assert.equal(
+    approved,
+    [
+      '# 账号使用申请',
+      '',
+      '<@chenyao>',
+      '',
+      '> 你申请使用 <@allengao> 添加的 gaoshan960212@gmail.com 账号已通过',
+      '> 24 小时内可在看板使用一次。',
+    ].join('\n'),
+  );
+
+  const rejected = buildSwitchApprovalNotifyText({
+    kind: 'rejected',
+    requester: 'chenyao',
+    mentions: ['admin'],
+    account: 'gaoshan960212@gmail.com',
+  });
+  assert.equal(
+    rejected,
+    ['# 账号使用申请', '', '<@chenyao>', '', '> 你申请使用 管理员维护的 gaoshan960212@gmail.com 账号未通过'].join('\n'),
+  );
+});
+
 test('刷新退避：Retry-After / 鉴权 / 指数倍增', async () => {
   const { nextRefreshBackoffMs, isRefreshHeld } = await import('../src/refresh-due.js');
   assert.equal(nextRefreshBackoffMs(1, { auth: true }), 60 * 60 * 1000);
