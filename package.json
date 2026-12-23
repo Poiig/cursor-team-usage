@@ -22,7 +22,7 @@
     "ext:asset": "node scripts/build-extension-asset.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "license": "MIT",
   "dependencies": {
