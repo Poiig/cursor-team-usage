@@ -46,6 +46,11 @@ export async function fillMemberAddedBy(id, addedBy) {
   return api().fillMemberAddedBy(id, addedBy);
 }
 
+/** @param {string} id @param {string[]} usernames */
+export async function setMemberAssignedUsers(id, usernames) {
+  return api().setMemberAssignedUsers(id, usernames);
+}
+
 /**
  * @param {string} id
  * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean, refreshToken?: string | null }} patch
@@ -165,6 +170,11 @@ export async function updateSwitchLog(id, patch) {
   return api().updateSwitchLog(id, patch);
 }
 
+/** 管理员删除某账号某台设备的近期使用记录（上报 + 切换），让它不再占设备名额。 */
+export async function deleteHostActivitySince(memberId, hostname, sinceIso) {
+  return api().deleteHostActivitySince(memberId, hostname, sinceIso);
+}
+
 /** @param {{ limit?: number }} [opts] */
 export async function listSwitchLogs(opts) {
   return api().listSwitchLogs(opts);
@@ -236,6 +246,11 @@ export async function aggregateUsageModelAccountsInRange(model, startMs, endMs, 
   return api().aggregateUsageModelAccountsInRange(model, startMs, endMs, excludeMemberIds);
 }
 
+/** 某时刻起有 Grok Bot 用量的账号及最近一次时间（毫秒）。 @param {number} sinceMs */
+export async function listGrokBotMembersSince(sinceMs) {
+  return api().listGrokBotMembersSince(sinceMs);
+}
+
 /** 账号使用人席位（按主机）。 */
 export async function loadAccountPresenceMap() {
   return api().loadAccountPresenceMap();
@@ -295,6 +310,11 @@ export async function listStoredReportEvents(limit) {
   return api().listReportEvents(limit);
 }
 
+/** 某时刻起成功上报过的 (账号, 主机, 使用人) 去重行，用于统计账号 24 小时内的电脑数。 @param {string} sinceIso */
+export async function listReportHostsSince(sinceIso) {
+  return api().listReportHostsSince(sinceIso);
+}
+
 export async function listStoredApplications() {
   return api().listApplications();
 }
@@ -307,6 +327,16 @@ export async function upsertApplication(row) {
 /** @param {string} token */
 export async function getApplicationByToken(token) {
   return api().getApplicationByToken(token);
+}
+
+/** 某时刻起发起的账号使用审批，新的在前。 @param {string} sinceIso */
+export async function listSwitchApprovals(sinceIso) {
+  return api().listSwitchApprovals(sinceIso);
+}
+
+/** @param {any} row */
+export async function saveSwitchApproval(row) {
+  return api().saveSwitchApproval(row);
 }
 
 /** @param {any} row */

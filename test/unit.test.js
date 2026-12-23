@@ -4598,7 +4598,7 @@ test('switchBlockReason：人数未满仍要有空闲票据，人数满了普通
   );
 });
 
-test('主机上报离开后回收席位：活票回空闲，死票待补', async () => {
+test('主机上报离开后回收席位：活票回空闲，死票直接删除，探活失败也放掉占用', async () => {
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const pathMod = await import('node:path');
@@ -4652,6 +4652,7 @@ test('主机上报离开后回收席位：活票回空闲，死票待补', async
     assert.equal((await store.getMemberSession('s-stay')).status, 'occupied');
 
     await store.saveMemberSession(seat('s-dead', 'm-old'));
+    await store.saveMemberSession({ ...seat('s-old-dead', 'm-old'), status: 'dead' });
     globalThis.fetch = async (url) => {
       if (String(url).includes('/api/auth/me')) {
         return new Response(JSON.stringify({ error: 'not_authenticated' }), { status: 401 });
@@ -4659,7 +4660,20 @@ test('主机上报离开后回收席位：活票回空闲，死票待补', async
       return realFetch(url);
     };
     await recycleSeatsForHostname('host-a', { exceptMemberId: 'm-new' });
-    assert.equal((await store.getMemberSession('s-dead')).status, 'dead');
+    assert.equal(await store.getMemberSession('s-dead'), null);
+    assert.equal(await store.getMemberSession('s-old-dead'), null);
+
+    // 探活网络失败：不能删票，但人已离开，占用必须放掉
+    await store.saveMemberSession(seat('s-net', 'm-old'));
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/api/auth/me')) throw new Error('connect ETIMEDOUT');
+      return realFetch(url);
+    };
+    await recycleSeatsForHostname('host-a', { exceptMemberId: 'm-new' });
+    const net = await store.getMemberSession('s-net');
+    assert.equal(net.status, 'idle');
+    assert.equal(net.occupiedHostname, null);
+    assert.match(net.lastError, /ETIMEDOUT/);
     await store.deleteMemberSessions('m-old');
     await store.deleteMemberSessions('m-new');
   } finally {
@@ -5666,6 +5680,416 @@ test('回收票据：先注销再删席位路，切换中拒绝', async () => {
     await store.deleteMemberSessions('m-rec');
   } finally {
     globalThis.fetch = realFetch;
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('待补票自动清理：仅使用人仍在席位且无可用票时保留，其余删除', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-dead-clean-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const mkCookie = (sub) =>
+    buildCookieValue(
+      sub,
+      'eyJhbGciOiJub25lIn0.' +
+        Buffer.from(JSON.stringify({ sub: `auth0|${sub}`, exp: Math.floor(Date.now() / 1000) + 86400 })).toString(
+          'base64url',
+        ) +
+        '.x',
+    );
+  const deadCookie = mkCookie('u-dead');
+  const liveCookie = mkCookie('u-live');
+  const realFetch = globalThis.fetch;
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const now = new Date().toISOString();
+    const base = {
+      memberId: 'm-clean',
+      role: 'seat',
+      refreshToken: null,
+      tokenExpiresAt: now,
+      lastError: null,
+      reservedUntil: null,
+      ticketId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await store.upsertAccountPresence('host-stay', {
+      memberId: 'm-clean',
+      hostname: 'Host-Stay',
+      username: 'alice',
+      label: 'alice',
+      lastSeenAt: now,
+    });
+    await store.upsertAccountPresence('host-gone', {
+      memberId: 'm-other',
+      hostname: 'Host-Gone',
+      username: 'bob',
+      label: 'bob',
+      lastSeenAt: now,
+    });
+    await store.saveMemberSession({
+      ...base,
+      id: 's-idle-fail',
+      cookieValue: deadCookie,
+      status: 'idle',
+      occupiedHostname: null,
+      occupiedUsername: null,
+    });
+    await store.saveMemberSession({
+      ...base,
+      id: 's-gone-dead',
+      cookieValue: deadCookie,
+      status: 'dead',
+      occupiedHostname: 'Host-Gone',
+      occupiedUsername: 'bob',
+    });
+    await store.saveMemberSession({
+      ...base,
+      id: 's-stay-fail',
+      cookieValue: deadCookie,
+      status: 'occupied',
+      occupiedHostname: 'Host-Stay',
+      occupiedUsername: 'alice',
+    });
+
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/api/auth/me')) {
+        const auth = init?.headers?.Cookie || init?.headers?.cookie || '';
+        if (String(auth).includes('u-live')) {
+          return new Response(JSON.stringify({ email: 'ok@example.com' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: 'not_authenticated' }), { status: 401 });
+      }
+      return realFetch(url, init);
+    };
+
+    const { probeMemberSeatTickets, occupySeat } = await import('../src/member-sessions.js');
+    const first = await probeMemberSeatTickets('m-clean');
+    assert.equal(first.probed, 2);
+    assert.equal(first.dead, 2);
+    assert.equal(first.deleted, 2);
+    assert.equal(await store.getMemberSession('s-idle-fail'), null);
+    assert.equal(await store.getMemberSession('s-gone-dead'), null);
+    assert.equal((await store.getMemberSession('s-stay-fail'))?.status, 'dead');
+
+    await store.saveMemberSession({
+      ...base,
+      id: 's-stay-new',
+      cookieValue: liveCookie,
+      status: 'reserved',
+      occupiedHostname: null,
+      occupiedUsername: 'alice',
+    });
+    await occupySeat('s-stay-new', { hostname: 'Host-Stay', username: 'alice' });
+    assert.equal(await store.getMemberSession('s-stay-fail'), null);
+    assert.equal((await store.getMemberSession('s-stay-new'))?.status, 'occupied');
+  } finally {
+    globalThis.fetch = realFetch;
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('账号 24 小时电脑数：只做展示，不拦截使用；超额设备在详情里标记', async () => {
+  const { switchBlockReason } = await import('../src/account-switch.js');
+  const { computerNextSlotAt, computerQuotaFields, computerUsageDevices } = await import(
+    '../src/computer-quota.js'
+  );
+  const usable = { lastSnapshot: { meters: { totalPercentUsed: 10 } }, computers24h: 6 };
+  assert.equal(switchBlockReason(usable, { username: 'bob' }), null);
+  assert.equal(switchBlockReason({ ...usable, computers24h: 9 }, { username: 'bob', isAdmin: true }), null);
+
+  const mkEntry = (names, grokBotAt = null) => ({
+    hosts: new Map(
+      names.map((name, idx) => [
+        name.toLowerCase(),
+        { hostname: name, users: new Set([`u-${name.toLowerCase()}`]), lastAt: (idx + 1) * 1000 },
+      ]),
+    ),
+    users: new Set(names.map((n) => `u-${n.toLowerCase()}`)),
+    grokBotAt,
+  });
+
+  const full = mkEntry(['a', 'b', 'c', 'd', 'e', 'f']);
+
+  // 超限 8/6：仅最近活跃的 c..h 共 6 台放行，最早未活跃的 a、b 标为超额
+  const over = mkEntry(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']);
+  assert.equal(computerQuotaFields(over).computers24h, 8);
+  assert.deepEqual(
+    computerUsageDevices(over).filter((d) => !d.inQuota).map((d) => d.hostname),
+    ['b', 'a'],
+  );
+
+  // Grok Bot 占一台：6 台电脑 + Grok Bot = 7/6，主机只剩最近 5 个槽位
+  const withBot = mkEntry(['a', 'b', 'c', 'd', 'e', 'f'], 9000);
+
+  // 何时能加人：未满为 null；满 6/6 等最久未用的一台滑出；8/6 要滑出 3 台才降到 5
+  const DAY = 24 * 3600_000;
+  assert.equal(computerNextSlotAt(mkEntry(['a', 'b'])), null);
+  assert.equal(computerNextSlotAt(full), new Date(1000 + DAY).toISOString());
+  assert.equal(computerNextSlotAt(over), new Date(3000 + DAY).toISOString());
+  assert.equal(computerNextSlotAt(withBot), new Date(2000 + DAY).toISOString());
+  const devices = computerUsageDevices(full, { inUseHosts: new Set(['f']) });
+  assert.equal(devices.find((d) => d.hostname === 'f').inUse, true);
+  assert.equal(devices.find((d) => d.hostname === 'a').inUse, false);
+  assert.equal(devices.find((d) => d.hostname === 'a').releaseAt, new Date(1000 + DAY).toISOString());
+});
+
+test('loadComputerUsage：hook 确认才占名额，刚切入未 hook 占位 30 分钟，已离开或超时不算', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-computers-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const nowMs = Date.now();
+    const at = (hoursAgo) => new Date(nowMs - hoursAgo * 3600_000).toISOString();
+    const report = (id, hoursAgo, hostname, ok, hook = true) =>
+      store.insertReportEvent({
+        id,
+        createdAt: at(hoursAgo),
+        operatorUsername: 'alice',
+        memberId: 'm1',
+        hostname,
+        pluginBuild: hook ? 'cursor-hook' : 'ide',
+        ok,
+      });
+    await report('r1', 1, 'PC-A', true, false);
+    await report('r2', 2, 'pc-a', true);
+    await report('r3', 3, 'PC-B', true);
+    await report('r4', 4, 'PC-C', false);
+    await report('r5', 30, 'PC-OLD', true);
+    await report('r6', 1, 'PC-IDE', true, false);
+    const log = (hoursAgo, hostname, status) =>
+      store.insertSwitchLog({
+        id: `sw-${hostname}`,
+        operatorUsername: 'bob',
+        memberId: 'm1',
+        hostname,
+        status,
+        createdAt: at(hoursAgo),
+      });
+    await log(5, 'PC-D', 'success');
+    await log(6, 'PC-E', 'failed');
+    await log(0.1, 'PC-F', 'success');
+    await log(0.1, 'PC-G', 'success');
+    await store.upsertAccountPresence('pc-f', {
+      memberId: 'm1',
+      hostname: 'PC-F',
+      username: 'bob',
+      label: 'bob',
+      lastSeenAt: at(0.1),
+    });
+    const usageEvent = (id, model, hoursAgo) => ({
+      id,
+      timestamp: nowMs - hoursAgo * 3600_000,
+      model,
+      kind: 'k',
+      kindLabel: 'Included',
+      isTokenBasedCall: true,
+      inputTokens: 10,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 10,
+      costLabel: 'Included',
+    });
+    await store.upsertUsageEvents('m1', [
+      usageEvent('e1', 'grok-bot-default', 2),
+      usageEvent('e2', 'grok-4.7-high', 1),
+    ]);
+    await store.upsertUsageEvents('m2', [usageEvent('e3', 'grok-bot-automation', 30)]);
+    const { loadComputerUsage, computerQuotaFields, computerUsageDevices } = await import(
+      '../src/computer-quota.js'
+    );
+    const usage = await loadComputerUsage({ fresh: true, nowMs });
+    const fields = computerQuotaFields(usage.get('m1'));
+    assert.equal(fields.computers24h, 4);
+    assert.ok(fields.computerHosts24h.includes('Grok Bot'));
+    const devices = computerUsageDevices(usage.get('m1'));
+    // PC-D 切入 5 小时仍无 hook、PC-G 已离开席位、PC-IDE 只有 IDE 定时上报，均不占名额
+    assert.deepEqual(
+      devices.map((d) => d.hostname),
+      ['PC-F', 'PC-A', 'Grok Bot', 'PC-B'],
+    );
+    assert.equal(computerQuotaFields(usage.get('m2')).computers24h, 0);
+
+    // 管理员删除 PC-A 的使用记录后不再占名额，24 小时外的旧记录保留
+    await store.deleteHostActivitySince('m1', 'pc-a', at(24));
+    const afterDelete = await loadComputerUsage({ fresh: true, nowMs });
+    assert.deepEqual(
+      computerUsageDevices(afterDelete.get('m1')).map((d) => d.hostname),
+      ['PC-F', 'Grok Bot', 'PC-B'],
+    );
+    assert.ok((await store.listReportHostsSince(at(48))).some((r) => r.hostname === 'PC-OLD'));
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('使用审批：录入人/管理员/指定使用人免审批，指定后名单外非管理员不能用，开关可关闭', async () => {
+  const { assigneeBlockReason, needsSwitchApproval, effectiveApprovalStatus, approverOf, canReviewApproval } =
+    await import('../src/switch-approval.js');
+  const { switchBlockReason } = await import('../src/account-switch.js');
+  await loadAppConfig();
+  const member = { addedBy: 'Owner', assignedUsers: [] };
+  assert.equal(needsSwitchApproval(member, { username: 'bob' }), true);
+  assert.equal(needsSwitchApproval(member, { username: 'owner' }), false);
+  assert.equal(needsSwitchApproval(member, { username: 'bob', isAdmin: true }), false);
+
+  const assigned = { ...member, assignedUsers: ['Alice'] };
+  assert.equal(needsSwitchApproval(assigned, { username: 'alice' }), false);
+  assert.equal(assigneeBlockReason(assigned, { username: 'alice' }), '');
+  assert.match(assigneeBlockReason(assigned, { username: 'bob' }), /指定使用人/);
+  assert.match(assigneeBlockReason(assigned, { username: 'owner' }), /指定使用人/);
+  assert.equal(assigneeBlockReason(assigned, { username: 'bob', isAdmin: true }), '');
+  const usable = { ...assigned, lastSnapshot: { meters: { totalPercentUsed: 10 } } };
+  assert.match(switchBlockReason(usable, { username: 'bob' }), /指定使用人/);
+  assert.equal(switchBlockReason(usable, { username: 'alice' }), null);
+  assert.equal(switchBlockReason(usable, { username: 'bob', isAdmin: true }), null);
+  // 推荐不带使用人，指定了使用人的号不进推荐
+  assert.match(switchBlockReason(usable), /指定使用人/);
+  // 没有空闲票据时直接失败，不走审批
+  assert.match(
+    switchBlockReason({ ...usable, switchableTotal: 1, switchableIdle: 0 }, { username: 'alice' }),
+    /没有空闲可使用票据/,
+  );
+
+  const nowMs = Date.parse('2026-12-23T12:00:00Z');
+  const hoursAgo = (h) => new Date(nowMs - h * 3600_000).toISOString();
+  assert.equal(effectiveApprovalStatus({ status: 'pending', createdAt: hoursAgo(1) }, nowMs), 'pending');
+  assert.equal(effectiveApprovalStatus({ status: 'pending', createdAt: hoursAgo(25) }, nowMs), 'expired');
+  assert.equal(
+    effectiveApprovalStatus({ status: 'approved', createdAt: hoursAgo(30), decidedAt: hoursAgo(20) }, nowMs),
+    'approved',
+  );
+  assert.equal(
+    effectiveApprovalStatus({ status: 'approved', createdAt: hoursAgo(30), decidedAt: hoursAgo(25) }, nowMs),
+    'expired',
+  );
+
+  const users = [{ username: 'owner' }, { username: 'gone', disabled: true }];
+  assert.equal(approverOf(member, users), 'owner');
+  assert.equal(canReviewApproval(member, { username: 'owner' }, users), true);
+  assert.equal(canReviewApproval(member, { username: 'admin', isAdmin: true }, users), false);
+  // 录入人禁用或缺失时交给管理员
+  assert.equal(canReviewApproval({ addedBy: 'gone' }, { username: 'admin', isAdmin: true }, users), true);
+  assert.equal(canReviewApproval({ addedBy: null }, { username: 'bob' }, users), false);
+
+  const prev = process.env.SWITCH_APPROVAL;
+  process.env.SWITCH_APPROVAL = 'false';
+  try {
+    await loadAppConfig();
+    assert.equal(needsSwitchApproval(member, { username: 'bob' }), false);
+  } finally {
+    if (prev === undefined) delete process.env.SWITCH_APPROVAL;
+    else process.env.SWITCH_APPROVAL = prev;
+    await loadAppConfig();
+  }
+});
+
+test('使用审批落库：重复申请复用，非录入人不能批，批准后用一次即作废；指定使用人可读写', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-approval-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const { initUsers, createUser } = await import('../src/users.js');
+    await initUsers();
+    await createUser({ username: 'owner', password: 'owner-pass1' });
+    await createUser({ username: 'bob', password: 'bob-pass1' });
+    const jwt =
+      'eyJhbGciOiJub25lIn0.' +
+      Buffer.from(JSON.stringify({ sub: 'auth0|user_approval' })).toString('base64url') +
+      '.x';
+    const added = await store.addMember({
+      displayName: '审批测',
+      sessionToken: buildCookieValue('user_approval', jwt),
+      addedBy: 'owner',
+    });
+
+    await store.setMemberAssignedUsers(added.id, ['bob']);
+    assert.deepEqual((await store.getMemberInternal(added.id)).assignedUsers, ['bob']);
+    assert.deepEqual((await store.listMembers()).find((m) => m.id === added.id).assignedUsers, ['bob']);
+    await store.setMemberAssignedUsers(added.id, []);
+    assert.deepEqual((await store.getMemberInternal(added.id)).assignedUsers, []);
+
+    const approval = await import('../src/switch-approval.js');
+    const first = await approval.requestSwitchApproval(added.id, 'bob');
+    assert.equal(first.created, true);
+    const again = await approval.requestSwitchApproval(added.id, 'bob');
+    assert.equal(again.created, false);
+    assert.equal(again.row.id, first.row.id);
+
+    const ownerView = await approval.listApprovalsFor({ username: 'owner' });
+    assert.deepEqual(ownerView.toReview.map((r) => r.id), [first.row.id]);
+    assert.equal((await approval.listApprovalsFor({ username: 'admin', isAdmin: true })).toReview.length, 0);
+    assert.equal((await approval.listApprovalsFor({ username: 'bob' })).mine[0].status, 'pending');
+
+    await assert.rejects(
+      () => approval.decideSwitchApproval(first.row.id, { approve: true, reviewer: { username: 'bob' } }),
+      /只有账号录入人可以审批/,
+    );
+    assert.equal(await approval.findUsableApproval(added.id, 'bob'), null);
+    await approval.decideSwitchApproval(first.row.id, { approve: true, reviewer: { username: 'owner' } });
+    const usable = await approval.findUsableApproval(added.id, 'bob');
+    assert.equal(usable?.id, first.row.id);
+    await assert.rejects(
+      () => approval.decideSwitchApproval(first.row.id, { approve: false, reviewer: { username: 'owner' } }),
+      /已处理/,
+    );
+
+    await approval.markApprovalUsed(usable.id);
+    assert.equal(await approval.findUsableApproval(added.id, 'bob'), null);
+    assert.equal((await approval.requestSwitchApproval(added.id, 'bob')).created, true);
+  } finally {
     const sqlite = await import('../src/store-sqlite.js');
     await sqlite.close().catch(() => {});
     if (prevDriver === undefined) delete process.env.STORE_DRIVER;

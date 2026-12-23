@@ -45,6 +45,8 @@ export const DEFAULT_ACCESS_KEY = 'ctu-change-me';
  *   expiringWithinDays: number,
  *   expiringWithinDaysWeekly: number,
  *   blockSpeedingSwitch: boolean,
+ *   switchApproval: boolean,
+ *   maxComputers24h: number,
  * }} AppConfig
  */
 
@@ -71,6 +73,8 @@ let runtime = {
   expiringWithinDays: 7,
   expiringWithinDaysWeekly: 4,
   blockSpeedingSwitch: false,
+  switchApproval: true,
+  maxComputers24h: 6,
 };
 
 /**
@@ -166,6 +170,8 @@ function defaults() {
     expiringWithinDays: 7,
     expiringWithinDaysWeekly: 4,
     blockSpeedingSwitch: false,
+    switchApproval: true,
+    maxComputers24h: 6,
   };
 }
 
@@ -242,6 +248,13 @@ function configFromProcessEnv() {
   }
   if (process.env.BLOCK_SPEEDING_SWITCH != null && process.env.BLOCK_SPEEDING_SWITCH !== '') {
     next.blockSpeedingSwitch = parseBoolFlag(process.env.BLOCK_SPEEDING_SWITCH);
+  }
+  if (process.env.SWITCH_APPROVAL != null && process.env.SWITCH_APPROVAL !== '') {
+    next.switchApproval = parseBoolFlag(process.env.SWITCH_APPROVAL);
+  }
+  if (process.env.MAX_COMPUTERS_24H != null && process.env.MAX_COMPUTERS_24H !== '') {
+    const n = Number(process.env.MAX_COMPUTERS_24H);
+    if (Number.isFinite(n) && n >= 0) next.maxComputers24h = Math.floor(n);
   }
   if (process.env.NOTIFY_CHANNEL != null) {
     next.notifyChannel = String(process.env.NOTIFY_CHANNEL).trim().toLowerCase();
@@ -494,6 +507,17 @@ export function getAccountUserLimits() {
 /** 是否禁止切换到非临期的超速账号；临期号仍可切，管理员不受限。默认关闭。 */
 export function getBlockSpeedingSwitch() {
   return Boolean(getAppConfig().blockSpeedingSwitch);
+}
+
+/** 使用他人录入的账号是否要先经录入人审批；默认开启，SWITCH_APPROVAL=false 关闭。 */
+export function getSwitchApprovalEnabled() {
+  return getAppConfig().switchApproval !== false;
+}
+
+/** 同一账号 24 小时内最多允许用过几台不同电脑；0=不限制。Cursor 对第 8 台起会拒绝登录。 */
+export function getMaxComputers24h() {
+  const n = getAppConfig().maxComputers24h;
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 6;
 }
 
 /** 额度重置「临期」阈值（天，含到期日）；月订 / 非周池；看板筛选与企微推送共用。 */

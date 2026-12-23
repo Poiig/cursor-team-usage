@@ -23,6 +23,10 @@
               <a href="https://cursor.com/dashboard/usage" target="_blank" rel="noreferrer">Official usage ↗</a>
             </p>
           </div>
+          <nav class="app-nav" aria-label="账号详情">
+            <button type="button" class="nav-item active" data-detail-tab="usage">用量</button>
+            <button type="button" class="nav-item" data-detail-tab="records">使用记录</button>
+          </nav>
         </div>
       </header>
 
@@ -42,6 +46,50 @@
             </div>
           </div>
         </section>
+        <section class="panel hidden" id="tabRecords" aria-label="使用记录">
+          <div class="panel-head usage-head">
+            <h3>使用记录</h3>
+          </div>
+          <div class="person-sections">
+            <article class="chart-card">
+              <h3 id="deviceTitle">近 24 小时设备</h3>
+              <p class="muted person-hint">Grok Build 按账号限制 24 小时内登录的设备数，Grok Bot 也算一台。只统计 hook 上报过的电脑，刚切入的先占位 30 分钟，期间没 hook 或已离开就不再占名额；仅作展示，不拦截使用，达上限后其余设备须等滑出 24 小时窗口才不占名额。</p>
+              <p class="muted person-hint" id="deviceNextSlot"></p>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>设备</th>
+                      <th>使用人</th>
+                      <th>状态</th>
+                      <th>最近使用</th>
+                      <th>释放名额</th>
+                      <th class="hidden" id="deviceOpsHead">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="deviceBody"></tbody>
+                </table>
+              </div>
+            </article>
+            <article class="chart-card">
+              <h3>切换记录</h3>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>使用人</th>
+                      <th>主机</th>
+                      <th>结果</th>
+                    </tr>
+                  </thead>
+                  <tbody id="accountSwitchBody"></tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+        </section>
+        <div id="tabUsage" class="detail-stack">
         <section class="panel cycle-usage-section" aria-label="各订阅周期用量">
           <div class="panel-head usage-head">
             <h3>各订阅周期用量</h3>
@@ -118,6 +166,7 @@
               <div id="eventsScrollSentinel" class="events-scroll-sentinel" aria-hidden="true"></div>
             </div>
           </section>
+        </div>
         </div>
       </div>
     </div>

@@ -59,6 +59,24 @@ export function formatOperatorLabel(username, alias) {
   return a ? `${name}（${a}）` : name;
 }
 
+export function switchStatusLabel(status) {
+  const map = {
+    pending: '等待本机领取',
+    claimed: '已领取',
+    success: '成功',
+    failed: '失败',
+    expired: '已过期',
+  };
+  return map[status] || status || '—';
+}
+
+export function switchStatusClass(status) {
+  if (status === 'success') return 'ok';
+  if (status === 'failed' || status === 'expired') return 'danger';
+  if (status === 'claimed' || status === 'pending') return 'warn';
+  return 'muted';
+}
+
 export function escapeHtml(s) {
   return String(s)
     .replaceAll('&', '&amp;')

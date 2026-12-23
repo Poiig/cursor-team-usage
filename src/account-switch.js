@@ -19,6 +19,12 @@ import {
   reserveSeatForSwitch,
 } from './member-sessions.js';
 import { getPublicUser } from './users.js';
+import {
+  assigneeBlockReason,
+  findUsableApproval,
+  markApprovalUsed,
+  needsSwitchApproval,
+} from './switch-approval.js';
 import { memberLogLabel, writeAppLog } from './app-log.js';
 import {
   getAllMembersInternal,
@@ -51,6 +57,7 @@ export const PENDING_STALE_MS = 10 * 60 * 1000;
  *   displayName?: string | null,
  *   sessionId?: string | null,
  *   reusedOccupied?: boolean,
+ *   approvalId?: string | null,
  *   createdAt: number,
  *   expiresAt: number,
  *   claimed: boolean,
@@ -293,7 +300,7 @@ function isSpeedingMember(member, nowMs = Date.now()) {
  * 临期账号即使超速仍可切换，避免重置前浪费剩余额度。
  * 没有空闲可使用票据时管理员也不能切；其余策略管理员不受限。
  * @param {any} member
- * @param {{ isAdmin?: boolean, nowMs?: number }} [opts]
+ * @param {{ isAdmin?: boolean, nowMs?: number, username?: string }} [opts]
  * @returns {string | null}
  */
 export function switchBlockReason(member, opts = {}) {
@@ -305,6 +312,8 @@ export function switchBlockReason(member, opts = {}) {
       : noSeatTicketReason(member);
   }
   if (opts.isAdmin) return null;
+  const assigneeBlocked = assigneeBlockReason(member, { username: opts.username || '' });
+  if (assigneeBlocked) return assigneeBlocked;
   // 与临期/推送同一白名单：入名单即不可切
   if (member.skipExpiring) return '该账号在白名单中，禁止切换';
   if (isFreePlanMember(member)) return 'Free 套餐不可用，请换号';
@@ -417,18 +426,19 @@ export function buildSwitchReport(logs) {
 }
 
 /**
- * 网页侧发起切换：写 pending 日志 + 发票据，返回 cursor:// URI。
- * @param {{ memberId: string, operatorUsername: string, clientIp?: string | null }} input
+ * 发起审批与真正切换共用的前置检查：没有空闲票据这类本身就会失败的情况，
+ * 直接报错，不让录入人白批一次。
+ * @param {string} memberId
+ * @param {string} operatorUsername
  */
-export async function createAccountSwitch(input) {
-  await sweepExpiredTickets();
-  const operator = await getPublicUser(input.operatorUsername);
+export async function switchPrecheck(memberId, operatorUsername) {
+  const operator = await getPublicUser(operatorUsername);
   if (!operator || operator.disabled || operator.pending) {
     const err = new Error('当前账号不能切换');
     err.status = 403;
     throw err;
   }
-  const member = await getMemberInternal(input.memberId);
+  const member = await getMemberInternal(memberId);
   const capacity = member ? await getMemberCapacity(member) : {};
   const { enrichMemberSessions } = await import('./member-sessions.js');
   const addedByUser = member?.addedBy ? await getPublicUser(member.addedBy) : null;
@@ -439,13 +449,32 @@ export async function createAccountSwitch(input) {
         addedByLabel: addedByUser?.alias || member.addedBy || null,
       })
     : null;
-  const blocked = switchBlockReason(checkedMember, {
-    isAdmin: operator.role === 'admin',
-  });
+  const who = { username: operatorUsername, isAdmin: operator.role === 'admin' };
+  const blocked = switchBlockReason(checkedMember, who);
   if (blocked) {
     const err = new Error(blocked);
     err.status = 400;
     throw err;
+  }
+  return { member, who };
+}
+
+/**
+ * 网页侧发起切换：写 pending 日志 + 发票据，返回 cursor:// URI。
+ * @param {{ memberId: string, operatorUsername: string, clientIp?: string | null }} input
+ */
+export async function createAccountSwitch(input) {
+  await sweepExpiredTickets();
+  const { member, who } = await switchPrecheck(input.memberId, input.operatorUsername);
+  let approval = null;
+  if (needsSwitchApproval(member, who)) {
+    approval = await findUsableApproval(member.id, who.username);
+    if (!approval) {
+      const err = new Error('使用该账号需先经录入人审批');
+      err.status = 403;
+      err.code = 'APPROVAL_REQUIRED';
+      throw err;
+    }
   }
   await writeAppLog('切换发起', {
     步骤: '预留席位票',
@@ -482,6 +511,7 @@ export async function createAccountSwitch(input) {
     displayName: member.displayName,
     sessionId: seat.id,
     reusedOccupied: seat.status === 'occupied',
+    approvalId: approval?.id ?? null,
     createdAt: now,
     expiresAt: now + TICKET_TTL_MS,
     claimed: false,
@@ -705,13 +735,23 @@ export async function finishAccountSwitch(input) {
         username: log.operatorUsername,
       });
     }
+    if (okTicket?.approvalId) await markApprovalUsed(okTicket.approvalId);
     if (hostname) {
       await writeAppLog('切换结果', {
         步骤: '回收其它账号席位票',
         操作者: log.operatorUsername,
         主机名: hostname,
       });
-      await recycleSeatsForHostname(hostname, { exceptMemberId: log.memberId });
+      const recycled = await recycleSeatsForHostname(hostname, { exceptMemberId: log.memberId });
+      if (recycled.length) {
+        await writeAppLog('切换结果', {
+          步骤: '旧席位票已处理',
+          操作者: log.operatorUsername,
+          主机名: hostname,
+          放回空闲: recycled.filter((r) => r.status === 'idle').length,
+          失效删除: recycled.filter((r) => r.status === 'deleted').length,
+        });
+      }
     }
     return publicSwitchLog(
       await updateSwitchLog(logId, {

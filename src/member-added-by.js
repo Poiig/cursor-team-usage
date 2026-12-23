@@ -120,6 +120,7 @@ export function attachAddedByLabels(members, users) {
       ...member,
       addedBy: addedBy || null,
       addedByLabel: addedBy ? labels.get(addedBy.toLowerCase()) || addedBy : null,
+      assignedUserLabels: (member?.assignedUsers || []).map((u) => labels.get(String(u).toLowerCase()) || u),
     };
   });
 }

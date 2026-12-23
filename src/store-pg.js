@@ -10,6 +10,7 @@ import {
   MEMBER_SOURCE_MANUAL,
   normalizeMemberSource,
   normalizeRefreshToken,
+  parseAssignedUsers,
   pulledColumnsFromSnapshot,
   resolveStoredRefreshToken,
   tokenExpiresAtFromCookie,
@@ -95,6 +96,7 @@ function rowToMember(row) {
     email: row.email ?? undefined,
     hostname: row.hostname ?? null,
     addedBy: row.added_by ? String(row.added_by) : null,
+    assignedUsers: parseAssignedUsers(row.assigned_users),
     source: normalizeMemberSource(row.source),
     skipExpiring: Boolean(row.skip_expiring),
     tokenExpiresAt: row.token_expires_at
@@ -132,6 +134,7 @@ export function toPublicMember(m) {
     email: m.email ?? m.lastSnapshot?.email,
     hostname: m.hostname ?? null,
     addedBy: m.addedBy ?? null,
+    assignedUsers: m.assignedUsers ?? [],
     source: normalizeMemberSource(m.source),
     skipExpiring: Boolean(m.skipExpiring),
     tokenHint: maskToken(m.cookieValue),
@@ -208,7 +211,8 @@ export async function init() {
       ADD COLUMN IF NOT EXISTS skip_expiring BOOLEAN NOT NULL DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS refresh_token TEXT,
       ADD COLUMN IF NOT EXISTS prev_refresh_token TEXT,
-      ADD COLUMN IF NOT EXISTS added_by TEXT
+      ADD COLUMN IF NOT EXISTS added_by TEXT,
+      ADD COLUMN IF NOT EXISTS assigned_users TEXT
   `);
   await db().query(`
     CREATE TABLE IF NOT EXISTS usage_events (
@@ -397,6 +401,10 @@ export async function insertReportEvent(row) {
 export async function listReportEvents(limit) {
   return sideApi().listReportEvents(limit);
 }
+/** @param {string} sinceIso */
+export async function listReportHostsSince(sinceIso) {
+  return sideApi().listReportHostsSince(sinceIso);
+}
 export async function listApplications() {
   return sideApi().listApplications();
 }
@@ -407,6 +415,14 @@ export async function upsertApplication(row) {
 /** @param {string} token */
 export async function getApplicationByToken(token) {
   return sideApi().getApplicationByToken(token);
+}
+/** @param {string} sinceIso */
+export async function listSwitchApprovals(sinceIso) {
+  return sideApi().listSwitchApprovals(sinceIso);
+}
+/** @param {any} row */
+export async function saveSwitchApproval(row) {
+  return sideApi().saveSwitchApproval(row);
 }
 /** @param {any} row */
 export async function insertAppLog(row) {
@@ -709,6 +725,15 @@ export async function fillMemberAddedBy(id, addedBy) {
     [name, id],
   );
   return Boolean(res.rowCount);
+}
+
+/** 整体覆盖指定使用人；空数组即取消指定。 @param {string} id @param {string[]} usernames */
+export async function setMemberAssignedUsers(id, usernames) {
+  const res = await db().query('UPDATE members SET assigned_users = $1 WHERE id = $2', [
+    JSON.stringify(usernames),
+    id,
+  ]);
+  if (!res.rowCount) throw new Error('成员不存在');
 }
 
 /** @param {string} id */
@@ -1032,6 +1057,20 @@ export async function aggregateUsageModelsInRange(startMs, endMs, excludeMemberI
     tokens: Number(r.tokens) || 0,
     accounts: Number(r.accounts) || 0,
   }));
+}
+
+/**
+ * @param {number} sinceMs
+ * @returns {Promise<Array<{ memberId: string, lastMs: number }>>}
+ */
+export async function listGrokBotMembersSince(sinceMs) {
+  const { rows } = await db().query(
+    `SELECT member_id, MAX(ts_ms) AS last_ms FROM usage_events
+     WHERE ts_ms >= $1 AND model LIKE 'grok-bot%'
+     GROUP BY member_id`,
+    [sinceMs],
+  );
+  return rows.map((r) => ({ memberId: String(r.member_id), lastMs: Number(r.last_ms) || 0 }));
 }
 
 /**
@@ -1564,6 +1603,15 @@ export async function updateSwitchLog(id, patch) {
     ],
   );
   return getSwitchLog(id);
+}
+
+/** 管理员删除某账号某台设备的近期使用记录（上报 + 切换），让它不再占设备名额。 */
+export async function deleteHostActivitySince(memberId, hostname, sinceIso) {
+  await db().query(
+    'DELETE FROM account_switch_logs WHERE member_id = $1 AND lower(hostname) = lower($2) AND created_at >= $3',
+    [memberId, hostname, sinceIso],
+  );
+  await sideApi().deleteReportEventsForHost(memberId, hostname, sinceIso);
 }
 
 /** @param {{ limit?: number }} [opts] */

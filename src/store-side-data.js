@@ -134,6 +134,19 @@ function createSqliteApi(ctx) {
       )
     `);
     run('CREATE INDEX IF NOT EXISTS idx_member_sessions_member ON member_sessions (member_id)');
+    run(`
+      CREATE TABLE IF NOT EXISTS switch_approvals (
+        id TEXT PRIMARY KEY,
+        member_id TEXT NOT NULL,
+        requester TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        decided_by TEXT,
+        decided_at TEXT,
+        used_at TEXT
+      )
+    `);
+    run('CREATE INDEX IF NOT EXISTS idx_switch_approvals_created ON switch_approvals (created_at DESC)');
     ensureIndexes(run);
   }
 
@@ -301,6 +314,25 @@ function createSqliteApi(ctx) {
         'SELECT * FROM report_events ORDER BY created_at DESC LIMIT ?',
         [limit],
       ).map(reportRowFromDb);
+    },
+
+    async listReportHostsSince(sinceIso) {
+      return getAll(
+        `SELECT member_id, min(hostname) AS hostname, operator_username, max(created_at) AS last_at,
+                max(CASE WHEN plugin_build = 'cursor-hook' THEN created_at END) AS hook_at
+         FROM report_events
+         WHERE ok = 1 AND member_id IS NOT NULL AND hostname IS NOT NULL AND created_at >= ?
+         GROUP BY member_id, lower(hostname), operator_username`,
+        [sinceIso],
+      ).map(reportHostFromDb);
+    },
+
+    async deleteReportEventsForHost(memberId, hostname, sinceIso) {
+      run(
+        'DELETE FROM report_events WHERE member_id = ? AND lower(hostname) = lower(?) AND created_at >= ?',
+        [memberId, hostname, sinceIso],
+      );
+      await persist();
     },
 
     async listApplications() {
@@ -476,6 +508,26 @@ function createSqliteApi(ctx) {
       run('DELETE FROM member_sessions WHERE id = ?', [id]);
       await persist();
     },
+
+    async listSwitchApprovals(sinceIso) {
+      return getAll(
+        'SELECT * FROM switch_approvals WHERE created_at >= ? ORDER BY created_at DESC',
+        [sinceIso],
+      ).map(approvalRowFromDb);
+    },
+
+    async saveSwitchApproval(row) {
+      run(
+        `INSERT INTO switch_approvals (id, member_id, requester, status, created_at, decided_by, decided_at, used_at)
+         VALUES (?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
+           status=excluded.status, decided_by=excluded.decided_by,
+           decided_at=excluded.decided_at, used_at=excluded.used_at`,
+        approvalRowParams(row),
+      );
+      run('DELETE FROM switch_approvals WHERE created_at < ?', [approvalKeepSince()]);
+      await persist();
+    },
   };
 }
 
@@ -564,6 +616,21 @@ function createPgApi(ctx) {
     `);
     await query(
       'CREATE INDEX IF NOT EXISTS idx_member_sessions_member ON member_sessions (member_id)',
+    );
+    await query(`
+      CREATE TABLE IF NOT EXISTS switch_approvals (
+        id TEXT PRIMARY KEY,
+        member_id TEXT NOT NULL,
+        requester TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL,
+        decided_by TEXT,
+        decided_at TIMESTAMPTZ,
+        used_at TIMESTAMPTZ
+      )
+    `);
+    await query(
+      'CREATE INDEX IF NOT EXISTS idx_switch_approvals_created ON switch_approvals (created_at DESC)',
     );
     await ensureIndexesPg(query);
   }
@@ -737,6 +804,25 @@ function createPgApi(ctx) {
       return rows.map(reportRowFromDb);
     },
 
+    async listReportHostsSince(sinceIso) {
+      const { rows } = await query(
+        `SELECT member_id, min(hostname) AS hostname, operator_username, max(created_at) AS last_at,
+                max(CASE WHEN plugin_build = 'cursor-hook' THEN created_at END) AS hook_at
+         FROM report_events
+         WHERE ok IS TRUE AND member_id IS NOT NULL AND hostname IS NOT NULL AND created_at >= $1
+         GROUP BY member_id, lower(hostname), operator_username`,
+        [sinceIso],
+      );
+      return rows.map(reportHostFromDb);
+    },
+
+    async deleteReportEventsForHost(memberId, hostname, sinceIso) {
+      await query(
+        'DELETE FROM report_events WHERE member_id = $1 AND lower(hostname) = lower($2) AND created_at >= $3',
+        [memberId, hostname, sinceIso],
+      );
+    },
+
     async listApplications() {
       const { rows } = await query('SELECT * FROM applications ORDER BY updated_at DESC');
       return rows.map(appRowFromDb);
@@ -886,6 +972,26 @@ function createPgApi(ctx) {
     async deleteMemberSession(id) {
       await query('DELETE FROM member_sessions WHERE id = $1', [id]);
     },
+
+    async listSwitchApprovals(sinceIso) {
+      const { rows } = await query(
+        'SELECT * FROM switch_approvals WHERE created_at >= $1 ORDER BY created_at DESC',
+        [sinceIso],
+      );
+      return rows.map(approvalRowFromDb);
+    },
+
+    async saveSwitchApproval(row) {
+      await query(
+        `INSERT INTO switch_approvals (id, member_id, requester, status, created_at, decided_by, decided_at, used_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (id) DO UPDATE SET
+           status=EXCLUDED.status, decided_by=EXCLUDED.decided_by,
+           decided_at=EXCLUDED.decided_at, used_at=EXCLUDED.used_at`,
+        approvalRowParams(row),
+      );
+      await query('DELETE FROM switch_approvals WHERE created_at < $1', [approvalKeepSince()]);
+    },
   };
 }
 
@@ -902,6 +1008,7 @@ function createFileApi(ctx) {
     // 与 store-file 的 SWITCH_LOGS_PATH 对齐
     switchLogs: path.join(dataDir, 'switch-logs.json'),
     sessions: path.join(dataDir, 'member-sessions.json'),
+    approvals: path.join(dataDir, 'switch-approvals.json'),
   };
 
   /** @param {string} file @param {any} fallback */
@@ -963,6 +1070,41 @@ function createFileApi(ctx) {
     async listReportEvents(limit) {
       const rows = await readJson(paths.report, []);
       return (Array.isArray(rows) ? rows : []).slice(0, limit);
+    },
+
+    async listReportHostsSince(sinceIso) {
+      const rows = await readJson(paths.report, []);
+      const sinceMs = Date.parse(sinceIso);
+      return (Array.isArray(rows) ? rows : [])
+        .filter(
+          (r) =>
+            r.ok === true &&
+            r.memberId &&
+            r.hostname &&
+            Date.parse(r.createdAt) >= sinceMs,
+        )
+        .map((r) => ({
+          memberId: String(r.memberId),
+          hostname: String(r.hostname),
+          operatorUsername: r.operatorUsername ?? null,
+          lastAt: r.createdAt,
+          hookAt: r.pluginBuild === 'cursor-hook' ? r.createdAt : null,
+        }));
+    },
+
+    async deleteReportEventsForHost(memberId, hostname, sinceIso) {
+      const rows = await readJson(paths.report, []);
+      const host = String(hostname).toLowerCase();
+      const sinceMs = Date.parse(sinceIso);
+      const list = (Array.isArray(rows) ? rows : []).filter(
+        (r) =>
+          !(
+            r.memberId === memberId &&
+            String(r.hostname || '').toLowerCase() === host &&
+            Date.parse(r.createdAt) >= sinceMs
+          ),
+      );
+      await writeJson(paths.report, list);
     },
 
     async listApplications() {
@@ -1115,6 +1257,53 @@ function createFileApi(ctx) {
         rows.filter((r) => r.id !== id),
       );
     },
+
+    async listSwitchApprovals(sinceIso) {
+      const rows = await readJson(paths.approvals, []);
+      return (Array.isArray(rows) ? rows : [])
+        .filter((r) => String(r.createdAt || '') >= sinceIso)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    },
+
+    async saveSwitchApproval(row) {
+      const keepSince = approvalKeepSince();
+      const rows = (await this.listSwitchApprovals(keepSince)).filter((r) => r.id !== row.id);
+      rows.unshift(row);
+      await writeJson(paths.approvals, rows);
+    },
+  };
+}
+
+/** 审批记录只留 30 天，够查近期谁批了谁。 */
+function approvalKeepSince() {
+  return new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+}
+
+/** @param {any} row */
+function approvalRowParams(row) {
+  return [
+    row.id,
+    row.memberId,
+    row.requester,
+    row.status,
+    row.createdAt,
+    row.decidedBy ?? null,
+    row.decidedAt ?? null,
+    row.usedAt ?? null,
+  ];
+}
+
+/** @param {any} row */
+function approvalRowFromDb(row) {
+  return {
+    id: String(row.id),
+    memberId: String(row.member_id),
+    requester: String(row.requester),
+    status: String(row.status),
+    createdAt: toIso(row.created_at),
+    decidedBy: row.decided_by ?? null,
+    decidedAt: toIso(row.decided_at),
+    usedAt: toIso(row.used_at),
   };
 }
 
@@ -1298,6 +1487,17 @@ function reportRowFromDb(row) {
     ok: row.ok == null ? null : Boolean(row.ok),
     error: row.error ?? null,
     ...payload,
+  };
+}
+
+/** @param {any} row */
+function reportHostFromDb(row) {
+  return {
+    memberId: String(row.member_id),
+    hostname: String(row.hostname),
+    operatorUsername: row.operator_username ?? null,
+    lastAt: toIso(row.last_at),
+    hookAt: toIso(row.hook_at),
   };
 }
 

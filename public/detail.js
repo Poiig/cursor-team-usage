@@ -29,6 +29,8 @@ import {
   renderPager,
   resolveSpendRow,
   setBusy,
+  switchStatusClass,
+  switchStatusLabel,
   TOKEN_EXPIRY_WARN_DAYS,
 } from './shared.js';
 
@@ -36,6 +38,8 @@ const params = new URLSearchParams(location.search);
 const memberId = params.get('id');
 const settings = loadSettings();
 const toast = createToast(document.getElementById('toast'));
+/** 删除使用记录仅管理员可见，接口同样校验。 */
+let viewerIsAdmin = false;
 
 const els = {
   title: document.getElementById('detailTitle'),
@@ -62,6 +66,10 @@ const els = {
   currentCycleView: document.getElementById('currentCycleView'),
   cycleUsageTable: document.getElementById('cycleUsageTable'),
   cycleUsagePager: document.getElementById('cycleUsagePager'),
+  deviceTitle: document.getElementById('deviceTitle'),
+  deviceBody: document.getElementById('deviceBody'),
+  deviceNextSlot: document.getElementById('deviceNextSlot'),
+  accountSwitchBody: document.getElementById('accountSwitchBody'),
 };
 
 /** @type {object | null} */
@@ -589,8 +597,94 @@ function renderCycleUsageTable() {
   });
 }
 
+/** 距某时刻的剩余时长，已过则提示即将释放。 */
+function formatDuration(iso) {
+  const ms = Date.parse(iso) - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return '即将释放';
+  const mins = Math.ceil(ms / 60000);
+  if (mins < 60) return `${mins} 分钟后`;
+  const hours = Math.floor(mins / 60);
+  const rest = mins % 60;
+  return rest ? `${hours} 小时 ${rest} 分钟后` : `${hours} 小时后`;
+}
+
+function emptyRow(cols, text) {
+  return `<tr><td colspan="${cols}" class="muted">${escapeHtml(text)}</td></tr>`;
+}
+
+/** 近 24 小时设备与切换记录：看清是谁、哪台机器把设备数占满的。 */
+function renderUsageRecords(m) {
+  const devices = Array.isArray(m.computerDevices24h) ? m.computerDevices24h : [];
+  const limit = Number(m.maxComputers24h) || 0;
+  const count = Number(m.computers24h) || 0;
+  if (els.deviceTitle) {
+    els.deviceTitle.textContent = `近 24 小时设备 ${limit ? `${count}/${limit}` : count}`;
+  }
+  if (els.deviceNextSlot) {
+    els.deviceNextSlot.textContent = !limit
+      ? ''
+      : m.computerNextSlotAt
+        ? `设备已满，最早 ${formatDateTime(m.computerNextSlotAt)}（${formatDuration(m.computerNextSlotAt)}）可再加一台新设备。`
+        : `还有 ${limit - count} 个名额，现在可以加人。`;
+  }
+  if (els.deviceBody) {
+    els.deviceBody.innerHTML = devices.length
+      ? devices
+          .map(
+            (d) => `<tr>
+              <td>${d.grokBot ? '<span class="badge warn">Grok Bot</span>' : escapeHtml(d.hostname)}${
+                d.inQuota === false ? ' <span class="badge danger" title="超出设备上限，Cursor 可能拒绝该设备登录">超额</span>' : ''
+              }</td>
+              <td>${escapeHtml(d.grokBot ? '云端' : d.users.join('、') || '—')}</td>
+              <td>${
+                d.grokBot
+                  ? '<span class="muted">—</span>'
+                  : d.inUse
+                    ? '<span class="badge ok" title="仍占着该账号席位">使用中</span>'
+                    : '<span class="badge muted" title="已离开席位，但 24 小时内用过，仍占设备名额">已离开</span>'
+              }</td>
+              <td>${escapeHtml(formatDateTime(d.lastAt) || '—')}</td>
+              <td>${
+                d.releaseAt
+                  ? `${escapeHtml(formatDateTime(d.releaseAt))}<span class="muted"> · ${escapeHtml(formatDuration(d.releaseAt))}</span>`
+                  : '—'
+              }</td>${
+                viewerIsAdmin
+                  ? `<td>${
+                      d.grokBot
+                        ? '<span class="muted" title="Grok Bot 按用量事件统计，无法删除">—</span>'
+                        : `<button type="button" class="btn sm danger" data-action="delete-device" data-hostname="${escapeHtml(d.hostname)}">删除</button>`
+                    }</td>`
+                  : ''
+              }
+            </tr>`,
+          )
+          .join('')
+      : emptyRow(viewerIsAdmin ? 6 : 5, '近 24 小时没有设备使用');
+  }
+  document.getElementById('deviceOpsHead')?.classList.toggle('hidden', !viewerIsAdmin);
+  const logs = Array.isArray(m.switchLogs) ? m.switchLogs : [];
+  if (els.accountSwitchBody) {
+    els.accountSwitchBody.innerHTML = logs.length
+      ? logs
+          .map(
+            (log) => `<tr>
+              <td>${escapeHtml(formatDateTime(log.createdAt) || '—')}</td>
+              <td><a href="/user.html?u=${encodeURIComponent(log.operatorUsername)}">${escapeHtml(log.operatorLabel || log.operatorUsername)}</a></td>
+              <td>${escapeHtml(log.hostname || '—')}</td>
+              <td><span class="badge ${switchStatusClass(log.status)}">${escapeHtml(switchStatusLabel(log.status))}</span>${
+                log.error ? ` <span class="muted">${escapeHtml(log.error)}</span>` : ''
+              }</td>
+            </tr>`,
+          )
+          .join('')
+      : emptyRow(4, '暂无切换记录');
+  }
+}
+
 function renderMember() {
   if (!member) return;
+  renderUsageRecords(member);
   const idn = accountIdentity(member, settings.privacyMode);
   const snap = member.lastSnapshot;
   els.title.textContent = idn.title;
@@ -695,6 +789,49 @@ function renderMember() {
   }
 }
 
+/** 用量与使用记录分页展示，hash=#records 可直达。 */
+function showDetailTab(tab) {
+  const records = tab === 'records';
+  document.getElementById('tabUsage')?.classList.toggle('hidden', records);
+  document.getElementById('tabRecords')?.classList.toggle('hidden', !records);
+  document.querySelectorAll('[data-detail-tab]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.detailTab === tab);
+  });
+}
+
+document.querySelectorAll('[data-detail-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const tab = btn.dataset.detailTab;
+    showDetailTab(tab);
+    history.replaceState(null, '', tab === 'records' ? '#records' : location.pathname + location.search);
+  });
+});
+if (location.hash === '#records') showDetailTab('records');
+
+els.deviceBody?.addEventListener('click', async (event) => {
+  const btn = event.target.closest('button[data-action="delete-device"]');
+  if (!btn || btn.disabled) return;
+  const hostname = String(btn.dataset.hostname || '');
+  if (
+    !confirm(
+      `删除「${hostname}」近 24 小时在该账号上的使用记录？\n删除后它不再占设备名额；若该电脑仍在用，下次上报会重新计入。`,
+    )
+  ) {
+    return;
+  }
+  btn.disabled = true;
+  try {
+    await api(`/api/members/${encodeURIComponent(memberId)}/devices/${encodeURIComponent(hostname)}`, {
+      method: 'DELETE',
+    });
+    toast('已删除使用记录');
+    await loadMember();
+  } catch (e) {
+    toast(e.message || String(e));
+    btn.disabled = false;
+  }
+});
+
 async function loadMember() {
   const data = await api(`/api/members/${encodeURIComponent(memberId)}`);
   member = data.member;
@@ -790,7 +927,10 @@ if (!memberId) {
   setupEventsInfiniteScroll();
   void api('/api/auth/me')
     .then((me) => {
-      if (me?.role === 'admin') els.btnRefresh?.classList.remove('hidden');
+      if (me?.role !== 'admin') return;
+      els.btnRefresh?.classList.remove('hidden');
+      viewerIsAdmin = true;
+      if (member) renderUsageRecords(member);
     })
     .catch(() => {});
   loadMember()

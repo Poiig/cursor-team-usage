@@ -91,6 +91,7 @@
             <button type="button" class="btn primary" id="btnAdd">+ 添加账号</button>
           </div>
         </div>
+        <div id="approvalPanel" class="approval-panel hidden"></div>
         <div id="memberList" class="account-list"></div>
         <div id="emptyState" class="empty hidden">
           <h3>还没有账号</h3>
@@ -573,6 +574,23 @@
           <div class="sheet-footer-right">
             <button type="button" class="btn" id="btnSlotDialogDismiss">关闭</button>
             <button type="button" class="btn primary" id="btnSlotDialogAdd">添加票据</button>
+          </div>
+        </footer>
+      </div>
+    </dialog>
+
+    <dialog id="assigneeDialog" class="sheet">
+      <div class="sheet-body">
+        <header>
+          <h3 id="assigneeDialogTitle">设置使用人</h3>
+          <button type="button" class="icon-close" id="btnAssigneeDialogClose" aria-label="关闭">×</button>
+        </header>
+        <p class="hint">勾选的人使用该账号免审批；设置后名单外的人不能使用（管理员除外）。不勾选即取消指定。</p>
+        <div id="assigneeDialogBody" class="assignee-list"></div>
+        <footer class="sheet-footer">
+          <div class="sheet-footer-right">
+            <button type="button" class="btn" id="btnAssigneeDialogCancel">取消</button>
+            <button type="button" class="btn primary" id="btnAssigneeDialogSave">保存</button>
           </div>
         </footer>
       </div>

@@ -115,6 +115,10 @@ export async function insertReportEvent(row) {
 export async function listReportEvents(limit) {
   return sideApi().listReportEvents(limit);
 }
+/** @param {string} sinceIso */
+export async function listReportHostsSince(sinceIso) {
+  return sideApi().listReportHostsSince(sinceIso);
+}
 export async function listApplications() {
   return sideApi().listApplications();
 }
@@ -125,6 +129,14 @@ export async function upsertApplication(row) {
 /** @param {string} token */
 export async function getApplicationByToken(token) {
   return sideApi().getApplicationByToken(token);
+}
+/** @param {string} sinceIso */
+export async function listSwitchApprovals(sinceIso) {
+  return sideApi().listSwitchApprovals(sinceIso);
+}
+/** @param {any} row */
+export async function saveSwitchApproval(row) {
+  return sideApi().saveSwitchApproval(row);
 }
 /** @param {any} row */
 export async function insertAppLog(row) {
@@ -193,6 +205,7 @@ export function toPublicMember(m) {
     email: m.email ?? m.lastSnapshot?.email,
     hostname: m.hostname ?? null,
     addedBy: m.addedBy ?? null,
+    assignedUsers: m.assignedUsers ?? [],
     source: normalizeMemberSource(m.source),
     skipExpiring: Boolean(m.skipExpiring),
     tokenHint: maskToken(m.cookieValue),
@@ -316,6 +329,15 @@ export async function fillMemberAddedBy(id, addedBy) {
   return true;
 }
 
+/** 整体覆盖指定使用人；空数组即取消指定。 @param {string} id @param {string[]} usernames */
+export async function setMemberAssignedUsers(id, usernames) {
+  const store = await readStore();
+  const member = store.members.find((m) => m.id === id);
+  if (!member) throw new Error('成员不存在');
+  member.assignedUsers = usernames;
+  await writeStore(store);
+}
+
 /** @param {string} id */
 export async function deleteMember(id) {
   const store = await readStore();
@@ -340,6 +362,11 @@ export async function aggregateUsageModelsInRange() {
 
 /** @returns {Promise<Array<{ memberId: string, tokens: number }>>} */
 export async function aggregateUsageModelAccountsInRange() {
+  return [];
+}
+
+/** file 驱动不落用量事件，无从判断 Grok Bot。 @returns {Promise<Array<{ memberId: string, lastMs: number }>>} */
+export async function listGrokBotMembersSince() {
   return [];
 }
 
@@ -809,6 +836,24 @@ export async function updateSwitchLog(id, patch) {
   };
   await writeSwitchLogs(logs);
   return logs[idx];
+}
+
+/** 管理员删除某账号某台设备的近期使用记录（上报 + 切换），让它不再占设备名额。 */
+export async function deleteHostActivitySince(memberId, hostname, sinceIso) {
+  const host = String(hostname).toLowerCase();
+  const sinceMs = Date.parse(sinceIso);
+  const logs = await readSwitchLogs();
+  await writeSwitchLogs(
+    logs.filter(
+      (l) =>
+        !(
+          l.memberId === memberId &&
+          String(l.hostname || '').toLowerCase() === host &&
+          Date.parse(l.createdAt) >= sinceMs
+        ),
+    ),
+  );
+  await sideApi().deleteReportEventsForHost(memberId, hostname, sinceIso);
 }
 
 /** @param {{ limit?: number }} [opts] */

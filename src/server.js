@@ -19,6 +19,7 @@ import {
   getNotifyConfig,
   getServerAutoRefreshSec,
   getBlockSpeedingSwitch,
+  getMaxComputers24h,
   getStoreDriver,
   loadAppConfig,
   parseEnvFile,
@@ -74,6 +75,7 @@ import {
   addMember,
   aggregateUsageModelAccountsInRange,
   aggregateUsageModelsInRange,
+  deleteHostActivitySince,
   deleteMember,
   findMemberByUserId,
   getAllMembersInternal,
@@ -90,6 +92,7 @@ import {
   pruneOperationalData,
   listBillingCycles,
   saveSyncResult,
+  setMemberAssignedUsers,
   setUsagePercentHistory,
   toPublicMember,
   updateMember,
@@ -123,10 +126,25 @@ import {
   recordHomeAccountRestore,
   resolveHomeAccountForHostname,
   sweepExpiredTickets,
+  switchPrecheck,
 } from './account-switch.js';
+import {
+  decideSwitchApproval,
+  listApprovalsFor,
+  needsSwitchApproval,
+  requestSwitchApproval,
+} from './switch-approval.js';
+import {
+  computerNextSlotAt,
+  computerQuotaFields,
+  computerUsageDevices,
+  loadComputerUsage,
+  resetComputerUsageCache,
+} from './computer-quota.js';
 import {
   applyPresenceDisplayNames,
   enrichMembersWithPresence,
+  getMemberCapacity,
   hydratePresenceFromAppLog,
   listPresenceByUsername,
   recordAccountPresence,
@@ -692,6 +710,7 @@ async function refreshOne(id, ctx = {}) {
         触发: trigger || undefined,
         探活: probe?.probed ?? 0,
         失效: probe?.dead ?? 0,
+        清理: probe?.deleted || undefined,
       });
     } catch (probeErr) {
       await logAppStep('刷新', '探活席位失败', {
@@ -2021,6 +2040,7 @@ const server = http.createServer(async (req, res) => {
           使用人: operatorUsername,
           主机名: host,
           回收数: recycled.length,
+          失效删除: recycled.filter((r) => r.status === 'deleted').length || undefined,
         });
       }
       if (!member) {
@@ -2415,8 +2435,10 @@ const server = http.createServer(async (req, res) => {
         enrichMembersSessions(named),
       ]);
       const sessionsById = new Map(sessionMembers.map((m) => [m.id, m]));
+      const computerUsage = await loadComputerUsage();
       const members = attachAddedByLabels(
-        eventMembers.map((m) => {
+        eventMembers.map((base) => {
+          const m = { ...base, ...computerQuotaFields(computerUsage.get(base.id)) };
           const sess = sessionsById.get(m.id);
           if (!sess) return m;
           return {
@@ -2436,6 +2458,7 @@ const server = http.createServer(async (req, res) => {
         members,
         summary: buildTeamSummary(members),
         recommendedSwitchId: recommended?.id || null,
+        maxComputers24h: getMaxComputers24h(),
         seatLimits: getAccountUserLimits(),
       });
     }
@@ -2639,12 +2662,69 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (method === 'GET' && pathname === '/api/switch-approvals') {
+      return sendJson(
+        res,
+        200,
+        await listApprovalsFor({
+          username: String(req.consoleUser || ''),
+          isAdmin: await isAdminUsername(req.consoleUser),
+        }),
+      );
+    }
+
+    const approvalMatch = pathname.match(/^\/api\/switch-approvals\/([^/]+)\/(approve|reject)$/);
+    if (approvalMatch && method === 'POST') {
+      const approve = approvalMatch[2] === 'approve';
+      const { row, member } = await decideSwitchApproval(decodeURIComponent(approvalMatch[1]), {
+        approve,
+        reviewer: {
+          username: String(req.consoleUser || ''),
+          isAdmin: await isAdminUsername(req.consoleUser),
+        },
+      });
+      await writeAppLog('使用审批', {
+        步骤: approve ? '批准' : '拒绝',
+        操作者: req.consoleUser,
+        申请人: row.requester,
+        账号: memberLogLabel(member),
+      });
+      return sendJson(res, 200, { ok: true, status: row.status });
+    }
+
+    const deviceMatch = pathname.match(/^\/api\/members\/([^/]+)\/devices\/([^/]+)$/);
+    if (deviceMatch && method === 'DELETE') {
+      await assertAdmin(req);
+      const id = decodeURIComponent(deviceMatch[1]);
+      const hostname = decodeURIComponent(deviceMatch[2]).trim();
+      const member = await getMemberInternal(id);
+      if (!member) throw new Error('成员不存在');
+      if (!hostname) throw new Error('缺少设备名');
+      await deleteHostActivitySince(id, hostname, new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
+      resetComputerUsageCache();
+      await writeAppLog('删除使用记录', {
+        步骤: '完成',
+        操作者: req.consoleUser,
+        账号: memberLogLabel(member),
+        主机名: hostname,
+      });
+      return sendJson(res, 200, { ok: true });
+    }
+
     const sessionRecycleMatch = pathname.match(/^\/api\/members\/([^/]+)\/sessions\/([^/]+)$/);
     if (sessionRecycleMatch && method === 'DELETE') {
       const id = decodeURIComponent(sessionRecycleMatch[1]);
       const sessionId = decodeURIComponent(sessionRecycleMatch[2]);
       const member = await getMemberInternal(id);
       if (!member) throw new Error('成员不存在');
+      // 回收会注销会话让对方掉线，只允许录入该账号的人和管理员
+      const isOwner =
+        member.addedBy && String(member.addedBy).toLowerCase() === String(req.consoleUser).toLowerCase();
+      if (!isOwner && !(await isAdminUsername(req.consoleUser))) {
+        const err = new Error('只有账号录入人或管理员可以回收票据');
+        err.status = 403;
+        throw err;
+      }
       await logAppStep('回收票据', '开始', {
         操作者: req.consoleUser,
         账号: memberLogLabel(member),
@@ -2669,7 +2749,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const memberMatch = pathname.match(
-      /^\/api\/members\/([^/]+)(\/refresh|\/usage-events|\/previous-cycle|\/cycle-range|\/user-rules|\/switch|\/presence)?$/,
+      /^\/api\/members\/([^/]+)(\/refresh|\/usage-events|\/previous-cycle|\/cycle-range|\/user-rules|\/switch|\/presence|\/approval|\/assigned-users)?$/,
     );
     if (memberMatch) {
       const id = decodeURIComponent(memberMatch[1]);
@@ -2704,10 +2784,36 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET' && !suffix) {
         const member = await getMemberInternal(id);
         if (!member) throw new Error('成员不存在');
+        const [publicUsers, computerUsage, switchLogs] = await Promise.all([
+          listPublicUsers(),
+          loadComputerUsage(),
+          listAccountSwitchLogs({ limit: 500 }),
+        ]);
         const publicMember = attachAddedByLabels(
           [await enrichMemberSessions(await enrichPublicMemberFromEvents(member))],
-          await listPublicUsers(),
+          publicUsers,
         )[0];
+        const userLabel = new Map(
+          publicUsers.map((u) => [u.username.toLowerCase(), u.alias || u.username]),
+        );
+        const labelOf = (name) => userLabel.get(String(name || '').toLowerCase()) || name;
+        const entry = computerUsage.get(id);
+        const { activeUsers } = await getMemberCapacity(member);
+        const inUseHosts = new Set(
+          activeUsers.map((u) => String(u.hostname || '').trim().toLowerCase()),
+        );
+        Object.assign(publicMember, computerQuotaFields(entry), {
+          maxComputers24h: getMaxComputers24h(),
+          computerNextSlotAt: computerNextSlotAt(entry),
+          computerDevices24h: computerUsageDevices(entry, { inUseHosts }).map((d) => ({
+            ...d,
+            users: d.users.map(labelOf),
+          })),
+          switchLogs: switchLogs
+            .filter((log) => log.memberId === id)
+            .slice(0, 50)
+            .map((log) => ({ ...log, operatorLabel: labelOf(log.operatorUsername) })),
+        });
         try {
           const rows = await listBillingCycles(id, { limit: 100 });
           publicMember.billingCycles = await resolveDetailBillingCycles(member, rows);
@@ -2809,6 +2915,54 @@ const server = http.createServer(async (req, res) => {
         const member = await refreshOne(id, { source: '控制台', trigger: '单账号刷新' });
         return sendJson(res, 200, { member });
       }
+      if (method === 'POST' && suffix === '/approval') {
+        const { member, who } = await switchPrecheck(id, String(req.consoleUser || ''));
+        if (!needsSwitchApproval(member, who)) throw new Error('该账号无需审批，可直接使用');
+        const { row, created } = await requestSwitchApproval(member.id, who.username);
+        if (created) {
+          await writeAppLog('使用审批', {
+            步骤: '发起',
+            操作者: req.consoleUser,
+            账号: memberLogLabel(member),
+            审批人: member.addedBy || '管理员',
+          });
+        }
+        return sendJson(res, 200, { ok: true, status: row.status, created });
+      }
+
+      if (suffix === '/assigned-users' && (method === 'GET' || method === 'PUT')) {
+        const member = await getMemberInternal(id);
+        if (!member) throw new Error('成员不存在');
+        const isOwner =
+          member.addedBy && String(member.addedBy).toLowerCase() === String(req.consoleUser).toLowerCase();
+        if (!isOwner && !(await isAdminUsername(req.consoleUser))) {
+          const err = new Error('只有账号录入人或管理员可以设置使用人');
+          err.status = 403;
+          throw err;
+        }
+        const options = (await listPublicUsers())
+          .filter((u) => !u.disabled && !u.pending)
+          .map((u) => ({ username: u.username, label: u.alias || u.username }));
+        if (method === 'GET') {
+          return sendJson(res, 200, { assignedUsers: member.assignedUsers || [], options });
+        }
+        const body = await readBody(req);
+        const wanted = new Set(
+          (Array.isArray(body?.usernames) ? body.usernames : [])
+            .map((u) => String(u).trim().toLowerCase())
+            .filter(Boolean),
+        );
+        const usernames = options.filter((u) => wanted.has(u.username.toLowerCase())).map((u) => u.username);
+        if (usernames.length !== wanted.size) throw new Error('包含不存在或已禁用的用户');
+        await setMemberAssignedUsers(id, usernames);
+        await writeAppLog('设置使用人', {
+          操作者: req.consoleUser,
+          账号: memberLogLabel(member),
+          使用人: usernames.length ? usernames.join('、') : '（取消指定）',
+        });
+        return sendJson(res, 200, { ok: true, assignedUsers: usernames });
+      }
+
       if (method === 'POST' && suffix === '/switch') {
         await logAppStep('切换发起', '开始', { 操作者: req.consoleUser, 账号: id });
         const result = await createAccountSwitch({

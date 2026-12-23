@@ -33,6 +33,8 @@ import {
   TOKEN_EXPIRY_WARN_DAYS,
   todayUsagePercent,
   formatOperatorLabel,
+  switchStatusClass,
+  switchStatusLabel,
   planBadgeClass,
   planTierRank,
   renderBarChart,
@@ -82,6 +84,13 @@ const els = {
   forceNewPassword2: document.getElementById('forceNewPassword2'),
   forcePasswordError: document.getElementById('forcePasswordError'),
   tabAccounts: document.getElementById('tabAccounts'),
+  approvalPanel: document.getElementById('approvalPanel'),
+  assigneeDialog: document.getElementById('assigneeDialog'),
+  assigneeDialogTitle: document.getElementById('assigneeDialogTitle'),
+  assigneeDialogBody: document.getElementById('assigneeDialogBody'),
+  btnAssigneeDialogClose: document.getElementById('btnAssigneeDialogClose'),
+  btnAssigneeDialogCancel: document.getElementById('btnAssigneeDialogCancel'),
+  btnAssigneeDialogSave: document.getElementById('btnAssigneeDialogSave'),
   tabCalendar: document.getElementById('tabCalendar'),
   tabReports: document.getElementById('tabReports'),
   tabLogs: document.getElementById('tabLogs'),
@@ -292,8 +301,38 @@ function isExpiringMember(member) {
   return days != null && days <= expiringWithinDaysFor(member);
 }
 
+let maxComputers24h = 0;
+
+/** 服务端 /api/switch-approvals：审批开关、我发起的（每个账号最新一条）与待我审批的。 */
+let approvalsCache = { enabled: false, mine: [], toReview: [] };
+
+/** @param {unknown} name */
+function isMe(name) {
+  const me = String(currentUser?.username || '').toLowerCase();
+  return Boolean(me) && String(name || '').toLowerCase() === me;
+}
+
+/** 指定了使用人时名单外的人不能用；管理员走 switchBlockReasonForMe，不经这里。 */
+function assigneeBlockReason(member) {
+  const list = member?.assignedUsers || [];
+  return list.length && !list.some(isMe) ? '该账号已指定使用人' : '';
+}
+
+/**
+ * 与服务端 needsSwitchApproval 同口径：录入人本人、管理员、指定使用人免审批。
+ * 免审批返回空串；否则 request=需发起，pending=待审批，approved=已批准可用一次。
+ */
+function approvalStateFor(member) {
+  if (!approvalsCache.enabled || isAdmin() || !member) return '';
+  if (isMe(member.addedBy) || (member.assignedUsers || []).some(isMe)) return '';
+  const status = approvalsCache.mine.find((a) => a.memberId === member.id)?.status;
+  return status === 'pending' || status === 'approved' ? status : 'request';
+}
+
 function switchBlockReason(member) {
   if (!member) return '账号不存在';
+  const assigneeBlocked = assigneeBlockReason(member);
+  if (assigneeBlocked) return assigneeBlocked;
   // 与临期/推送同一白名单：入名单即不可用
   if (member.skipExpiring) return '该账号在白名单中，禁止使用';
   if (isFreePlanMember(member)) return 'Free 套餐不可用，请换号';
@@ -389,24 +428,6 @@ function syncNotifyFab(view) {
   const show =
     isAdmin() && onAccounts && (accountStatusFilter === 'expiring' || accountStatusFilter === 'token');
   els.btnNotifyTest.classList.toggle('hidden', !show);
-}
-
-function switchStatusLabel(status) {
-  const map = {
-    pending: '等待本机领取',
-    claimed: '已领取',
-    success: '成功',
-    failed: '失败',
-    expired: '已过期',
-  };
-  return map[status] || status || '—';
-}
-
-function switchStatusClass(status) {
-  if (status === 'success') return 'ok';
-  if (status === 'failed' || status === 'expired') return 'danger';
-  if (status === 'claimed' || status === 'pending') return 'warn';
-  return 'muted';
 }
 
 function usedPercent(member) {
@@ -574,21 +595,12 @@ function chipClassForDays(days) {
   return 'neutral';
 }
 
-function chipClassForTokenExp(iso) {
-  const days = daysUntil(iso);
-  if (days == null) return 'neutral';
-  if (days <= 0) return 'danger';
-  if (days <= TOKEN_EXPIRY_WARN_DAYS) return 'warn';
-  return 'neutral';
-}
-
-/** 紧凑色块：剩余额度 / 到期天数+有效期 / Token / 额度更新时间。 */
+/** 紧凑色块：剩余额度 / 到期天数+有效期 / 额度更新时间等。 */
 function metaChips(member) {
   const remain = remainingPercent(member);
   const resetIso = member.lastSnapshot?.window?.resetIso;
   const resetText = formatDateTime(resetIso);
   const resetDays = daysUntil(resetIso);
-  const tokenExpText = formatDateTime(member.tokenExpiresAt);
   const syncedText = formatDateTime(member.lastSyncedAt);
   const remainChip =
     remain == null
@@ -601,15 +613,9 @@ function metaChips(member) {
       : `<span class="chip ${chipClassForDays(resetDays)}" title="额度有效期 / 重置时间">${
           resetDays != null ? `${resetDays}天 · ` : ''
         }${escapeHtml(resetText)}</span>`;
-  const tokenDays = daysUntil(member.tokenExpiresAt);
-  const tokenSoon = isTokenExpiringSoon(member);
   const tokenChip = isSessionRejected(member)
-    ? `<span class="chip danger" title="Grok Build 已吊销该会话（原有效期至 ${escapeHtml(tokenExpText || '未知')}），请点「更新票据」重新 OAuth 登录">Token 已过期</span>`
-    : tokenExpText == null
-      ? ''
-      : `<span class="chip ${chipClassForTokenExp(member.tokenExpiresAt)}" title="${
-          tokenSoon ? '登录票据即将过期或已过期，请点「更新票据」重新 OAuth 登录' : '会话 Token 有效至'
-        }">Token ${tokenSoon ? (tokenDays ? `${tokenDays}天后过期 · ` : '已过期 · ') : ''}${escapeHtml(tokenExpText)}</span>`;
+    ? '<span class="chip danger" title="Grok Build 已吊销该会话，请点「更新票据」重新 OAuth 登录">Token 已过期</span>'
+    : '';
   const skipExpiringChip = member.skipExpiring
     ? '<span class="chip neutral" title="不参与临期筛选、企微推送与席位第二档；禁止使用">白名单</span>'
     : '';
@@ -621,6 +627,23 @@ function metaChips(member) {
         slotDead ? ` · 待补 ${slotDead}` : ''
       }</button>`
     : '';
+  const computers24h = Number(member.computers24h || 0);
+  const computerCls =
+    maxComputers24h && computers24h > maxComputers24h
+      ? 'danger'
+      : maxComputers24h && computers24h >= maxComputers24h
+        ? 'warn'
+        : 'neutral';
+  const computerHosts =
+    Array.isArray(member.computerHosts24h) && member.computerHosts24h.length
+      ? `：${member.computerHosts24h.join('、')}`
+      : '';
+  const computerChip =
+    member.computers24h != null
+      ? `<span class="chip ${computerCls}" title="${escapeHtml(
+          `近 24 小时使用设备（含 Grok Bot）${maxComputers24h ? `，上限 ${maxComputers24h} 台` : ''}${computerHosts}`,
+        )}">24h设备 ${maxComputers24h ? `${computers24h}/${maxComputers24h}` : computers24h}</span>`
+      : '';
   const syncedAgo = formatAgo(member.lastSyncedAt);
   const syncedChip =
     syncedAgo == null
@@ -629,7 +652,12 @@ function metaChips(member) {
   const addedByChip = member.addedByLabel
     ? `<span class="chip neutral" title="录入这个账号的人">录入人 ${escapeHtml(member.addedByLabel)}</span>`
     : '';
-  return `${remainChip}${resetChip}${tokenChip}${slotChip}${addedByChip}${skipExpiringChip}${syncedChip}`;
+  const assigneeChip = member.assignedUsers?.length
+    ? `<span class="chip neutral" title="指定使用人免审批，其他人不能使用（管理员除外）">指定 ${escapeHtml(
+        (member.assignedUserLabels || member.assignedUsers).join('、'),
+      )}</span>`
+    : '';
+  return `${remainChip}${resetChip}${tokenChip}${slotChip}${computerChip}${addedByChip}${assigneeChip}${skipExpiringChip}${syncedChip}`;
 }
 
 function slotStatusLabel(status) {
@@ -663,6 +691,11 @@ function setSlotDialogAdding(adding) {
     els.btnSlotDialogAdd.textContent = '添加票据';
     els.btnSlotDialogAdd.classList.toggle('primary', !slotDialogAdding);
   }
+}
+
+/** 回收票据、设置使用人仅账号录入人与管理员可操作；服务端同样校验。 */
+function canManageMember(member) {
+  return isAdmin() || isMe(member?.addedBy);
 }
 
 function renderSlotDialogTable(member) {
@@ -700,7 +733,7 @@ function renderSlotDialogTable(member) {
         occupant: slotOccupantLabel(member, session),
         exp,
         expired,
-        recycle: Boolean(session.id),
+        recycle: Boolean(session.id) && canManageMember(member),
         reserved,
       };
     }),
@@ -906,7 +939,29 @@ function renderAccountRow(member) {
   const idn = accountIdentity(member, settings.privacyMode);
   const policyBlocked = switchBlockReason(member) || idleTicketBlockReason(member);
   const blocked = switchBlockReasonForMe(member);
+  const idleBlocked = idleTicketBlockReason(member);
+  const approval = approvalStateFor(member);
+  const approver = member.addedByLabel || '管理员';
   const isRecommended = member.id === recommendedSwitchId && !policyBlocked;
+  const disabledBtn = (label, title) =>
+    `<button type="button" class="btn sm" disabled title="${escapeHtml(title)}">${escapeHtml(label)}</button>`;
+  let useBtn;
+  if (blocked) useBtn = disabledBtn(blocked, blocked);
+  else if (idleBlocked) useBtn = disabledBtn('无可用票据', idleBlocked);
+  else if (approval === 'pending') useBtn = disabledBtn('待审批', `已向 ${approver} 发起申请，等待审批`);
+  else if (approval === 'request') {
+    useBtn = `<button type="button" class="btn sm" data-action="switch" title="${escapeHtml(
+      `使用该账号需 ${approver} 审批，批准后 24 小时内可用一次`,
+    )}">申请使用</button>`;
+  } else {
+    const title =
+      approval === 'approved'
+        ? '已获批准，24 小时内可使用一次'
+        : policyBlocked
+          ? `管理员不受限：${policyBlocked}`
+          : '使用此账号登录本机 Grok Build';
+    useBtn = `<button type="button" class="btn sm primary" data-action="switch" title="${escapeHtml(title)}">${isRecommended ? '推荐使用' : '使用'}</button>`;
+  }
   const isCurrent = member.id === currentCursorMemberId;
   const err = member.lastError
     ? `<div class="error-box">${escapeHtml(member.lastError)}</div>`
@@ -955,10 +1010,11 @@ function renderAccountRow(member) {
           }
           <button type="button" class="btn sm" data-action="add-seat" title="为该账号添加一路可使用票据">添加票据</button>
           ${
-            blocked
-              ? `<button type="button" class="btn sm" disabled title="${escapeHtml(blocked)}">${escapeHtml(blocked)}</button>`
-              : `<button type="button" class="btn sm primary" data-action="switch" title="${escapeHtml(policyBlocked ? `管理员不受限：${policyBlocked}` : '使用此账号登录本机 Grok Build')}">${isRecommended ? '推荐使用' : '使用'}</button>`
+            canManageMember(member)
+              ? '<button type="button" class="btn sm" data-action="assign" title="指定使用人：名单内免审批，名单外不能使用（管理员除外）">设置使用人</button>'
+              : ''
           }
+          ${useBtn}
           <button type="button" class="btn icon" data-action="rules" title="查看用户规则" aria-label="查看用户规则"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
           ${
             isAdmin()
@@ -1607,12 +1663,14 @@ function setLogKind(kind) {
 }
 
 async function load() {
-  const data = await api('/api/members');
+  const [data] = await Promise.all([api('/api/members'), fetchApprovals()]);
   membersCache = data.members || [];
   summaryCache = data.summary || {};
   recommendedSwitchId = data.recommendedSwitchId || null;
   if (data.seatLimits) seatLimitsCache = data.seatLimits;
+  maxComputers24h = Number(data.maxComputers24h) || 0;
   renderList();
+  renderApprovalPanel();
   if (!els.tabCalendar?.classList.contains('hidden')) renderCalendar();
   if (!currentCursorChecked) await detectCurrentCursorAccount();
 }
@@ -3343,6 +3401,15 @@ async function switchMember(id, btn) {
     toast(`${accountToastTitle(member, settings.privacyMode)}：${idleBlocked}`);
     return;
   }
+  const approval = approvalStateFor(member);
+  if (approval === 'pending') {
+    toast(`${label}：已发起申请，等待 ${member.addedByLabel || '管理员'} 审批`);
+    return;
+  }
+  if (approval === 'request') {
+    await requestApproval(member, label, btn);
+    return;
+  }
   const policyBlocked = switchBlockReason(member);
   if (
     !confirm(
@@ -3391,8 +3458,117 @@ async function switchMember(id, btn) {
     }
   } catch (e) {
     toast(e.message || String(e));
+    // 批准可能刚被用掉或过期，刷新后按钮回到「申请使用」
+    void reloadApprovals();
   } finally {
     setBusy(btn, false);
+  }
+}
+
+/**
+ * 别人录入的账号先向录入人申请；没有空闲票据等本身就会失败的情况服务端直接报错，不会发起。
+ * @param {any} member
+ * @param {string} label
+ * @param {HTMLButtonElement} btn
+ */
+async function requestApproval(member, label, btn) {
+  const approver = member.addedByLabel || '管理员';
+  if (!confirm(`使用「${label}」需要 ${approver} 审批，批准后 24 小时内可使用一次。\n是否发起申请？`)) return;
+  setBusy(btn, true, '申请中…');
+  try {
+    await api(`/api/members/${encodeURIComponent(member.id)}/approval`, { method: 'POST', body: '{}' });
+    toast(`已向 ${approver} 发起申请，批准后即可使用`);
+  } catch (e) {
+    toast(e.message || String(e));
+  } finally {
+    setBusy(btn, false);
+  }
+  await reloadApprovals();
+}
+
+async function fetchApprovals() {
+  approvalsCache = await api('/api/switch-approvals').catch(() => approvalsCache);
+}
+
+/** 审批进度变了才重绘列表，避免轮询时整页闪动。 */
+async function reloadApprovals() {
+  const before = JSON.stringify(approvalsCache);
+  await fetchApprovals();
+  if (JSON.stringify(approvalsCache) === before) return;
+  renderApprovalPanel();
+  renderList();
+}
+
+function renderApprovalPanel() {
+  if (!els.approvalPanel) return;
+  const rows = approvalsCache.toReview || [];
+  els.approvalPanel.classList.toggle('hidden', !rows.length);
+  els.approvalPanel.innerHTML = rows
+    .map((r) => {
+      const member = membersCache.find((m) => m.id === r.memberId);
+      const name = member ? accountIdentity(member, settings.privacyMode).title : r.memberLabel;
+      const count = Number(member?.computers24h || 0);
+      const warn =
+        maxComputers24h && count >= maxComputers24h
+          ? `<span class="chip warn" title="Cursor 对同一账号 24 小时内设备数有限制，超限会拒绝新设备登录">24h设备 ${count}/${maxComputers24h}，新电脑可能登录失败</span>`
+          : '';
+      return `<div class="approval-row" data-approval-id="${escapeHtml(r.id)}">
+        <span class="approval-text"><strong>${escapeHtml(r.requesterLabel)}</strong> 申请使用 <strong>${escapeHtml(
+          name,
+        )}</strong> · ${escapeHtml(formatDateTime(r.createdAt))}</span>
+        ${warn}
+        <button type="button" class="btn sm primary" data-decision="approve">批准</button>
+        <button type="button" class="btn sm" data-decision="reject">拒绝</button>
+      </div>`;
+    })
+    .join('');
+}
+
+/** @type {string | null} */
+let assigneeMemberId = null;
+
+/** @param {any} member */
+async function openAssigneeDialog(member) {
+  if (!els.assigneeDialog || !els.assigneeDialogBody) return;
+  assigneeMemberId = member.id;
+  if (els.assigneeDialogTitle) {
+    els.assigneeDialogTitle.textContent = `${accountIdentity(member, settings.privacyMode).title} · 设置使用人`;
+  }
+  els.assigneeDialogBody.textContent = '正在加载…';
+  els.assigneeDialog.showModal();
+  try {
+    const data = await api(`/api/members/${encodeURIComponent(member.id)}/assigned-users`);
+    const picked = new Set((data.assignedUsers || []).map((u) => String(u).toLowerCase()));
+    els.assigneeDialogBody.innerHTML = (data.options || [])
+      .map(
+        (u) => `<label><input type="checkbox" value="${escapeHtml(u.username)}" ${
+          picked.has(u.username.toLowerCase()) ? 'checked' : ''
+        } />${escapeHtml(u.label)}${
+          u.label !== u.username ? ` <span class="muted">${escapeHtml(u.username)}</span>` : ''
+        }</label>`,
+      )
+      .join('');
+  } catch (e) {
+    els.assigneeDialogBody.textContent = e.message || String(e);
+  }
+}
+
+async function saveAssignees() {
+  if (!assigneeMemberId || !els.assigneeDialogBody) return;
+  const usernames = [...els.assigneeDialogBody.querySelectorAll('input:checked')].map((i) => i.value);
+  setBusy(els.btnAssigneeDialogSave, true, '保存中…');
+  try {
+    await api(`/api/members/${encodeURIComponent(assigneeMemberId)}/assigned-users`, {
+      method: 'PUT',
+      body: JSON.stringify({ usernames }),
+    });
+    toast(usernames.length ? '已设置使用人' : '已取消指定使用人');
+    els.assigneeDialog?.close();
+    await load();
+  } catch (e) {
+    toast(e.message || String(e));
+  } finally {
+    setBusy(els.btnAssigneeDialogSave, false);
   }
 }
 
@@ -4143,6 +4319,26 @@ els.btnSlotDialogAdd?.addEventListener('click', async () => {
     showSlotAddConfirm(member);
   }
 });
+els.approvalPanel?.addEventListener('click', async (event) => {
+  const btn = event.target.closest('button[data-decision]');
+  const id = btn?.closest('[data-approval-id]')?.dataset.approvalId;
+  if (!btn || !id) return;
+  const approve = btn.dataset.decision === 'approve';
+  btn.disabled = true;
+  try {
+    await api(`/api/switch-approvals/${encodeURIComponent(id)}/${approve ? 'approve' : 'reject'}`, {
+      method: 'POST',
+      body: '{}',
+    });
+    toast(approve ? '已批准，对方 24 小时内可使用一次' : '已拒绝');
+  } catch (e) {
+    toast(e.message || String(e));
+  }
+  await reloadApprovals();
+});
+els.btnAssigneeDialogClose?.addEventListener('click', () => els.assigneeDialog?.close());
+els.btnAssigneeDialogCancel?.addEventListener('click', () => els.assigneeDialog?.close());
+els.btnAssigneeDialogSave?.addEventListener('click', () => void saveAssignees());
 els.btnRefreshAll.addEventListener('click', () => refreshAll(false));
 els.btnRestoreLocal?.addEventListener('click', () => restoreLastLocalAccount());
 els.btnSwitchRecommended?.addEventListener('click', () => switchRecommendedMember());
@@ -4184,6 +4380,11 @@ els.list.addEventListener('click', async (event) => {
 
     if (action === 'switch') {
       await switchMember(id, btn);
+      return;
+    }
+
+    if (action === 'assign') {
+      if (member) await openAssigneeDialog(member);
       return;
     }
 
@@ -4351,5 +4552,9 @@ ensurePasswordPolicy()
     if (forcePasswordRequired) return;
     await load();
     maybeStartOnboarding();
+    // 看板没有定时整页刷新；审批要让录入人和申请人都尽快看到对方的动作
+    setInterval(() => {
+      if (!document.hidden) void reloadApprovals();
+    }, 30_000);
   })
   .catch((e) => toast(e.message || String(e)));

@@ -71,6 +71,21 @@ export function resolveStoredRefreshToken(incoming, ctx) {
 }
 
 /**
+ * 指定使用人列存 JSON 文本；坏数据当未指定，免得把账号锁死。
+ * @param {unknown} raw
+ * @returns {string[]}
+ */
+export function parseAssignedUsers(raw) {
+  if (!raw) return [];
+  try {
+    const list = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return Array.isArray(list) ? list.map((u) => String(u).trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
  * 从用量快照抽出可独立落列的摘要，避免只靠 JSON 才能查配额/花费。
  * @param {any} snapshot
  */
