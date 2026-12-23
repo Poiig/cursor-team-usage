@@ -13,8 +13,19 @@ const KEEP_DAYS = 60;
  * @returns {number | null}
  */
 function num(n) {
+  // Number(null)===0，缺测不能写成 0%
+  if (n == null || n === '') return null;
   const v = Number(n);
   return Number.isFinite(v) ? Math.round(v * 10) / 10 : null;
+}
+
+/** 周订 / 统一账号只有一条 included 池，没有独立的 Grok Build / Other 拆分。 */
+function isSingleIncludedPool(snapshot) {
+  return (
+    snapshot?.plan?.isMerged === true ||
+    snapshot?.plan?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY' ||
+    snapshot?.planMeters?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY'
+  );
 }
 
 /**
@@ -24,8 +35,13 @@ function num(n) {
  */
 export function percentsFromSnapshot(snapshot) {
   const m = snapshot?.meters || snapshot?.planMeters || {};
+  const total = num(m.totalPercentUsed ?? m.primaryPercent);
+  if (isSingleIncludedPool(snapshot)) {
+    // 接口上的 autoPercentUsed 与周池 Total 同源；Other 没有独立额度
+    return { total, auto: total, api: null };
+  }
   return {
-    total: num(m.totalPercentUsed ?? m.primaryPercent),
+    total,
     auto: num(m.autoPercentUsed),
     api: num(m.apiPercentUsed),
   };

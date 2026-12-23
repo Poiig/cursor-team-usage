@@ -175,6 +175,7 @@ import {
   authenticateUser,
   changeOwnPassword,
   completeGuideFor,
+  markGuideSeenFor,
   createUser,
   getPublicUser,
   initUsers,
@@ -704,13 +705,25 @@ async function refreshOne(id, ctx = {}) {
     try {
       await logAppStep('刷新', '探活席位票', { 账号: label, 来源: source, 触发: trigger || undefined });
       const probe = await probeMemberSeatTickets(id);
+      for (const item of probe?.recycled || []) {
+        await writeAppLog('回收票据', {
+          步骤: '完成',
+          操作者: '系统巡检',
+          账号: label,
+          票据: item.tokenKey,
+          主机名: item.hostname || undefined,
+          使用人: item.username || undefined,
+          原因: item.reason,
+          注销: item.logoutError || undefined,
+        });
+      }
       await logAppStep('刷新', '探活席位完成', {
         账号: label,
         来源: source,
         触发: trigger || undefined,
         探活: probe?.probed ?? 0,
         失效: probe?.dead ?? 0,
-        清理: probe?.deleted || undefined,
+        回收: probe?.deleted || undefined,
       });
     } catch (probeErr) {
       await logAppStep('刷新', '探活席位失败', {
@@ -1144,7 +1157,8 @@ function requiresConsoleAuth(pathname, method) {
     pathname === '/app.js' ||
     pathname === '/detail.js' ||
     pathname === '/user.js' ||
-    pathname === '/shared.js'
+    pathname === '/shared.js' ||
+    pathname === '/guide.js'
   ) {
     return true;
   }
@@ -1554,6 +1568,7 @@ const server = http.createServer(async (req, res) => {
         role: me.role,
         mustChangePassword: await mustChangePasswordFor(me.username),
         guideCompleted: me.guideCompleted,
+        guideSeen: me.guideSeen,
         expiringWithinDays: getExpiringWithinDays(),
         expiringWithinDaysWeekly: getExpiringWithinDaysWeekly(),
         blockSpeedingSwitch: getBlockSpeedingSwitch(),
@@ -1654,6 +1669,21 @@ const server = http.createServer(async (req, res) => {
       }
       const user = await completeGuideFor(session.username);
       await writeAppLog('完成引导', { 用户: session.username });
+      return sendJson(res, 200, { ok: true, user });
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/guide-seen') {
+      const session = readSessionFromRequest(req);
+      if (!session) {
+        const err = new Error('未登录');
+        err.status = 401;
+        throw err;
+      }
+      const body = await readBody(req);
+      const user = await markGuideSeenFor(session.username, {
+        feature: body?.feature,
+        reset: Boolean(body?.reset),
+      });
       return sendJson(res, 200, { ok: true, user });
     }
 
@@ -2040,7 +2070,7 @@ const server = http.createServer(async (req, res) => {
           使用人: operatorUsername,
           主机名: host,
           回收数: recycled.length,
-          失效删除: recycled.filter((r) => r.status === 'deleted').length || undefined,
+          标为待补: recycled.filter((r) => r.status === 'dead').length || undefined,
         });
       }
       if (!member) {
@@ -2802,7 +2832,16 @@ const server = http.createServer(async (req, res) => {
         const inUseHosts = new Set(
           activeUsers.map((u) => String(u.hostname || '').trim().toLowerCase()),
         );
+        const namedUsers = applyPresenceDisplayNames(
+          [{ ...publicMember, activeUsers }],
+          new Map(
+            publicUsers
+              .filter((user) => user.alias)
+              .map((user) => [user.username.toLowerCase(), user.alias]),
+          ),
+        )[0].activeUsers;
         Object.assign(publicMember, computerQuotaFields(entry), {
+          activeUsers: namedUsers,
           maxComputers24h: getMaxComputers24h(),
           computerNextSlotAt: computerNextSlotAt(entry),
           computerDevices24h: computerUsageDevices(entry, { inUseHosts }).map((d) => ({

@@ -5,6 +5,7 @@
 
 import { localDayKey } from './cursor-api.js';
 import {
+  alignWeeklyCyclePercents,
   cycleKindFromSnapshot,
   isSyntheticBillingWindow,
   previousCycleFinalPercents,
@@ -200,6 +201,13 @@ function overlapsCurrentWindow(row, current) {
   return Number.isFinite(start) && Number.isFinite(cur) && start >= cur - 36 * 3600 * 1000;
 }
 
+/** 周期在账号写入看板之前就结束，当时没有快照可留收尾%。 */
+function cycleEndedBeforeJoin(row, member) {
+  const joined = Date.parse(member?.createdAt || '');
+  const endMs = Date.parse(row?.endIso || '');
+  return Number.isFinite(joined) && Number.isFinite(endMs) && endMs <= joined;
+}
+
 /**
  * 已结束周期是否真的发生过：有收尾%、事件、或换期前的按日快照。
  * 新订阅被推算出来的空窗没有这些痕迹。
@@ -210,8 +218,16 @@ function overlapsCurrentWindow(row, current) {
 export function isActualClosedCycle(row, member, current) {
   if (!row?.startIso || isSyntheticBillingWindow(row) || isUtcCalendarMonthWindow(row)) return false;
   if (overlapsCurrentWindow(row, current)) return false;
-  if (row.total != null || row.auto != null || row.api != null) return true;
-  if (row.totalPct != null || row.autoPct != null || row.apiPct != null) return true;
+  const hasPct =
+    row.total != null ||
+    row.auto != null ||
+    row.api != null ||
+    row.totalPct != null ||
+    row.autoPct != null ||
+    row.apiPct != null;
+  // 入池前就结束的周期拿不到官方收尾%，只有事件也不能进收尾表
+  if (!hasPct && cycleEndedBeforeJoin(row, member)) return false;
+  if (hasPct) return true;
   if (Number(row.totals?.requests) > 0) return true;
   const startMs = Date.parse(row.startIso);
   const endMs = Date.parse(row.endIso || '') || startMs;
@@ -233,6 +249,10 @@ export function isActualClosedCycle(row, member, current) {
  */
 export function billingCycleToViewRow(row) {
   if (!row) return null;
+  const split = alignWeeklyCyclePercents(
+    { total: row.totalPct, auto: row.autoPct, api: row.apiPct },
+    row.cycleKind === 'weekly',
+  );
   return {
     startIso: row.startIso,
     endIso: row.endIso,
@@ -240,9 +260,9 @@ export function billingCycleToViewRow(row) {
     cycleKind: row.cycleKind,
     planName: row.planName,
     membershipType: row.membershipType,
-    total: row.totalPct,
-    auto: row.autoPct,
-    api: row.apiPct,
+    total: split.total,
+    auto: split.auto,
+    api: split.api,
     peakTotal: row.peakTotal,
     exhaustedDate: row.exhaustedDate,
     daysToExhaust: row.daysToExhaust,
@@ -258,16 +278,21 @@ export function billingCycleToViewRow(row) {
  */
 export function viewRowFromPrevSummary(summary) {
   if (!summary?.startIso || isSyntheticBillingWindow(summary)) return null;
+  const cycleKind = summary.cycleKind === 'weekly' ? 'weekly' : 'monthly';
+  const split = alignWeeklyCyclePercents(
+    { total: summary.total ?? null, auto: summary.auto ?? null, api: summary.api ?? null },
+    cycleKind === 'weekly',
+  );
   return {
     startIso: summary.startIso,
     endIso: summary.endIso || null,
     current: false,
-    cycleKind: summary.cycleKind === 'weekly' ? 'weekly' : 'monthly',
+    cycleKind,
     planName: summary.planName || null,
     membershipType: summary.membershipType || null,
-    total: summary.total ?? null,
-    auto: summary.auto ?? null,
-    api: summary.api ?? null,
+    total: split.total,
+    auto: split.auto,
+    api: split.api,
     peakTotal: summary.peakTotal ?? null,
     exhaustedDate: summary.exhaustedDate ?? null,
     daysToExhaust: summary.daysToExhaust ?? null,
@@ -315,6 +340,10 @@ function enrichPreviousViewRow(previous, member) {
     Math.abs(Date.parse(member.prevCycleSummary.startIso) - startMs) < 60_000
       ? member.prevCycleSummary
       : null;
+  const split = alignWeeklyCyclePercents(
+    { total, auto, api },
+    previous.cycleKind === 'weekly',
+  );
   return {
     ...previous,
     planName:
@@ -329,9 +358,9 @@ function enrichPreviousViewRow(previous, member) {
       member?.membershipType ||
       member?.lastSnapshot?.plan?.membershipType ||
       null,
-    total,
-    auto,
-    api,
+    total: split.total,
+    auto: split.auto,
+    api: split.api,
     peakTotal: previous.peakTotal ?? ex.peakTotal,
     exhaustedDate: previous.exhaustedDate ?? ex.exhaustedDate,
     daysToExhaust: previous.daysToExhaust ?? ex.daysToExhaust,

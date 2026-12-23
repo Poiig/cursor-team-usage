@@ -651,6 +651,7 @@ export async function getLatestClosedBillingCycle(memberId) {
  *   pending: boolean,
  *   alias: string,
  *   guideCompleted: boolean,
+ *   guideSeen: string[],
  * }} ConsoleUserRow
  */
 
@@ -706,6 +707,7 @@ async function readUsersFile() {
       pending: Boolean(u.pending),
       alias: String(u.alias || ''),
       guideCompleted: Boolean(u.guideCompleted),
+      guideSeen: Array.isArray(u.guideSeen) ? u.guideSeen.map((s) => String(s)) : [],
     }));
     return { users, admin: parsed.admin };
   } catch (e) {

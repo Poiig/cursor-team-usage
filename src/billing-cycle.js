@@ -238,6 +238,16 @@ export function cycleWindowFinalPercents(member, window) {
 }
 
 /**
+ * 周订没有独立 Grok Build / Other 额度：Grok Build% 跟 Total%，Other% 留空。
+ * @param {{ total?: number | null, auto?: number | null, api?: number | null } | null | undefined} percents
+ * @param {boolean} weekly
+ */
+export function alignWeeklyCyclePercents(percents, weekly) {
+  if (!percents || !weekly) return percents;
+  return { ...percents, auto: percents.total ?? null, api: null };
+}
+
+/**
  * 上个周期收尾使用率：优先周期切换时的留存；没有则用重置前一日的日终快照近似。
  * @param {any} member
  * @param {{ startMs: number, endMs: number }} window
@@ -249,15 +259,19 @@ export function previousCycleFinalPercents(member, window) {
     Boolean(iso) &&
     (iso === startIso || Math.abs(Date.parse(iso) - window.startMs) < 60_000);
 
+  const weekly = windowLooksWeekly(window) || isWeeklyUsageWindow(member?.lastSnapshot);
   const exact = (member?.lastSnapshot?.cycleHistory || []).find((row) => matchStart(row.startIso));
   if (exact) {
-    return {
-      total: exact.total ?? null,
-      auto: exact.auto ?? null,
-      api: exact.api ?? null,
-      approximate: false,
-      closedAt: exact.closedAt ?? null,
-    };
+    return alignWeeklyCyclePercents(
+      {
+        total: exact.total ?? null,
+        auto: exact.auto ?? null,
+        api: exact.api ?? null,
+        approximate: false,
+        closedAt: exact.closedAt ?? null,
+      },
+      exact.cycleKind === 'weekly' || weekly,
+    );
   }
 
   // 落库摘要有收尾%才用；只有事件汇总（无%）时继续走按日近似
@@ -267,13 +281,16 @@ export function previousCycleFinalPercents(member, window) {
     matchStart(stored.startIso) &&
     (stored.total != null || stored.auto != null || stored.api != null)
   ) {
-    return {
-      total: stored.total ?? null,
-      auto: stored.auto ?? null,
-      api: stored.api ?? null,
-      approximate: false,
-      closedAt: stored.closedAt ?? stored.storedAt ?? null,
-    };
+    return alignWeeklyCyclePercents(
+      {
+        total: stored.total ?? null,
+        auto: stored.auto ?? null,
+        api: stored.api ?? null,
+        approximate: false,
+        closedAt: stored.closedAt ?? stored.storedAt ?? null,
+      },
+      stored.cycleKind === 'weekly' || weekly,
+    );
   }
   const closed = member?.billingCycles?.previous;
   if (
@@ -286,13 +303,16 @@ export function previousCycleFinalPercents(member, window) {
       closed.apiPct != null ||
       closed.api != null)
   ) {
-    return {
-      total: closed.totalPct ?? closed.total ?? null,
-      auto: closed.autoPct ?? closed.auto ?? null,
-      api: closed.apiPct ?? closed.api ?? null,
-      approximate: false,
-      closedAt: closed.closedAt ?? null,
-    };
+    return alignWeeklyCyclePercents(
+      {
+        total: closed.totalPct ?? closed.total ?? null,
+        auto: closed.autoPct ?? closed.auto ?? null,
+        api: closed.apiPct ?? closed.api ?? null,
+        approximate: false,
+        closedAt: closed.closedAt ?? null,
+      },
+      closed.cycleKind === 'weekly' || windowLooksWeekly(window),
+    );
   }
 
   const lastDay = localDayKey(window.endMs - 86400000);
@@ -300,13 +320,22 @@ export function previousCycleFinalPercents(member, window) {
     .filter((r) => r?.date && r.date <= lastDay && r.date >= localDayKey(window.startMs))
     .sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
   if (!row) return null;
-  return {
-    total: row.total ?? null,
-    auto: row.auto ?? null,
-    api: row.api ?? null,
-    approximate: true,
-    closedAt: row.date,
-  };
+  return alignWeeklyCyclePercents(
+    {
+      total: row.total ?? null,
+      auto: row.auto ?? null,
+      api: row.api ?? null,
+      approximate: true,
+      closedAt: row.date,
+    },
+    windowLooksWeekly(window) || isWeeklyUsageWindow(member?.lastSnapshot),
+  );
+}
+
+/** @param {{ startMs: number, endMs: number }} window */
+function windowLooksWeekly(window) {
+  const dur = Number(window?.endMs) - Number(window?.startMs);
+  return Number.isFinite(dur) && dur >= 6 * 86400000 && dur <= 8 * 86400000;
 }
 
 /**

@@ -1755,11 +1755,13 @@ test('用户名与密码校验', async () => {
     disabled: false,
     pending: true,
     guideCompleted: false,
+    guideSeen: ['accounts', 'nope', 'accounts'],
   });
   assert.equal(pub.username, 'u1');
   assert.equal(pub.role, 'user');
   assert.equal(pub.pending, true);
   assert.equal(pub.guideCompleted, false);
+  assert.deepEqual(pub.guideSeen, ['accounts']);
   assert.equal('passwordHash' in pub, false);
 });
 
@@ -1783,9 +1785,16 @@ test('用户完成引导后持久化状态', async () => {
     assert.equal((await getPublicUser('admin'))?.guideCompleted, false);
     await completeGuideFor('admin');
     assert.equal((await getPublicUser('admin'))?.guideCompleted, true);
+    const { markGuideSeenFor } = await import('../src/users.js');
+    await markGuideSeenFor('admin', { feature: 'accounts' });
+    await markGuideSeenFor('admin', { feature: 'logs' });
+    assert.deepEqual((await getPublicUser('admin'))?.guideSeen, ['accounts', 'logs']);
     await sqlite.close();
     await store.initStore();
     assert.equal((await getPublicUser('admin'))?.guideCompleted, true);
+    assert.deepEqual((await getPublicUser('admin'))?.guideSeen, ['accounts', 'logs']);
+    await markGuideSeenFor('admin', { reset: true });
+    assert.deepEqual((await getPublicUser('admin'))?.guideSeen, []);
   } finally {
     const sqlite = await import('../src/store-sqlite.js');
     await sqlite.close().catch(() => {});
@@ -3575,6 +3584,23 @@ test('套餐档位：Pro+/Super 先于 Pro/Premium；Free 可识别', async () =
   assert.equal(formatPlanLabel('unified_ultra'), 'Ultra');
 });
 
+test('额度百分比：缺测保持空；XAI 周池 Grok Build% 跟 Total%', async () => {
+  const { percentsFromSnapshot } = await import('../src/usage-percent-history.js');
+  assert.deepEqual(
+    percentsFromSnapshot({
+      meters: { totalPercentUsed: 12, autoPercentUsed: null, apiPercentUsed: null },
+    }),
+    { total: 12, auto: null, api: null },
+  );
+  assert.deepEqual(
+    percentsFromSnapshot({
+      plan: { isMerged: true, includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY' },
+      meters: { totalPercentUsed: 38.1, autoPercentUsed: null, apiPercentUsed: null },
+    }),
+    { total: 38.1, auto: 38.1, api: null },
+  );
+});
+
 test('各订阅周期用量：收尾%与用完日；跨重置不误判超速', async () => {
   const { buildMemberCycleUsageRows } = await import('../src/billing-cycle.js');
   const { exhaustionFromPercentDays } = await import('../public/shared.js');
@@ -4011,6 +4037,54 @@ test('详情周期：缺 closed 时用真实 prevCycleSummary；不推算上个�
   assert.equal(freshResolved.previous, null);
   assert.equal(freshResolved.cycles.length, 1);
   assert.equal(freshResolved.cycles[0].current, true);
+
+  // 入池前已结束、只有事件没有收尾%：不进各订阅周期表
+  const joinedLate = {
+    id: 'm-late',
+    createdAt: '2026-12-23T03:31:04.828Z',
+    usagePercentHistory: [{ date: '2026-12-23', total: 38.1, auto: 0, api: 0 }],
+    lastSnapshot: {
+      window: {
+        startIso: '2026-12-19T05:21:40.505Z',
+        endIso: '2026-12-26T05:21:40.505Z',
+        source: 'billing',
+      },
+      plan: {
+        planName: 'Premium',
+        membershipType: 'premium',
+        isMerged: true,
+        includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY',
+      },
+      meters: { totalPercentUsed: 38.1, autoPercentUsed: null, apiPercentUsed: null },
+    },
+  };
+  const lateResolved = await resolveDetailBillingCycles(joinedLate, [
+    {
+      startIso: joinedLate.lastSnapshot.window.startIso,
+      endIso: joinedLate.lastSnapshot.window.endIso,
+      status: 'current',
+      cycleKind: 'weekly',
+      planName: 'Premium',
+      totalPct: 38.1,
+      autoPct: 0,
+      apiPct: 0,
+    },
+    {
+      startIso: '2026-12-12T05:21:40.505Z',
+      endIso: '2026-12-19T05:21:40.505Z',
+      status: 'closed',
+      cycleKind: 'weekly',
+      planName: 'Premium',
+      totalPct: null,
+      autoPct: null,
+      apiPct: null,
+      totals: { requests: 3924 },
+    },
+  ]);
+  assert.equal(lateResolved.previous, null);
+  assert.equal(lateResolved.cycles.length, 1);
+  assert.equal(lateResolved.cycles[0].auto, 38.1);
+  assert.equal(lateResolved.cycles[0].api, null);
 
   // 已落库的多期都要返回，不能只留最近一期
   const many = await resolveDetailBillingCycles(
@@ -4598,7 +4672,7 @@ test('switchBlockReason：人数未满仍要有空闲票据，人数满了普通
   );
 });
 
-test('主机上报离开后回收席位：活票回空闲，死票直接删除，探活失败也放掉占用', async () => {
+test('主机上报离开后回收席位：活票回空闲，死票留待补，探活失败也放掉占用', async () => {
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const pathMod = await import('node:path');
@@ -4660,8 +4734,8 @@ test('主机上报离开后回收席位：活票回空闲，死票直接删除�
       return realFetch(url);
     };
     await recycleSeatsForHostname('host-a', { exceptMemberId: 'm-new' });
-    assert.equal(await store.getMemberSession('s-dead'), null);
-    assert.equal(await store.getMemberSession('s-old-dead'), null);
+    assert.equal((await store.getMemberSession('s-dead'))?.status, 'dead');
+    assert.equal((await store.getMemberSession('s-old-dead'))?.status, 'dead');
 
     // 探活网络失败：不能删票，但人已离开，占用必须放掉
     await store.saveMemberSession(seat('s-net', 'm-old'));
@@ -5691,7 +5765,7 @@ test('回收票据：先注销再删席位路，切换中拒绝', async () => {
   }
 });
 
-test('待补票自动清理：仅使用人仍在席位且无可用票时保留，其余删除', async () => {
+test('待补票巡检回收：仅使用人仍在席位且无可用票时保留，切换占用不删票', async () => {
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const pathMod = await import('node:path');
@@ -5777,6 +5851,9 @@ test('待补票自动清理：仅使用人仍在席位且无可用票时保留�
         }
         return new Response(JSON.stringify({ error: 'not_authenticated' }), { status: 401 });
       }
+      if (String(url).includes('/auth/logout')) {
+        return new Response('{}', { status: 200 });
+      }
       return realFetch(url, init);
     };
 
@@ -5785,6 +5862,7 @@ test('待补票自动清理：仅使用人仍在席位且无可用票时保留�
     assert.equal(first.probed, 2);
     assert.equal(first.dead, 2);
     assert.equal(first.deleted, 2);
+    assert.equal(first.recycled.length, 2);
     assert.equal(await store.getMemberSession('s-idle-fail'), null);
     assert.equal(await store.getMemberSession('s-gone-dead'), null);
     assert.equal((await store.getMemberSession('s-stay-fail'))?.status, 'dead');
@@ -5798,8 +5876,13 @@ test('待补票自动清理：仅使用人仍在席位且无可用票时保留�
       occupiedUsername: 'alice',
     });
     await occupySeat('s-stay-new', { hostname: 'Host-Stay', username: 'alice' });
-    assert.equal(await store.getMemberSession('s-stay-fail'), null);
+    assert.equal((await store.getMemberSession('s-stay-fail'))?.status, 'dead');
     assert.equal((await store.getMemberSession('s-stay-new'))?.status, 'occupied');
+
+    const second = await probeMemberSeatTickets('m-clean');
+    assert.equal(second.deleted, 1);
+    assert.equal(second.recycled[0]?.reason, '使用人已领到新票');
+    assert.equal(await store.getMemberSession('s-stay-fail'), null);
   } finally {
     globalThis.fetch = realFetch;
     const sqlite = await import('../src/store-sqlite.js');

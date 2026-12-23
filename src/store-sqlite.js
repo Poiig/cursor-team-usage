@@ -328,7 +328,8 @@ function ensureSchema() {
       must_change_password INTEGER NOT NULL DEFAULT 1,
       disabled INTEGER NOT NULL DEFAULT 0,
       pending INTEGER NOT NULL DEFAULT 0,
-      guide_completed INTEGER NOT NULL DEFAULT 0
+      guide_completed INTEGER NOT NULL DEFAULT 0,
+      guide_seen TEXT NOT NULL DEFAULT ''
     )
   `);
   ensureConsoleUserColumns();
@@ -625,6 +626,7 @@ function migrateConsoleAdminToUsers() {
  *   pending: boolean,
  *   alias: string,
  *   guideCompleted: boolean,
+ *   guideSeen: string[],
  * }} ConsoleUserRow
  */
 
@@ -639,6 +641,9 @@ function ensureConsoleUserColumns() {
   }
   if (!cols.has('guide_completed')) {
     run('ALTER TABLE console_users ADD COLUMN guide_completed INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!cols.has('guide_seen')) {
+    run("ALTER TABLE console_users ADD COLUMN guide_seen TEXT NOT NULL DEFAULT ''");
   }
 }
 
@@ -659,6 +664,10 @@ function rowToConsoleUser(row) {
     pending: Boolean(row.pending),
     alias: String(row.alias || ''),
     guideCompleted: Boolean(row.guide_completed),
+    guideSeen: String(row.guide_seen || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
   };
 }
 
@@ -1594,8 +1603,8 @@ export async function createConsoleUser(user) {
   if (exists) throw new Error('用户名已存在');
   run(
     `INSERT INTO console_users
-      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed)
-     VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed, guide_seen)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
     [
       user.username,
       user.passwordHash,
@@ -1607,6 +1616,7 @@ export async function createConsoleUser(user) {
       user.pending ? 1 : 0,
       String(user.alias || ''),
       user.guideCompleted ? 1 : 0,
+      (user.guideSeen || []).join(','),
     ],
   );
   // 同步写回遗留 console_admin，避免旧工具只读那张表时丢 admin
@@ -1637,8 +1647,8 @@ export async function createConsoleUser(user) {
 export async function saveConsoleUser(user) {
   run(
     `INSERT INTO console_users
-      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed)
-     VALUES (?,?,?,?,?,?,?,?,?,?)
+      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed, guide_seen)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(username) DO UPDATE SET
        password_hash=excluded.password_hash,
        salt=excluded.salt,
@@ -1648,7 +1658,8 @@ export async function saveConsoleUser(user) {
        disabled=excluded.disabled,
        pending=excluded.pending,
        alias=excluded.alias,
-       guide_completed=excluded.guide_completed`,
+       guide_completed=excluded.guide_completed,
+       guide_seen=excluded.guide_seen`,
     [
       user.username,
       user.passwordHash,
@@ -1660,6 +1671,7 @@ export async function saveConsoleUser(user) {
       user.pending ? 1 : 0,
       String(user.alias || ''),
       user.guideCompleted ? 1 : 0,
+      (user.guideSeen || []).join(','),
     ],
   );
   if (user.username === 'admin') {

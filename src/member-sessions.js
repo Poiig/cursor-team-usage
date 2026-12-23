@@ -348,29 +348,21 @@ export async function reserveSeatForSwitch(memberId, who = {}) {
     err.status = 400;
     throw err;
   }
-  let presenceMap = null;
   let lastReason = '没有可用的未过期票据';
   for (const seat of candidates) {
     const verified = await verifySessionTicket(seat.cookieValue, { refreshToken: seat.refreshToken });
     if (!verified.ok) {
       lastReason = verified.reason || lastReason;
-      const seatHost = String(seat.occupiedHostname || '').trim().toLowerCase();
-      if (seat.status === 'occupied' && seatHost) {
-        presenceMap ??= await loadAccountPresenceMap();
-      }
-      if (seat.status === 'occupied' && seatHost && presenceMap?.[seatHost]?.memberId === memberId) {
-        await saveMemberSession({
-          ...seat,
-          status: 'dead',
-          lastError: lastReason,
-          cookieValue: verified.cookieValue || seat.cookieValue,
-          refreshToken: verified.refreshToken ?? seat.refreshToken,
-          tokenExpiresAt: verified.expiresAt || seat.tokenExpiresAt,
-          updatedAt: new Date().toISOString(),
-        });
-      } else {
-        await deleteMemberSession(seat.id);
-      }
+      // 切换只标待补，删票留给巡检，避免换号当下把票从号池抹掉且没有回收记录
+      await saveMemberSession({
+        ...seat,
+        status: 'dead',
+        lastError: lastReason,
+        cookieValue: verified.cookieValue || seat.cookieValue,
+        refreshToken: verified.refreshToken ?? seat.refreshToken,
+        tokenExpiresAt: verified.expiresAt || seat.tokenExpiresAt,
+        updatedAt: new Date().toISOString(),
+      });
       continue;
     }
     const reservedUntil = new Date(Date.now() + RESERVE_TTL_MS).toISOString();
@@ -395,37 +387,21 @@ export async function reserveSeatForSwitch(memberId, who = {}) {
 }
 
 /**
- * 切换领取完成后绑定主机占用；若该主机在同账号上留有旧待补票，一并清掉。
+ * 切换领取完成后绑定主机占用。同主机留下的待补票不在这里删，等巡检回收并写日志。
  * @param {string} sessionId
  * @param {{ hostname?: string | null, username?: string | null }} who
  */
 export async function occupySeat(sessionId, who = {}) {
   const seat = await getMemberSession(sessionId);
   if (!seat) throw new Error('切换路不存在');
-  const occupiedHostname = who.hostname ? String(who.hostname).trim() : seat.occupiedHostname;
-  const saved = await saveMemberSession({
+  return saveMemberSession({
     ...seat,
     status: 'occupied',
     reservedUntil: null,
-    occupiedHostname,
+    occupiedHostname: who.hostname ? String(who.hostname).trim() : seat.occupiedHostname,
     occupiedUsername: who.username ? String(who.username).trim() : seat.occupiedUsername,
     updatedAt: new Date().toISOString(),
   });
-  const host = String(occupiedHostname || '').trim().toLowerCase();
-  if (host) {
-    const siblings = await listMemberSessions(seat.memberId);
-    for (const row of siblings) {
-      if (
-        row.id !== seat.id &&
-        row.role === 'seat' &&
-        row.status === 'dead' &&
-        String(row.occupiedHostname || '').trim().toLowerCase() === host
-      ) {
-        await deleteMemberSession(row.id);
-      }
-    }
-  }
-  return saved;
 }
 
 /**
@@ -449,7 +425,7 @@ export async function releaseSeatReservation(sessionId, ticketId = null) {
 }
 
 /**
- * 回收某主机离开后留下的切换路：活票放回空闲，失效票因使用人已离开直接删除。
+ * 回收某主机离开后留下的切换路：活票放回空闲，失效票留作待补，等巡检回收。
  * @param {string} hostname
  * @param {{ exceptMemberId?: string | null }} [opts]
  */
@@ -460,7 +436,7 @@ export async function recycleSeatsForHostname(hostname, opts = {}) {
   const hits = rows.filter(
     (r) =>
       r.role === 'seat' &&
-      (r.status === 'occupied' || r.status === 'reserved' || r.status === 'dead') &&
+      (r.status === 'occupied' || r.status === 'reserved') &&
       String(r.occupiedHostname || '').toLowerCase() === host &&
       r.memberId !== opts.exceptMemberId,
   );
@@ -472,7 +448,7 @@ export async function recycleSeatsForHostname(hostname, opts = {}) {
 }
 
 /**
- * 管理员移出某账号使用人时回收其席位票；失效票随使用人离席一并删除。
+ * 管理员移出某账号使用人时回收其席位票；已是待补的留给巡检，不在这里删。
  * @param {string} memberId
  * @param {string} hostname
  */
@@ -482,7 +458,7 @@ export async function recycleSeatForMemberHost(memberId, hostname) {
   const hits = rows.filter(
     (r) =>
       r.role === 'seat' &&
-      (r.status === 'occupied' || r.status === 'reserved' || r.status === 'dead') &&
+      (r.status === 'occupied' || r.status === 'reserved') &&
       String(r.occupiedHostname || '').toLowerCase() === host,
   );
   let last = null;
@@ -493,15 +469,10 @@ export async function recycleSeatForMemberHost(memberId, hostname) {
 }
 
 /**
- * 主机已离开原账号：已失效的票没有保留意义直接删；仍可用的票临期先续签，再清空占用回空闲，
- * 保证下一个人领到的是能用的票。
+ * 主机已离开原账号：失效票标待补并留下占用，方便巡检写清是谁的票；仍可用的票临期先续签，再清空占用回空闲。
  * @param {MemberSession} seat
  */
 async function recycleSeat(seat) {
-  if (seat.status === 'dead') {
-    await deleteMemberSession(seat.id);
-    return { ...seat, status: 'deleted' };
-  }
   let cookieValue = seat.cookieValue;
   let refreshToken = seat.refreshToken;
   try {
@@ -533,8 +504,17 @@ async function recycleSeat(seat) {
     });
   }
   if (!verified.ok) {
-    await deleteMemberSession(seat.id);
-    return { ...seat, status: 'deleted' };
+    return saveMemberSession({
+      ...seat,
+      cookieValue: verified.cookieValue || seat.cookieValue,
+      refreshToken: verified.refreshToken ?? seat.refreshToken,
+      tokenExpiresAt: verified.expiresAt || seat.tokenExpiresAt,
+      status: 'dead',
+      lastError: verified.reason || '票据已失效',
+      reservedUntil: null,
+      ticketId: null,
+      updatedAt: new Date().toISOString(),
+    });
   }
   return saveMemberSession({
     ...seat,
@@ -587,17 +567,55 @@ export function seatsNeedingProbe(rows) {
 }
 
 /**
- * 按账号探活席位票并清理无意义的待补票。JWT 过期会先尝试续签；网络失败不标死。
- * 仅当使用人仍在该账号席位上且手里没有其它可用票时才保留待补，否则直接删除。
+ * 待补票已无保留价值时的回收原因；使用人仍在且手里没有别的可用票则留下。
+ * @param {MemberSession} row
+ * @param {string} memberId
+ * @param {Record<string, { memberId?: string }>} presenceMap
+ * @param {Set<string>} liveSeatHosts
+ */
+function deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts) {
+  const host = String(row.occupiedHostname || '').trim().toLowerCase();
+  if (!host) return '无占用主机';
+  if (presenceMap?.[host]?.memberId !== memberId) return '使用人已离开';
+  if (liveSeatHosts.has(host)) return '使用人已领到新票';
+  return null;
+}
+
+/**
+ * 巡检回收一张待补票：尽量向 Cursor 注销，再从号池删掉。注销失败也删，票已经不能再用。
+ * @param {MemberSession} seat
+ * @param {string} reason
+ */
+async function recycleDeadSeat(seat, reason) {
+  let logoutError = null;
+  try {
+    await logoutCursorSession(seat.cookieValue, { refreshToken: seat.refreshToken });
+  } catch (e) {
+    logoutError = e?.message || String(e);
+  }
+  await deleteMemberSession(seat.id);
+  return {
+    tokenKey: sessionDisplayKey(seat.cookieValue),
+    hostname: seat.occupiedHostname || null,
+    username: seat.occupiedUsername || null,
+    reason,
+    logoutError,
+  };
+}
+
+/**
+ * 按账号探活席位票，并回收已无保留价值的待补票。JWT 过期会先尝试续签；网络失败不标死。
+ * 仅当使用人仍在该账号席位上且手里没有其它可用票时才保留待补。
  * @param {string} memberId
  */
 export async function probeMemberSeatTickets(memberId) {
-  if (!memberId) return { probed: 0, dead: 0, deleted: 0 };
+  if (!memberId) return { probed: 0, dead: 0, deleted: 0, recycled: [] };
   const allRows = await listMemberSessions(memberId);
   const presenceMap = await loadAccountPresenceMap();
   let probed = 0;
   let dead = 0;
   let deleted = 0;
+  const recycled = [];
   for (let i = 0; i < allRows.length; i += 1) {
     const row = allRows[i];
     if (row.role !== 'seat' || row.status === 'dead') continue;
@@ -645,17 +663,16 @@ export async function probeMemberSeatTickets(memberId) {
   );
   for (const row of allRows) {
     if (row.role !== 'seat' || row.status !== 'dead') continue;
-    const host = String(row.occupiedHostname || '').trim().toLowerCase();
-    const keep = Boolean(host) && presenceMap?.[host]?.memberId === memberId && !liveSeatHosts.has(host);
-    if (!keep) {
-      await deleteMemberSession(row.id);
+    const reason = deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts);
+    if (reason) {
+      recycled.push(await recycleDeadSeat(row, reason));
       deleted += 1;
     } else if (row._newlyDead) {
       const { _newlyDead, ...next } = row;
       await saveMemberSession(next);
     }
   }
-  return { probed, dead, deleted };
+  return { probed, dead, deleted, recycled };
 }
 
 export function sessionLineageOf(cookieValue) {

@@ -749,7 +749,7 @@ export async function finishAccountSwitch(input) {
           操作者: log.operatorUsername,
           主机名: hostname,
           放回空闲: recycled.filter((r) => r.status === 'idle').length,
-          失效删除: recycled.filter((r) => r.status === 'deleted').length,
+          标为待补: recycled.filter((r) => r.status === 'dead').length,
         });
       }
     }

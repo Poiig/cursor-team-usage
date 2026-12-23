@@ -33,6 +33,7 @@ import {
   switchStatusLabel,
   TOKEN_EXPIRY_WARN_DAYS,
 } from './shared.js';
+import { maybeStartFeatureTour } from './guide.js';
 
 const params = new URLSearchParams(location.search);
 const memberId = params.get('id');
@@ -40,6 +41,8 @@ const settings = loadSettings();
 const toast = createToast(document.getElementById('toast'));
 /** 删除使用记录仅管理员可见，接口同样校验。 */
 let viewerIsAdmin = false;
+/** @type {{ guideCompleted?: boolean, guideSeen?: string[], role?: string } | null} */
+let viewer = null;
 
 const els = {
   title: document.getElementById('detailTitle'),
@@ -468,6 +471,7 @@ function buildCycleUsageRowsClient(m) {
   const dur = endMs - startMs;
   if (Number.isFinite(dur) && dur >= 6 * 86400000 && dur <= 8 * 86400000) cycleKind = 'weekly';
   else if (Number.isFinite(startMs)) cycleKind = 'monthly';
+  const weekly = cycleKind === 'weekly' || snap?.plan?.isMerged === true;
   return [
     {
       startIso: win.startIso,
@@ -477,8 +481,8 @@ function buildCycleUsageRowsClient(m) {
       planName: snap?.plan?.planName || m?.planName || null,
       membershipType: snap?.plan?.membershipType || m?.membershipType || null,
       total: total == null ? null : Number(total),
-      auto: meters.autoPercentUsed ?? null,
-      api: meters.apiPercentUsed ?? null,
+      auto: weekly ? (total == null ? null : Number(total)) : (meters.autoPercentUsed ?? null),
+      api: weekly ? null : (meters.apiPercentUsed ?? null),
       exhaustedDate: ex.exhaustedDate,
       daysToExhaust: ex.daysToExhaust,
       peakTotal: ex.peakTotal,
@@ -682,9 +686,47 @@ function renderUsageRecords(m) {
   }
 }
 
+/** 用量页展示指定使用人；当前席位上的人标绿色。 */
+function renderAssignees(row) {
+  const panel = document.getElementById('assigneePanel');
+  const list = document.getElementById('assigneeList');
+  if (!panel || !list) return;
+  const users = Array.isArray(row?.assignedUsers) ? row.assignedUsers : [];
+  if (!users.length) {
+    panel.classList.add('hidden');
+    list.innerHTML = '';
+    return;
+  }
+  const active = new Set(
+    (row.activeUsers || [])
+      .map((user) => String(user?.username || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const labels = Array.isArray(row.assignedUserLabels) ? row.assignedUserLabels : users;
+  const inUseCount = users.filter((username) => active.has(String(username || '').trim().toLowerCase())).length;
+  const summary = document.getElementById('assigneeSummary');
+  if (summary) summary.textContent = `${inUseCount} 人在用 · 共 ${users.length} 人`;
+  panel.classList.remove('hidden');
+  list.innerHTML = users
+    .map((username, index) => {
+      const inUse = active.has(String(username || '').trim().toLowerCase());
+      const name = String(labels[index] || username);
+      const initial = Array.from(name.trim())[0] || '?';
+      const href = username ? `/user.html?u=${encodeURIComponent(username)}` : '';
+      const body = `<span class="assignee-avatar">${escapeHtml(initial)}</span><span class="assignee-name">${escapeHtml(name)}</span><span class="assignee-state">${
+        inUse ? '在用' : '未使用'
+      }</span>`;
+      return href
+        ? `<a class="assignee-person${inUse ? ' assignee-person--in' : ''}" href="${href}" title="${inUse ? '正在使用' : '未在使用'}">${body}</a>`
+        : `<span class="assignee-person${inUse ? ' assignee-person--in' : ''}">${body}</span>`;
+    })
+    .join('');
+}
+
 function renderMember() {
   if (!member) return;
   renderUsageRecords(member);
+  renderAssignees(member);
   const idn = accountIdentity(member, settings.privacyMode);
   const snap = member.lastSnapshot;
   els.title.textContent = idn.title;
@@ -797,6 +839,20 @@ function showDetailTab(tab) {
   document.querySelectorAll('[data-detail-tab]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.detailTab === tab);
   });
+  maybeStartDetailTour(records ? 'records' : 'detail');
+}
+
+function maybeStartDetailTour(feature) {
+  if (!viewer?.guideCompleted) return;
+  void maybeStartFeatureTour({
+    feature,
+    seen: viewer.guideSeen,
+    isAdmin: viewerIsAdmin,
+    onSeen: (id) => {
+      if (!viewer.guideSeen) viewer.guideSeen = [];
+      if (!viewer.guideSeen.includes(id)) viewer.guideSeen.push(id);
+    },
+  });
 }
 
 document.querySelectorAll('[data-detail-tab]').forEach((btn) => {
@@ -806,7 +862,10 @@ document.querySelectorAll('[data-detail-tab]').forEach((btn) => {
     history.replaceState(null, '', tab === 'records' ? '#records' : location.pathname + location.search);
   });
 });
-if (location.hash === '#records') showDetailTab('records');
+if (location.hash === '#records') {
+  showDetailTab('records');
+  document.getElementById('tabRecords')?.scrollIntoView({ block: 'start' });
+}
 
 els.deviceBody?.addEventListener('click', async (event) => {
   const btn = event.target.closest('button[data-action="delete-device"]');
@@ -927,10 +986,13 @@ if (!memberId) {
   setupEventsInfiniteScroll();
   void api('/api/auth/me')
     .then((me) => {
-      if (me?.role !== 'admin') return;
-      els.btnRefresh?.classList.remove('hidden');
-      viewerIsAdmin = true;
-      if (member) renderUsageRecords(member);
+      viewer = me || null;
+      if (me?.role === 'admin') {
+        els.btnRefresh?.classList.remove('hidden');
+        viewerIsAdmin = true;
+        if (member) renderUsageRecords(member);
+      }
+      maybeStartDetailTour(location.hash === '#records' ? 'records' : 'detail');
     })
     .catch(() => {});
   loadMember()
@@ -944,6 +1006,7 @@ if (!memberId) {
       }
       void applyCycleRangeView();
       await loadEvents({ reset: true });
+      maybeStartDetailTour(location.hash === '#records' ? 'records' : 'detail');
       const syncedMs = Date.parse(eventsSyncedAt || '');
       // 本地已有近 30 分钟内的落库结果时不再打 Cursor，打开详情先出表。
       if (!Number.isFinite(syncedMs) || Date.now() - syncedMs >= 30 * 60 * 1000) {

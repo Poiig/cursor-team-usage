@@ -24,8 +24,42 @@ import {
  *   pending: boolean,
  *   alias: string,
  *   guideCompleted: boolean,
+ *   guideSeen: string[],
  * }} ConsoleUser
  */
+
+/** 功能页首次引导的合法 id，避免前端把任意字符串写进用户记录。 */
+export const GUIDE_FEATURES = [
+  'accounts',
+  'calendar',
+  'logs',
+  'reports',
+  'users',
+  'help',
+  'settings',
+  'detail',
+  'records',
+  'person',
+];
+
+const GUIDE_FEATURE_SET = new Set(GUIDE_FEATURES);
+
+/**
+ * 把存储里的已看列表收成去重后的功能 id。
+ * @param {unknown} raw
+ * @returns {string[]}
+ */
+export function normalizeGuideSeen(raw) {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(',');
+  /** @type {string[]} */
+  const out = [];
+  for (const item of list) {
+    const id = String(item || '').trim();
+    if (!GUIDE_FEATURE_SET.has(id) || out.includes(id)) continue;
+    out.push(id);
+  }
+  return out;
+}
 
 const ADMIN_NAME = 'admin';
 const USERNAME_RE = /^[a-zA-Z0-9_\u4e00-\u9fff.-]{1,32}$/;
@@ -44,6 +78,7 @@ export function toPublicUser(user) {
     pending: Boolean(user.pending),
     alias: String(user.alias || '').trim(),
     guideCompleted: Boolean(user.guideCompleted),
+    guideSeen: normalizeGuideSeen(user.guideSeen),
   };
 }
 
@@ -90,6 +125,7 @@ function createDefaultAdmin() {
     pending: false,
     alias: '',
     guideCompleted: false,
+    guideSeen: [],
   };
 }
 
@@ -191,6 +227,7 @@ export async function registerUser(input) {
     pending: true,
     alias: '',
     guideCompleted: false,
+    guideSeen: [],
   };
   await createConsoleUser(user);
   return toPublicUser(user);
@@ -250,6 +287,7 @@ export async function createUser(input) {
     pending: false,
     alias: '',
     guideCompleted: false,
+    guideSeen: [],
   };
   await createConsoleUser(user);
   return toPublicUser(user);
@@ -289,6 +327,28 @@ export async function completeGuideFor(username) {
   const user = await getConsoleUser(name);
   if (!user) throw new Error('用户不存在');
   user.guideCompleted = true;
+  await saveConsoleUser(user);
+  return toPublicUser(user);
+}
+
+/**
+ * 记下某人已经看过某个功能的首次引导；reset 清空以便「重新打开引导」能再走一遍。
+ * @param {string} username
+ * @param {{ feature?: string, reset?: boolean }} input
+ */
+export async function markGuideSeenFor(username, input = {}) {
+  const name = normalizeUsername(username);
+  const user = await getConsoleUser(name);
+  if (!user) throw new Error('用户不存在');
+  if (input.reset) {
+    user.guideSeen = [];
+  } else {
+    const feature = String(input.feature || '').trim();
+    if (!GUIDE_FEATURE_SET.has(feature)) throw new Error('未知的引导功能');
+    const seen = normalizeGuideSeen(user.guideSeen);
+    if (!seen.includes(feature)) seen.push(feature);
+    user.guideSeen = seen;
+  }
   await saveConsoleUser(user);
   return toPublicUser(user);
 }

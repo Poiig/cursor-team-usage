@@ -4,6 +4,7 @@
  */
 
 import { api, createToast, escapeHtml, formatDateTime, formatOperatorLabel } from './shared.js';
+import { maybeStartFeatureTour } from './guide.js';
 
 const params = new URLSearchParams(location.search);
 const username = String(params.get('u') || params.get('username') || '').trim();
@@ -20,7 +21,7 @@ const els = {
   reportBody: document.getElementById('personReportBody'),
 };
 
-/** @type {{ username: string, role: string } | null} */
+/** @type {{ username: string, role: string, guideCompleted?: boolean, guideSeen?: string[] } | null} */
 let me = null;
 /** @type {any} */
 let personData = null;
@@ -103,7 +104,12 @@ async function load() {
     api('/api/auth/me'),
     api(`/api/people/${encodeURIComponent(username)}`),
   ]);
-  me = { username: meRes.username || '—', role: meRes.role || 'user' };
+  me = {
+    username: meRes.username || '—',
+    role: meRes.role || 'user',
+    guideCompleted: Boolean(meRes.guideCompleted),
+    guideSeen: Array.isArray(meRes.guideSeen) ? meRes.guideSeen : [],
+  };
   personData = data;
 
   const user = data.user;
@@ -205,6 +211,18 @@ async function load() {
         })
         .join('')
     : emptyRow(5, '暂无上报记录');
+
+  if (me?.guideCompleted) {
+    void maybeStartFeatureTour({
+      feature: 'person',
+      seen: me.guideSeen,
+      isAdmin: isAdmin(),
+      onSeen: (feature) => {
+        if (!me.guideSeen) me.guideSeen = [];
+        if (!me.guideSeen.includes(feature)) me.guideSeen.push(feature);
+      },
+    });
+  }
 }
 
 document.getElementById('personRoot')?.addEventListener('click', async (event) => {

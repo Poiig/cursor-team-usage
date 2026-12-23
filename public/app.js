@@ -49,6 +49,7 @@ import {
   renderMarkdown,
   userRulesMarkdown,
 } from './shared.js';
+import { featureTourOpen, maybeStartFeatureTour, resetFeatureTours } from './guide.js';
 
 const els = {
   summary: document.getElementById('summary'),
@@ -228,7 +229,7 @@ let currentCursorBridgeInfo = null;
 let pluginGatePollTimer = null;
 /** 自动更新已失败并提示过手动安装，避免轮询把提示冲掉。 */
 let pluginGateManualPrompted = false;
-/** @type {{ username: string, role: string, guideCompleted: boolean } | null} */
+/** @type {{ username: string, role: string, guideCompleted: boolean, guideSeen: string[] } | null} */
 let currentUser = null;
 /** @type {object[]} */
 let switchLogsCache = [];
@@ -640,9 +641,9 @@ function metaChips(member) {
       : '';
   const computerChip =
     member.computers24h != null
-      ? `<span class="chip ${computerCls}" title="${escapeHtml(
-          `近 24 小时使用设备（含 Grok Bot）${maxComputers24h ? `，上限 ${maxComputers24h} 台` : ''}${computerHosts}`,
-        )}">24h设备 ${maxComputers24h ? `${computers24h}/${maxComputers24h}` : computers24h}</span>`
+      ? `<button type="button" class="chip ${computerCls}" data-action="devices" title="${escapeHtml(
+          `查看近 24 小时使用设备（含 Grok Bot）${maxComputers24h ? `，上限 ${maxComputers24h} 台` : ''}${computerHosts}`,
+        )}">24h设备 ${maxComputers24h ? `${computers24h}/${maxComputers24h}` : computers24h}</button>`
       : '';
   const syncedAgo = formatAgo(member.lastSyncedAt);
   const syncedChip =
@@ -652,12 +653,7 @@ function metaChips(member) {
   const addedByChip = member.addedByLabel
     ? `<span class="chip neutral" title="录入这个账号的人">录入人 ${escapeHtml(member.addedByLabel)}</span>`
     : '';
-  const assigneeChip = member.assignedUsers?.length
-    ? `<span class="chip neutral" title="指定使用人免审批，其他人不能使用（管理员除外）">指定 ${escapeHtml(
-        (member.assignedUserLabels || member.assignedUsers).join('、'),
-      )}</span>`
-    : '';
-  return `${remainChip}${resetChip}${tokenChip}${slotChip}${computerChip}${addedByChip}${assigneeChip}${skipExpiringChip}${syncedChip}`;
+  return `${remainChip}${resetChip}${tokenChip}${slotChip}${computerChip}${addedByChip}${skipExpiringChip}${syncedChip}`;
 }
 
 function slotStatusLabel(status) {
@@ -1534,6 +1530,34 @@ function applyRoute() {
     sessionStorage.setItem(ACCOUNTS_HASH_KEY, location.hash);
     renderList();
   }
+  maybeStartCurrentFeatureTour();
+}
+
+/** 装插件引导、改密和门禁没结束前不抢功能页引导。 */
+function featureTourBlocked() {
+  return (
+    !currentUser ||
+    !currentUser.guideCompleted ||
+    forcePasswordRequired ||
+    pluginGateRequired ||
+    Boolean(els.onboardingDialog?.open) ||
+    Boolean(els.forcePasswordDialog?.open) ||
+    Boolean(els.forcePluginGateDialog?.open) ||
+    featureTourOpen()
+  );
+}
+
+function maybeStartCurrentFeatureTour() {
+  if (featureTourBlocked()) return;
+  const { view } = parseRoute();
+  void maybeStartFeatureTour({
+    feature: view,
+    seen: currentUser.guideSeen,
+    isAdmin: isAdmin(),
+    onSeen: (feature) => {
+      if (currentUser && !currentUser.guideSeen.includes(feature)) currentUser.guideSeen.push(feature);
+    },
+  });
 }
 
 window.addEventListener('hashchange', applyRoute);
@@ -1791,6 +1815,7 @@ async function finishOnboarding() {
       currentUser.guideCompleted = Boolean(data.user?.guideCompleted);
     }
     els.onboardingDialog?.close();
+    maybeStartCurrentFeatureTour();
   } catch (e) {
     toast(e.message || String(e));
   }
@@ -1896,6 +1921,7 @@ function startPluginGatePoll() {
         if (!blocked) {
           toast('插件已就绪，上报正常');
           maybeStartOnboarding();
+          maybeStartCurrentFeatureTour();
           return;
         }
         if (
@@ -2109,6 +2135,7 @@ async function ensurePasswordPolicy() {
       username: me.username || '—',
       role: me.role || 'user',
       guideCompleted: Boolean(me.guideCompleted),
+      guideSeen: Array.isArray(me.guideSeen) ? me.guideSeen : [],
     };
     const days = Number(me.expiringWithinDays);
     if (Number.isFinite(days) && days >= 0) EXPIRING_WITHIN_DAYS = Math.floor(days);
@@ -3835,7 +3862,15 @@ els.btnHelp.addEventListener('click', () => navigate('help'));
 els.btnCalPrev?.addEventListener('click', () => shiftCalendarMonth(-1));
 els.btnCalNext?.addEventListener('click', () => shiftCalendarMonth(1));
 els.btnCalToday?.addEventListener('click', () => shiftCalendarMonth(0));
-els.btnRestartGuide?.addEventListener('click', () => openOnboarding());
+els.btnRestartGuide?.addEventListener('click', async () => {
+  try {
+    await resetFeatureTours();
+    if (currentUser) currentUser.guideSeen = [];
+  } catch (e) {
+    toast(e.message || String(e));
+  }
+  openOnboarding();
+});
 els.btnAdd?.addEventListener('click', () => openMemberDialog());
 els.btnEmptyAdd?.addEventListener('click', () => openMemberDialog());
 els.btnRefreshLogs?.addEventListener('click', () => loadLogs());
@@ -4160,7 +4195,10 @@ els.btnForceChangePassword?.addEventListener('click', async () => {
     toast('密码已更新，可继续使用');
     await load();
     const stillBlocked = await refreshPluginGateFromMe().catch(() => false);
-    if (!stillBlocked) maybeStartOnboarding();
+    if (!stillBlocked) {
+      maybeStartOnboarding();
+      maybeStartCurrentFeatureTour();
+    }
   } catch (e) {
     if (els.forcePasswordError) {
       els.forcePasswordError.textContent = e.message || String(e);
@@ -4371,6 +4409,12 @@ els.list.addEventListener('click', async (event) => {
       return;
     }
 
+    // 点 24h 设备进详情的使用记录，避免整卡跳转停在用量页。
+    if (action === 'devices') {
+      location.href = `/detail.html?id=${encodeURIComponent(id)}#records`;
+      return;
+    }
+
     if (action === 'add-seat') {
       if (!member) return;
       openSlotDialog(member);
@@ -4485,6 +4529,16 @@ async function openSettingsDialog() {
   }
   if (els.settingsEnvText) els.settingsEnvText.value = '正在加载…';
   els.settingsDialog.showModal();
+  void maybeStartFeatureTour({
+    feature: 'settings',
+    seen: currentUser?.guideSeen,
+    blocked: !currentUser?.guideCompleted,
+    isAdmin: true,
+    inlineRoot: els.settingsDialog,
+    onSeen: (feature) => {
+      if (currentUser && !currentUser.guideSeen.includes(feature)) currentUser.guideSeen.push(feature);
+    },
+  });
   try {
     const data = await api('/api/config');
     if (els.settingsEnvText) els.settingsEnvText.value = data.text || '';
@@ -4552,6 +4606,7 @@ ensurePasswordPolicy()
     if (forcePasswordRequired) return;
     await load();
     maybeStartOnboarding();
+    maybeStartCurrentFeatureTour();
     // 看板没有定时整页刷新；审批要让录入人和申请人都尽快看到对方的动作
     setInterval(() => {
       if (!document.hidden) void reloadApprovals();
