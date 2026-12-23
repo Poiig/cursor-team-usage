@@ -5842,6 +5842,15 @@ test('待补票巡检回收：仅使用人仍在席位且无可用票时保留�
       occupiedHostname: 'Host-Stay',
       occupiedUsername: 'alice',
     });
+    // 网页切换可能只有使用人、还没绑主机；长票换短票后探活失败也不能删
+    await store.saveMemberSession({
+      ...base,
+      id: 's-user-only',
+      cookieValue: deadCookie,
+      status: 'reserved',
+      occupiedHostname: null,
+      occupiedUsername: 'alice',
+    });
 
     globalThis.fetch = async (url, init) => {
       if (String(url).includes('/api/auth/me')) {
@@ -5859,13 +5868,15 @@ test('待补票巡检回收：仅使用人仍在席位且无可用票时保留�
 
     const { probeMemberSeatTickets, occupySeat } = await import('../src/member-sessions.js');
     const first = await probeMemberSeatTickets('m-clean');
-    assert.equal(first.probed, 2);
-    assert.equal(first.dead, 2);
+    assert.equal(first.probed, 3);
+    assert.equal(first.dead, 3);
     assert.equal(first.deleted, 2);
     assert.equal(first.recycled.length, 2);
     assert.equal(await store.getMemberSession('s-idle-fail'), null);
     assert.equal(await store.getMemberSession('s-gone-dead'), null);
     assert.equal((await store.getMemberSession('s-stay-fail'))?.status, 'dead');
+    assert.equal((await store.getMemberSession('s-user-only'))?.status, 'dead');
+    assert.equal((await store.getMemberSession('s-user-only'))?.occupiedUsername, 'alice');
 
     await store.saveMemberSession({
       ...base,
@@ -5880,9 +5891,10 @@ test('待补票巡检回收：仅使用人仍在席位且无可用票时保留�
     assert.equal((await store.getMemberSession('s-stay-new'))?.status, 'occupied');
 
     const second = await probeMemberSeatTickets('m-clean');
-    assert.equal(second.deleted, 1);
-    assert.equal(second.recycled[0]?.reason, '使用人已领到新票');
+    assert.equal(second.deleted, 2);
+    assert.equal(second.recycled.every((r) => r.reason === '使用人已领到新票'), true);
     assert.equal(await store.getMemberSession('s-stay-fail'), null);
+    assert.equal(await store.getMemberSession('s-user-only'), null);
   } finally {
     globalThis.fetch = realFetch;
     const sqlite = await import('../src/store-sqlite.js');

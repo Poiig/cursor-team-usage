@@ -567,17 +567,27 @@ export function seatsNeedingProbe(rows) {
 }
 
 /**
- * 待补票已无保留价值时的回收原因；使用人仍在且手里没有别的可用票则留下。
+ * 待补票已无保留价值时的回收原因。
+ * 使用人还挂在这张票上就留下：长票被客户端换成短票后，号池旧票探活会失败，但人还在用。
  * @param {MemberSession} row
  * @param {string} memberId
- * @param {Record<string, { memberId?: string }>} presenceMap
+ * @param {Record<string, { memberId?: string, username?: string | null }>} presenceMap
  * @param {Set<string>} liveSeatHosts
+ * @param {Set<string>} liveSeatUsers
  */
-function deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts) {
+function deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts, liveSeatUsers) {
   const host = String(row.occupiedHostname || '').trim().toLowerCase();
-  if (!host) return '无占用主机';
-  if (presenceMap?.[host]?.memberId !== memberId) return '使用人已离开';
-  if (liveSeatHosts.has(host)) return '使用人已领到新票';
+  const user = String(row.occupiedUsername || '').trim().toLowerCase();
+  if (!host && !user) return '无占用主机';
+  const hostHere = Boolean(host) && presenceMap?.[host]?.memberId === memberId;
+  const userHere =
+    Boolean(user) &&
+    Object.values(presenceMap || {}).some(
+      (p) => p?.memberId === memberId && String(p.username || '').trim().toLowerCase() === user,
+    );
+  // 主机名对不上时，仍按使用人是否还在本账号判断，避免短票切换后误回收
+  if (!hostHere && !userHere) return '使用人已离开';
+  if ((host && liveSeatHosts.has(host)) || (user && liveSeatUsers.has(user))) return '使用人已领到新票';
   return null;
 }
 
@@ -605,7 +615,7 @@ async function recycleDeadSeat(seat, reason) {
 
 /**
  * 按账号探活席位票，并回收已无保留价值的待补票。JWT 过期会先尝试续签；网络失败不标死。
- * 仅当使用人仍在该账号席位上且手里没有其它可用票时才保留待补。
+ * 使用人仍挂在这张票上时保留待补，即使探活失败也只是长票换成了短票。
  * @param {string} memberId
  */
 export async function probeMemberSeatTickets(memberId) {
@@ -656,14 +666,22 @@ export async function probeMemberSeatTickets(memberId) {
       });
     }
   }
+  const liveSeats = allRows.filter(
+    (r) => r.role === 'seat' && (r.status === 'occupied' || r.status === 'reserved'),
+  );
   const liveSeatHosts = new Set(
-    allRows
-      .filter((r) => r.role === 'seat' && (r.status === 'occupied' || r.status === 'reserved') && r.occupiedHostname)
+    liveSeats
+      .filter((r) => r.occupiedHostname)
       .map((r) => String(r.occupiedHostname).trim().toLowerCase()),
+  );
+  const liveSeatUsers = new Set(
+    liveSeats
+      .filter((r) => r.occupiedUsername)
+      .map((r) => String(r.occupiedUsername).trim().toLowerCase()),
   );
   for (const row of allRows) {
     if (row.role !== 'seat' || row.status !== 'dead') continue;
-    const reason = deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts);
+    const reason = deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts, liveSeatUsers);
     if (reason) {
       recycled.push(await recycleDeadSeat(row, reason));
       deleted += 1;
