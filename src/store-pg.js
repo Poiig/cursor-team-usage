@@ -49,6 +49,7 @@ let pool = null;
  *   hostname?: string | null,
  *   source?: 'manual' | 'report',
  *   skipExpiring?: boolean,
+ *   archived?: boolean,
  *   tokenExpiresAt?: string | null,
  *   planName?: string | null,
  *   membershipType?: string | null,
@@ -99,6 +100,7 @@ function rowToMember(row) {
     assignedUsers: parseAssignedUsers(row.assigned_users),
     source: normalizeMemberSource(row.source),
     skipExpiring: Boolean(row.skip_expiring),
+    archived: Boolean(row.archived),
     tokenExpiresAt: row.token_expires_at
       ? new Date(row.token_expires_at).toISOString()
       : tokenExpiresAtIso(row.cookie_value),
@@ -137,6 +139,7 @@ export function toPublicMember(m) {
     assignedUsers: m.assignedUsers ?? [],
     source: normalizeMemberSource(m.source),
     skipExpiring: Boolean(m.skipExpiring),
+    archived: Boolean(m.archived),
     tokenHint: maskToken(m.cookieValue),
     tokenExpiresAt: m.tokenExpiresAt ?? tokenExpiresAtIso(m.cookieValue),
     planName: m.planName ?? m.lastSnapshot?.plan?.planName ?? null,
@@ -209,6 +212,7 @@ export async function init() {
       ADD COLUMN IF NOT EXISTS prev_cookie_value TEXT,
       ADD COLUMN IF NOT EXISTS prev_email TEXT,
       ADD COLUMN IF NOT EXISTS skip_expiring BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE,
       ADD COLUMN IF NOT EXISTS refresh_token TEXT,
       ADD COLUMN IF NOT EXISTS prev_refresh_token TEXT,
       ADD COLUMN IF NOT EXISTS added_by TEXT,
@@ -617,8 +621,21 @@ export async function addMember(input) {
   const session = sessionFromCookie(input.sessionToken);
   if (!session) throw new Error('会话 Token 无效，请粘贴 WorkosCursorSessionToken');
 
-  const exists = await db().query('SELECT 1 FROM members WHERE user_id = $1', [session.userId]);
-  if (exists.rowCount) throw new Error(`该账号已在名册中（${session.userId}）`);
+  const exists = await db().query('SELECT id, archived FROM members WHERE user_id = $1', [
+    session.userId,
+  ]);
+  if (exists.rowCount) {
+    // 归档号重新录入视为恢复，避免再占一条重复名册
+    if (exists.rows[0].archived) {
+      await updateMember(String(exists.rows[0].id), {
+        displayName,
+        sessionToken: input.sessionToken,
+        refreshToken: input.refreshToken,
+      });
+      return setMemberArchived(String(exists.rows[0].id), false);
+    }
+    throw new Error(`该账号已在名册中（${session.userId}）`);
+  }
 
   const now = new Date().toISOString();
   const id = randomUUID();
@@ -740,6 +757,59 @@ export async function setMemberAssignedUsers(id, usernames) {
     id,
   ]);
   if (!res.rowCount) throw new Error('成员不存在');
+}
+
+/** @param {string} id @param {boolean} archived */
+export async function setMemberArchived(id, archived) {
+  const res = await db().query(
+    'UPDATE members SET archived = $1, updated_at = $2 WHERE id = $3',
+    [Boolean(archived), new Date().toISOString(), id],
+  );
+  if (!res.rowCount) throw new Error('成员不存在');
+  const next = await getMemberInternal(id);
+  return toPublicMember(/** @type {Member} */ (next));
+}
+
+/**
+ * 只写套餐探测结果，不改用量快照里的额度。
+ * @param {string} id
+ * @param {{ planName?: string | null, membershipType?: string | null, error?: string | null }} result
+ */
+export async function savePlanProbe(id, result) {
+  const member = await getMemberInternal(id);
+  if (!member) return;
+  const now = new Date().toISOString();
+  if (result.error) {
+    await db().query(
+      'UPDATE members SET last_error = $1, last_synced_at = $2, updated_at = $2 WHERE id = $3',
+      [result.error, now, id],
+    );
+  } else {
+    const snapshot = member.lastSnapshot
+      ? {
+          ...member.lastSnapshot,
+          plan: {
+            ...(member.lastSnapshot.plan || {}),
+            planName: result.planName ?? member.lastSnapshot.plan?.planName ?? null,
+            membershipType:
+              result.membershipType ?? member.lastSnapshot.plan?.membershipType ?? null,
+          },
+        }
+      : null;
+    await db().query(
+      `UPDATE members SET plan_name = $1, membership_type = $2, last_snapshot = $3::jsonb,
+        last_error = NULL, last_synced_at = $4, updated_at = $4 WHERE id = $5`,
+      [
+        result.planName ?? member.planName ?? null,
+        result.membershipType ?? member.membershipType ?? null,
+        snapshot ? JSON.stringify(snapshot) : member.lastSnapshot ? JSON.stringify(member.lastSnapshot) : null,
+        now,
+        id,
+      ],
+    );
+  }
+  const next = await getMemberInternal(id);
+  return next ? toPublicMember(next) : undefined;
 }
 
 /** @param {string} id */

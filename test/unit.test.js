@@ -359,6 +359,7 @@ test('switchBlockReason：超速拦切，临期超速仍可切换', async () => 
       null,
     );
     assert.equal(switchBlockReason({ planName: 'Free', lastError: 'x' }, admin), null);
+    assert.match(switchBlockReason({ ...speedingFar, archived: true }, admin), /已归档/);
     assert.match(switchBlockReason({ ...speedingFar, maxUsers: 3, activeUserCount: 3 }, { nowMs }), /人数已满/);
     assert.equal(switchBlockReason(null, admin), '成员不存在');
   } finally {
@@ -399,6 +400,8 @@ test('skipExpiring：白名单不判临期、不用席位第二档、不进推�
     const skipped = { ...base, skipExpiring: true };
     assert.equal(isExpiringMember(skipped, nowMs), false);
     assert.equal(isExpiringSwitchableMember(skipped, nowMs), false);
+    assert.equal(isExpiringMember({ ...base, archived: true }, nowMs), false);
+    assert.equal(isExpiringSwitchableMember({ ...base, archived: true }, nowMs), false);
     assert.equal(maxUsersForMember(skipped), 2);
     assert.match(switchBlockReason(skipped, { nowMs }), /白名单.*禁止切换/);
 
@@ -473,9 +476,12 @@ test('周订临期阈值独立于月订（默认 4 天）', async () => {
   const prevMonthly = process.env.EXPIRING_WITHIN_DAYS;
   const prevWeekly = process.env.EXPIRING_WITHIN_DAYS_WEEKLY;
   const prevX = process.env.X_MAX_USERS;
+  const prevPremium = process.env.X_PREMIUM_MAX_USERS;
   process.env.EXPIRING_WITHIN_DAYS = '7';
   process.env.EXPIRING_WITHIN_DAYS_WEEKLY = '4';
   process.env.X_MAX_USERS = '2,5';
+  // 夹具套餐名是 Premium，本机 .env 的分档席位不能盖掉这条周订断言
+  process.env.X_PREMIUM_MAX_USERS = '2,5';
   try {
     await loadAppConfig();
     assert.equal(getExpiringWithinDays(), 7);
@@ -557,6 +563,8 @@ test('周订临期阈值独立于月订（默认 4 天）', async () => {
     else process.env.EXPIRING_WITHIN_DAYS_WEEKLY = prevWeekly;
     if (prevX === undefined) delete process.env.X_MAX_USERS;
     else process.env.X_MAX_USERS = prevX;
+    if (prevPremium === undefined) delete process.env.X_PREMIUM_MAX_USERS;
+    else process.env.X_PREMIUM_MAX_USERS = prevPremium;
     await loadAppConfig();
   }
 });
@@ -3321,6 +3329,7 @@ test('wecom expiring notify: filter and body', async () => {
       { id: 't2', email: 'li@x.com', tokenExpiresAt: new Date(now - 1000).toISOString() },
       { id: 't3', tokenExpiresAt: new Date(now + 10 * 86400000).toISOString() },
       { id: 't4', skipExpiring: true, tokenExpiresAt: new Date(now).toISOString() },
+      { id: 't7', archived: true, displayName: '已归档', tokenExpiresAt: new Date(now).toISOString() },
       { id: 't5' },
       {
         id: 't6',
@@ -3339,7 +3348,7 @@ test('wecom expiring notify: filter and body', async () => {
   assert.match(tokenBuilt.text, /> li@x\.com · <font color="warning">已过期<\/font>/);
   assert.match(tokenBuilt.text, /> 王五 · <font color="warning">已过期<\/font>/);
   assert.match(tokenBuilt.text, /<font color="comment">当前暂无符合条件的可使用账号。<\/font>/);
-  assert.doesNotMatch(tokenBuilt.text, /t3|t4/);
+  assert.doesNotMatch(tokenBuilt.text, /t3|t4|已归档/);
 
   const delay = msUntilNextLocalTime(9, 30, Date.parse('2026-10-14T08:00:00'));
   assert.ok(delay > 0 && delay < 2 * 3600 * 1000);
@@ -4771,18 +4780,18 @@ test('switchBlockReason：没有空闲可使用票据时管理员也不能切', 
   const { switchBlockReason } = await import('../src/account-switch.js');
   assert.match(
     switchBlockReason({ switchableTotal: 0, switchableIdle: 0 }, { isAdmin: true }),
-    /联系管理员添加后再试/,
+    /添加票据后再使用/,
   );
   assert.match(
     switchBlockReason(
       { switchableTotal: 0, switchableIdle: 0, addedByLabel: '梁萍' },
       { isAdmin: true },
     ),
-    /联系管理员或录入人梁萍添加后再试/,
+    /添加票据后再使用/,
   );
   assert.match(
     switchBlockReason({ switchableTotal: 2, switchableIdle: 0 }, { isAdmin: true }),
-    /没有空闲可使用票据/,
+    /添加票据，或稍后再试/,
   );
   assert.equal(
     switchBlockReason(
@@ -4806,7 +4815,7 @@ test('switchBlockReason：人数未满仍要有空闲票据，人数满了普通
   };
   assert.match(
     switchBlockReason({ ...base, switchableTotal: 2, switchableIdle: 0 }),
-    /没有空闲可使用票据/,
+    /添加票据，或稍后再试/,
   );
   assert.equal(
     switchBlockReason({ ...base, switchableTotal: 2, switchableIdle: 1 }),
@@ -5118,7 +5127,8 @@ test('member_sessions 可写入并按账号列出', async () => {
 
 test('录入人回填：上报号优先最早上报人，手工号优先创建人', async () => {
   const { pickMemberAddedBy } = await import('../src/member-added-by.js');
-  const { accountToastTitle, noSeatTicketReason } = await import('../public/shared.js');
+  const { accountToastTitle, assigneeDeniedReason, busySeatTicketReason, combineUseBlockReasons, noSeatTicketReason } =
+    await import('../public/shared.js');
   assert.equal(
     pickMemberAddedBy({
       source: 'report',
@@ -5147,7 +5157,19 @@ test('录入人回填：上报号优先最早上报人，手工号优先创建�
   );
   assert.equal(
     noSeatTicketReason({ addedByLabel: '梁萍' }),
-    '暂时没有可使用票据，请联系管理员或录入人梁萍添加后再试',
+    '这个账号还没有可使用票据，请先添加票据后再使用',
+  );
+  assert.equal(
+    assigneeDeniedReason({ addedByLabel: '张朝刚' }),
+    '该账号已指定共享使用人，你还不在名单里。请联系录入人 张朝刚 把你加进去后再试',
+  );
+  assert.equal(
+    busySeatTicketReason({ addedByLabel: '张朝刚' }),
+    '可使用票据都在使用中，请联系录入人 张朝刚 添加票据，或稍后再试',
+  );
+  assert.equal(
+    combineUseBlockReasons(busySeatTicketReason({ addedByLabel: '张朝刚' }), assigneeDeniedReason({ addedByLabel: '张朝刚' })),
+    '可使用票据都在使用中，请联系录入人 张朝刚 添加票据，或稍后再试；该账号已指定共享使用人，你还不在名单里。请联系录入人 张朝刚 把你加进去后再试',
   );
 });
 
@@ -6059,6 +6081,239 @@ test('待补票巡检回收：仅使用人仍在席位且无可用票时保留�
   }
 });
 
+test('添加票据：待补且仍有使用人时另开一路，不顶替原票', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-add-seat-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const mkCookie = (jwtSub) =>
+    buildCookieValue(
+      'u-add',
+      'eyJhbGciOiJub25lIn0.' +
+        Buffer.from(JSON.stringify({ sub: `auth0|${jwtSub}`, exp: Math.floor(Date.now() / 1000) + 86400 })).toString(
+          'base64url',
+        ) +
+        '.x',
+    );
+  const memberCookie = mkCookie('u-add');
+  const deadCookie = mkCookie('u-dead-seat');
+  const newCookie = mkCookie('u-new-seat');
+  const realFetch = globalThis.fetch;
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const added = await store.addMember({ displayName: '补票测', sessionToken: memberCookie });
+    const now = new Date().toISOString();
+    await store.saveMemberSession({
+      id: 's-dead-occ',
+      memberId: added.id,
+      role: 'seat',
+      cookieValue: deadCookie,
+      refreshToken: null,
+      tokenExpiresAt: now,
+      status: 'dead',
+      lastError: '会话已失效，需重新登录',
+      occupiedHostname: 'RT-SZ-26082401',
+      occupiedUsername: 'janehao',
+      reservedUntil: null,
+      ticketId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/api/auth/me')) {
+        return new Response(JSON.stringify({ email: 'ok@example.com' }), { status: 200 });
+      }
+      return realFetch(url);
+    };
+    const { addSeatSession } = await import('../src/member-sessions.js');
+    const saved = await addSeatSession(added.id, { cookieValue: newCookie });
+    assert.notEqual(saved.id, 's-dead-occ');
+    assert.equal(saved.status, 'idle');
+    assert.equal(saved.cookieValue, newCookie);
+    const kept = await store.getMemberSession('s-dead-occ');
+    assert.equal(kept?.status, 'dead');
+    assert.equal(kept?.occupiedUsername, 'janehao');
+    assert.equal(kept?.cookieValue, deadCookie);
+    const seats = (await store.listMemberSessions(added.id)).filter((r) => r.role === 'seat');
+    assert.equal(seats.length, 2);
+  } finally {
+    globalThis.fetch = realFetch;
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('本人账号上报占用不补待补占位，旧占位行会清掉', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-fill-dead-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const liveJwt =
+    'eyJhbGciOiJub25lIn0.' +
+    Buffer.from(JSON.stringify({ sub: 'auth0|u-fill', exp: Math.floor(Date.now() / 1000) + 86400 })).toString(
+      'base64url',
+    ) +
+    '.x';
+  const liveCookie = buildCookieValue('u-fill', liveJwt);
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const added = await store.addMember({ displayName: '补行测', sessionToken: liveCookie });
+    const now = new Date().toISOString();
+    await store.upsertAccountPresence('rt-sz-26082401', {
+      memberId: added.id,
+      hostname: 'RT-SZ-26082401',
+      username: 'janehao',
+      label: '郝艳珍',
+      lastSeenAt: now,
+    });
+    await store.saveMemberSession({
+      id: `missing-seat:${added.id}:rt-sz-26082401`,
+      memberId: added.id,
+      role: 'seat',
+      cookieValue: `missing-seat:${added.id}:rt-sz-26082401`,
+      refreshToken: null,
+      tokenExpiresAt: null,
+      status: 'dead',
+      lastError: '原票据已丢失',
+      occupiedHostname: 'RT-SZ-26082401',
+      occupiedUsername: 'janehao',
+      reservedUntil: null,
+      ticketId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    const { enrichMemberSessions, isMissingSeatCookie } = await import('../src/member-sessions.js');
+    const filled = await enrichMemberSessions({ id: added.id });
+    assert.equal(filled.sessions.some((s) => s.occupiedUsername === 'janehao'), false);
+    assert.equal(filled.switchableDead, 0);
+    assert.equal(
+      (await store.listMemberSessions(added.id)).some((r) => isMissingSeatCookie(r.cookieValue)),
+      false,
+    );
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('待补票：上报仍在本账号就留下，上报已换号才自动释放', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-dead-report-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const deadCookie = buildCookieValue(
+    'u-dead-report',
+    'eyJhbGciOiJub25lIn0.' +
+      Buffer.from(JSON.stringify({ sub: 'auth0|u-dead-report', exp: Math.floor(Date.now() / 1000) + 86400 })).toString(
+        'base64url',
+      ) +
+      '.x',
+  );
+  const realFetch = globalThis.fetch;
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const now = new Date().toISOString();
+    await store.saveMemberSession({
+      id: 's-report-stay',
+      memberId: 'm-report',
+      role: 'seat',
+      cookieValue: deadCookie,
+      refreshToken: null,
+      tokenExpiresAt: now,
+      status: 'dead',
+      lastError: '会话已失效，需重新登录',
+      occupiedHostname: 'Host-Stay',
+      occupiedUsername: 'alice',
+      reservedUntil: null,
+      ticketId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await store.upsertAccountPresence('host-stay', {
+      memberId: 'm-other',
+      hostname: 'Host-Stay',
+      username: 'alice',
+      label: 'alice',
+      lastSeenAt: now,
+    });
+    await store.insertReportEvent({
+      id: 'r-stay',
+      createdAt: now,
+      operatorUsername: 'alice',
+      memberId: 'm-report',
+      hostname: 'Host-Stay',
+      ok: true,
+    });
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/auth/logout')) return new Response('{}', { status: 200 });
+      return realFetch(url);
+    };
+    const { probeMemberSeatTickets } = await import('../src/member-sessions.js');
+    const kept = await probeMemberSeatTickets('m-report');
+    assert.equal(kept.deleted, 0);
+    assert.equal((await store.getMemberSession('s-report-stay'))?.status, 'dead');
+
+    await store.insertReportEvent({
+      id: 'r-left',
+      createdAt: new Date(Date.now() + 1000).toISOString(),
+      operatorUsername: 'alice',
+      memberId: 'm-other',
+      hostname: 'Host-Stay',
+      ok: true,
+    });
+    const released = await probeMemberSeatTickets('m-report');
+    assert.equal(released.deleted, 1);
+    assert.equal(released.recycled[0]?.reason, '使用人已离开');
+    assert.equal(await store.getMemberSession('s-report-stay'), null);
+  } finally {
+    globalThis.fetch = realFetch;
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('账号 24 小时电脑数：只做展示，不拦截使用；超额设备在详情里标记', async () => {
   const { switchBlockReason } = await import('../src/account-switch.js');
   const { computerNextSlotAt, computerQuotaFields, computerUsageDevices } = await import(
@@ -6224,20 +6479,28 @@ test('使用审批：录入人/管理员/指定使用人免审批，指定后名
   const assigned = { ...member, assignedUsers: ['Alice'] };
   assert.equal(needsSwitchApproval(assigned, { username: 'alice' }), false);
   assert.equal(assigneeBlockReason(assigned, { username: 'alice' }), '');
-  assert.match(assigneeBlockReason(assigned, { username: 'bob' }), /指定使用人/);
-  assert.match(assigneeBlockReason(assigned, { username: 'owner' }), /指定使用人/);
+  assert.match(assigneeBlockReason(assigned, { username: 'bob' }), /共享使用人/);
+  assert.match(assigneeBlockReason(assigned, { username: 'owner' }), /共享使用人/);
   assert.equal(assigneeBlockReason(assigned, { username: 'bob', isAdmin: true }), '');
   const usable = { ...assigned, lastSnapshot: { meters: { totalPercentUsed: 10 } } };
-  assert.match(switchBlockReason(usable, { username: 'bob' }), /指定使用人/);
+  assert.match(switchBlockReason(usable, { username: 'bob' }), /共享使用人/);
   assert.equal(switchBlockReason(usable, { username: 'alice' }), null);
   assert.equal(switchBlockReason(usable, { username: 'bob', isAdmin: true }), null);
   // 推荐不带使用人，指定了使用人的号不进推荐
-  assert.match(switchBlockReason(usable), /指定使用人/);
+  assert.match(switchBlockReason(usable), /共享使用人/);
   // 没有空闲票据时直接失败，不走审批
   assert.match(
     switchBlockReason({ ...usable, switchableTotal: 1, switchableIdle: 0 }, { username: 'alice' }),
-    /没有空闲可使用票据/,
+    /添加票据，或稍后再试/,
   );
+  // 既没票又不在名单时两条都提示，只处理一条仍用不了
+  const bothBlocked = switchBlockReason(
+    { ...usable, assignedUsers: ['Alice'], addedByLabel: 'Owner', switchableTotal: 1, switchableIdle: 0 },
+    { username: 'bob' },
+  );
+  assert.match(bothBlocked, /添加票据，或稍后再试/);
+  assert.match(bothBlocked, /共享使用人/);
+  assert.match(bothBlocked, /录入人 Owner/);
 
   const nowMs = Date.parse('2026-12-23T12:00:00Z');
   const hoursAgo = (h) => new Date(nowMs - h * 3600_000).toISOString();
@@ -6335,6 +6598,98 @@ test('使用审批落库：重复申请复用，非录入人不能批，批准�
     await approval.markApprovalUsed(usable.id);
     assert.equal(await approval.findUsableApproval(added.id, 'bob'), null);
     assert.equal((await approval.requestSwitchApproval(added.id, 'bob')).created, true);
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('归档：只探测订阅，Free/票据失效恢复订阅才回池，重新添加也恢复', async () => {
+  const {
+    isPaidSubscription,
+    shouldProbeSubscriptionOnly,
+    shouldReviveArchived,
+    shouldSkipUsageRefresh,
+  } = await import('../src/member-archive.js');
+  assert.equal(isPaidSubscription({ membershipType: 'pro', planName: 'Pro' }), true);
+  assert.equal(isPaidSubscription({ membershipType: 'free', planName: 'Free' }), false);
+  assert.equal(shouldProbeSubscriptionOnly({ archived: true, planName: 'Pro' }), true);
+  assert.equal(shouldProbeSubscriptionOnly({ planName: 'Free' }), true);
+  assert.equal(shouldProbeSubscriptionOnly({ planName: 'Pro' }), false);
+  assert.equal(
+    shouldSkipUsageRefresh({ lastError: '会话鉴权失效：用量摘要返回未认证', planName: 'Pro' }),
+    true,
+  );
+  assert.equal(
+    shouldSkipUsageRefresh({ archived: true, lastError: '会话鉴权失效：用量摘要返回未认证' }),
+    false,
+  );
+  assert.equal(
+    shouldReviveArchived(
+      { archived: true, lastError: '会话鉴权失效', planName: 'Pro' },
+      { membershipType: 'pro', planName: 'Pro' },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldReviveArchived(
+      { archived: true, planName: 'Free', membershipType: 'free' },
+      { membershipType: 'pro', planName: 'Pro' },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldReviveArchived(
+      { archived: true, planName: 'Pro', membershipType: 'pro' },
+      { membershipType: 'pro', planName: 'Pro' },
+    ),
+    false,
+  );
+
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-archive-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const jwt =
+      'eyJhbGciOiJub25lIn0.' +
+      Buffer.from(JSON.stringify({ sub: 'auth0|user_archive' })).toString('base64url') +
+      '.x';
+    const token = buildCookieValue('user_archive', jwt);
+    const added = await store.addMember({
+      displayName: '归档测',
+      sessionToken: token,
+      addedBy: 'admin',
+    });
+    const archived = await store.setMemberArchived(added.id, true);
+    assert.equal(archived.archived, true);
+    await store.savePlanProbe(added.id, { planName: 'Free', membershipType: 'free' });
+    const probed = await store.getMemberInternal(added.id);
+    assert.equal(probed.planName, 'Free');
+    assert.equal(probed.membershipType, 'free');
+    assert.equal(probed.archived, true);
+    const restored = await store.addMember({
+      displayName: '重新录入',
+      sessionToken: token,
+    });
+    assert.equal(restored.id, added.id);
+    assert.equal(restored.archived, false);
+    assert.equal((await store.listMembers()).length, 1);
   } finally {
     const sqlite = await import('../src/store-sqlite.js');
     await sqlite.close().catch(() => {});

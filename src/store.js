@@ -51,6 +51,19 @@ export async function setMemberAssignedUsers(id, usernames) {
   return api().setMemberAssignedUsers(id, usernames);
 }
 
+/** @param {string} id @param {boolean} archived */
+export async function setMemberArchived(id, archived) {
+  return api().setMemberArchived(id, archived);
+}
+
+/**
+ * @param {string} id
+ * @param {{ planName?: string | null, membershipType?: string | null, error?: string | null }} result
+ */
+export async function savePlanProbe(id, result) {
+  return api().savePlanProbe(id, result);
+}
+
 /**
  * @param {string} id
  * @param {{ displayName?: string, sessionToken?: string, hostname?: string, skipExpiring?: boolean, refreshToken?: string | null }} patch

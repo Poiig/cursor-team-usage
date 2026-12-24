@@ -101,7 +101,7 @@ export function buildPreviousCycleReport(members, opts = {}) {
 
   for (const m of members || []) {
     // Free 不进任何上个周期报表统计
-    if (isFreePlan(m)) continue;
+    if (isFreePlan(m) || m.archived) continue;
     const snapshot = m?.lastSnapshot;
     const window = previousCycleWindow(snapshot);
     if (!window) {

@@ -51,6 +51,7 @@ const sqlJsDir = path.dirname(require.resolve('sql.js'));
  *   hostname?: string | null,
  *   source?: 'manual' | 'report',
  *   skipExpiring?: boolean,
+ *   archived?: boolean,
  *   tokenExpiresAt?: string | null,
  *   planName?: string | null,
  *   membershipType?: string | null,
@@ -109,6 +110,7 @@ function rowToMember(row) {
     assignedUsers: parseAssignedUsers(row.assigned_users),
     source: normalizeMemberSource(row.source),
     skipExpiring: Boolean(row.skip_expiring),
+    archived: Boolean(row.archived),
     tokenExpiresAt: row.token_expires_at ?? tokenExpiresAtIso(row.cookie_value),
     planName: row.plan_name ?? null,
     membershipType: row.membership_type ?? null,
@@ -172,6 +174,7 @@ export function toPublicMember(m) {
     assignedUsers: m.assignedUsers ?? [],
     source: normalizeMemberSource(m.source),
     skipExpiring: Boolean(m.skipExpiring),
+    archived: Boolean(m.archived),
     tokenHint: maskToken(m.cookieValue),
     tokenExpiresAt: m.tokenExpiresAt ?? tokenExpiresAtIso(m.cookieValue),
     planName: m.planName ?? m.lastSnapshot?.plan?.planName ?? null,
@@ -272,6 +275,8 @@ function ensureMemberColumns() {
     ['prev_email', 'TEXT'],
     // 账号白名单：不参与临期筛选 / 推送 / 席位第二档，并禁止切换
     ['skip_expiring', 'INTEGER NOT NULL DEFAULT 0'],
+    // 归档号不计入账号总数，只探测订阅
+    ['archived', 'INTEGER NOT NULL DEFAULT 0'],
     ['refresh_token', 'TEXT'],
     ['prev_refresh_token', 'TEXT'],
     ['added_by', 'TEXT'],
@@ -873,8 +878,19 @@ export async function addMember(input) {
   const session = sessionFromCookie(input.sessionToken);
   if (!session) throw new Error('会话 Token 无效，请粘贴 WorkosCursorSessionToken');
 
-  const exists = getOne('SELECT 1 AS x FROM members WHERE user_id = ?', [session.userId]);
-  if (exists) throw new Error(`该账号已在名册中（${session.userId}）`);
+  const exists = getOne('SELECT id, archived FROM members WHERE user_id = ?', [session.userId]);
+  if (exists) {
+    // 归档号重新录入视为恢复，避免再占一条重复名册
+    if (exists.archived) {
+      await updateMember(String(exists.id), {
+        displayName,
+        sessionToken: input.sessionToken,
+        refreshToken: input.refreshToken,
+      });
+      return setMemberArchived(String(exists.id), false);
+    }
+    throw new Error(`该账号已在名册中（${session.userId}）`);
+  }
 
   const now = new Date().toISOString();
   const id = randomUUID();
@@ -1009,6 +1025,61 @@ export async function setMemberAssignedUsers(id, usernames) {
   if (!getOne('SELECT 1 AS x FROM members WHERE id = ?', [id])) throw new Error('成员不存在');
   run('UPDATE members SET assigned_users = ? WHERE id = ?', [JSON.stringify(usernames), id]);
   await persist();
+}
+
+/** @param {string} id @param {boolean} archived */
+export async function setMemberArchived(id, archived) {
+  if (!getOne('SELECT 1 AS x FROM members WHERE id = ?', [id])) throw new Error('成员不存在');
+  const now = new Date().toISOString();
+  run('UPDATE members SET archived = ?, updated_at = ? WHERE id = ?', [archived ? 1 : 0, now, id]);
+  await persist();
+  const next = await getMemberInternal(id);
+  return toPublicMember(/** @type {Member} */ (next));
+}
+
+/**
+ * 只写套餐探测结果，不改用量快照里的额度。
+ * @param {string} id
+ * @param {{ planName?: string | null, membershipType?: string | null, error?: string | null }} result
+ */
+export async function savePlanProbe(id, result) {
+  const member = await getMemberInternal(id);
+  if (!member) return;
+  const now = new Date().toISOString();
+  if (result.error) {
+    run('UPDATE members SET last_error = ?, last_synced_at = ?, updated_at = ? WHERE id = ?', [
+      result.error,
+      now,
+      now,
+      id,
+    ]);
+  } else {
+    const snapshot = member.lastSnapshot
+      ? {
+          ...member.lastSnapshot,
+          plan: {
+            ...(member.lastSnapshot.plan || {}),
+            planName: result.planName ?? member.lastSnapshot.plan?.planName ?? null,
+            membershipType:
+              result.membershipType ?? member.lastSnapshot.plan?.membershipType ?? null,
+          },
+        }
+      : null;
+    run(
+      `UPDATE members SET plan_name = ?, membership_type = ?, last_snapshot = ?, last_error = NULL, last_synced_at = ?, updated_at = ? WHERE id = ?`,
+      [
+        result.planName ?? member.planName ?? null,
+        result.membershipType ?? member.membershipType ?? null,
+        snapshot ? JSON.stringify(snapshot) : member.lastSnapshot ? JSON.stringify(member.lastSnapshot) : null,
+        now,
+        now,
+        id,
+      ],
+    );
+  }
+  await persist();
+  const next = await getMemberInternal(id);
+  return next ? toPublicMember(next) : undefined;
 }
 
 /** @param {string} id */

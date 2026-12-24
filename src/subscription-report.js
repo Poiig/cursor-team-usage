@@ -158,7 +158,7 @@ export function buildSubscriptionReport(members, cyclesByMemberId = {}) {
   let unpricedAccounts = 0;
 
   for (const m of members || []) {
-    if (isFreePlan(m)) continue;
+    if (isFreePlan(m) || m.archived) continue;
     const planLabel = formatPlanLabel(
       m.planName || m.lastSnapshot?.plan?.planName || m.membershipType || 'unknown',
     );

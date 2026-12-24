@@ -6,6 +6,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { getSwitchApprovalEnabled } from './config.js';
+import { assigneeDeniedReason } from '../public/shared.js';
 import { listMembers, listSwitchApprovals, saveSwitchApproval } from './store.js';
 import { listPublicUsers } from './users.js';
 
@@ -41,7 +42,7 @@ export function isAssignedUser(member, username) {
  */
 export function assigneeBlockReason(member, who) {
   if (!member?.assignedUsers?.length || who.isAdmin) return '';
-  return isAssignedUser(member, who.username) ? '' : '该账号已指定使用人，你不在名单内';
+  return isAssignedUser(member, who.username) ? '' : assigneeDeniedReason(member);
 }
 
 /**

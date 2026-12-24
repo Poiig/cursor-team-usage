@@ -150,6 +150,7 @@ export function hasCachedPrevCycle(member, window = previousCycleWindow(member?.
  */
 export function prevCycleNeedsPreload(member, nowMs = Date.now()) {
   if (!member?.id || !member?.cookieValue || !member?.lastSnapshot) return false;
+  if (member.archived) return false;
   if (isCursorAuthFailure({ message: member.lastError })) return false;
   const window = previousCycleWindow(member.lastSnapshot);
   if (!window) return false;

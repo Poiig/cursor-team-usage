@@ -5,6 +5,9 @@
 import {
   accountIdentity,
   accountToastTitle,
+  assigneeDeniedReason,
+  busySeatTicketReason,
+  combineUseBlockReasons,
   noSeatTicketReason,
   api,
   computeUsagePace,
@@ -272,8 +275,9 @@ function isQuotaExhaustedInPeriod(member) {
   return used != null && used >= 100;
 }
 
-/** 同步失败、Free，或额满 → 异常（不可切换，也不进临期）。 */
+/** 同步失败、Free，或额满 → 异常（不可切换，也不进临期）。归档号单独展示，不计入异常。 */
 function isAbnormalMember(member) {
+  if (member?.archived) return false;
   return (
     Boolean(member?.lastError) ||
     isFreePlanMember(member) ||
@@ -300,7 +304,7 @@ function expiringWithinDaysFor(member) {
  * 异常优先归异常，不重复计入临期；白名单账号永不判临期。
  */
 function isExpiringMember(member) {
-  if (!member || member.skipExpiring || isAbnormalMember(member)) return false;
+  if (!member || member.archived || member.skipExpiring || isAbnormalMember(member)) return false;
   const days = daysUntil(member.lastSnapshot?.window?.resetIso);
   return days != null && days <= expiringWithinDaysFor(member);
 }
@@ -319,7 +323,7 @@ function isMe(name) {
 /** 指定了使用人时名单外的人不能用；管理员走 switchBlockReasonForMe，不经这里。 */
 function assigneeBlockReason(member) {
   const list = member?.assignedUsers || [];
-  return list.length && !list.some(isMe) ? '该账号已指定使用人' : '';
+  return list.length && !list.some(isMe) ? assigneeDeniedReason(member) : '';
 }
 
 /**
@@ -335,8 +339,10 @@ function approvalStateFor(member) {
 
 function switchBlockReason(member) {
   if (!member) return '账号不存在';
+  if (member.archived) return '该账号已归档';
+  const idleBlocked = idleTicketBlockReason(member);
   const assigneeBlocked = assigneeBlockReason(member);
-  if (assigneeBlocked) return assigneeBlocked;
+  if (idleBlocked || assigneeBlocked) return combineUseBlockReasons(idleBlocked, assigneeBlocked);
   // 与临期/推送同一白名单：入名单即不可用
   if (member.skipExpiring) return '该账号在白名单中，禁止使用';
   if (isFreePlanMember(member)) return 'Free 套餐不可用，请换号';
@@ -366,11 +372,7 @@ function switchBlockReason(member) {
 function idleTicketBlockReason(member) {
   if (member?.switchableTotal == null) return '';
   if (Number(member.switchableIdle) > 0) return '';
-  if (Number(member.switchableTotal)) {
-    return isAdmin()
-      ? '当前没有空闲可使用票据，请稍后再试'
-      : '当前没有空闲可使用票据，请稍后再试，或联系管理员';
-  }
+  if (Number(member.switchableTotal)) return busySeatTicketReason(member);
   return noSeatTicketReason(member);
 }
 
@@ -379,13 +381,15 @@ function idleTicketBlockReason(member) {
  * 但没有可使用票据时同样不能发。推荐使用仍按普通规则挑。
  */
 function switchBlockReasonForMe(member) {
-  if (!isAdmin()) return switchBlockReason(member);
   if (!member) return '账号不存在';
+  if (member.archived) return '该账号已归档';
+  if (!isAdmin()) return switchBlockReason(member);
   return member.id === currentCursorMemberId ? '当前正在使用' : '';
 }
 
 /** 正常 = 非异常、非临期、非超速。 */
 function isOkMember(member) {
+  if (member?.archived) return false;
   return isOkAccountFlags({
     abnormal: isAbnormalMember(member),
     expiring: isExpiringMember(member),
@@ -395,7 +399,7 @@ function isOkMember(member) {
 
 /** 超速：工作日节奏预计撑不到期末（与徽章「超速」同口径）；异常不计。 */
 function isSpeedingMember(member) {
-  if (!member || isAbnormalMember(member)) return false;
+  if (!member || member.archived || isAbnormalMember(member)) return false;
   return computeUsagePace(member)?.status === 'danger';
 }
 
@@ -519,6 +523,9 @@ function memberStatus(member) {
 }
 
 function statusBadgeHtml(member) {
+  if (member?.archived) {
+    return '<span class="badge muted" title="已归档，不计入账号总数；仅探测订阅，恢复订阅或重新添加后会回到名册">归档</span>';
+  }
   const status = memberStatus(member);
   if (status === 'error') {
     const tip = member.lastError
@@ -731,8 +738,8 @@ function renderSlotDialogTable(member) {
     ...seats.map((session) => {
       const exp = formatDateTime(session.tokenExpiresAt) || '未知';
       const expired =
-        session.status === 'dead' ||
-        (session.tokenExpiresAt && Date.parse(session.tokenExpiresAt) <= Date.now());
+        Boolean(session.tokenExpiresAt) &&
+        (session.status === 'dead' || Date.parse(session.tokenExpiresAt) <= Date.now());
       const note = session.lastError ? ` · ${session.lastError}` : '';
       const reserved = session.status === 'reserved';
       return {
@@ -956,9 +963,13 @@ function renderAccountRow(member) {
   const disabledBtn = (label, title) =>
     `<button type="button" class="btn sm" disabled title="${escapeHtml(title)}">${escapeHtml(label)}</button>`;
   let useBtn;
-  if (blocked) useBtn = disabledBtn(blocked, blocked);
-  else if (idleBlocked) useBtn = disabledBtn('无可用票据', idleBlocked);
-  else if (approval === 'pending') useBtn = disabledBtn('待审批', `已向 ${approver} 发起申请，等待审批`);
+  if (blocked === '当前正在使用') useBtn = disabledBtn(blocked, blocked);
+  else if (idleBlocked || blocked) {
+    // 名单外的人 approval 仍是 request，不能先露出「申请使用」
+    useBtn = `<button type="button" class="btn sm primary" data-action="switch" title="${escapeHtml(
+      blocked || idleBlocked,
+    )}">使用</button>`;
+  } else if (approval === 'pending') useBtn = disabledBtn('待审批', `已向 ${approver} 发起申请，等待审批`);
   else if (approval === 'request') {
     useBtn = `<button type="button" class="btn sm" data-action="switch" title="${escapeHtml(
       `使用该账号需 ${approver} 审批，批准后 24 小时内可用一次`,
@@ -991,11 +1002,13 @@ function renderAccountRow(member) {
     : `<p class="muted" style="margin-top:10px">尚无面板数据</p>`;
   const spendHtml = spend ? renderSpendRow(spend) : '';
 
-  const stateClass = isAbnormalMember(member)
-    ? ' account--error'
-    : isExpiringMember(member)
-      ? ' account--expiring'
-      : '';
+  const stateClass = member.archived
+    ? ' account--archived'
+    : isAbnormalMember(member)
+      ? ' account--error'
+      : isExpiringMember(member)
+        ? ' account--expiring'
+        : '';
   return `
     <article class="account${stateClass}" data-id="${member.id}">
       <div class="account-top">
@@ -1015,17 +1028,21 @@ function renderAccountRow(member) {
         </div>
         <div class="account-actions">
           ${
-            needsReauth(member)
+            !member.archived && needsReauth(member)
               ? '<button type="button" class="btn sm warn" data-action="reauth" title="登录票据已过期、即将过期或已被 Grok Build 吊销，打开浏览器重新 OAuth 登录并刷新">更新票据</button>'
               : ''
           }
-          <button type="button" class="btn sm" data-action="add-seat" title="为该账号添加一路可使用票据">添加票据</button>
+          ${
+            member.archived
+              ? ''
+              : '<button type="button" class="btn sm" data-action="add-seat" title="为该账号添加一路可使用票据">添加票据</button>'
+          }
           ${
             canManageMember(member)
               ? '<button type="button" class="btn sm" data-action="assign" title="指定使用人：名单内免审批，名单外不能使用（管理员除外）">设置使用人</button>'
               : ''
           }
-          ${useBtn}
+          ${member.archived ? '' : useBtn}
           <button type="button" class="btn icon" data-action="rules" title="查看用户规则" aria-label="查看用户规则"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
           ${
             isAdmin()
@@ -1035,6 +1052,7 @@ function renderAccountRow(member) {
           ${
             isAdmin()
               ? `<button type="button" class="btn icon" data-action="edit" title="更新账号">✎</button>
+          <button type="button" class="btn sm admin-only" data-action="archive">${member.archived ? '取消归档' : '归档'}</button>
           <button type="button" class="btn sm danger" data-action="delete">删除</button>`
               : ''
           }
@@ -1061,12 +1079,18 @@ function renderSummary(summary) {
   const speedingCount = membersCache.filter(isSpeedingMember).length;
   const expiringCount = membersCache.filter(isExpiringMember).length;
   const badCount = membersCache.filter(isAbnormalMember).length;
-  const tokenCount = membersCache.filter((m) => needsReauth(m)).length;
+  const tokenCount = membersCache.filter((m) => !m.archived && needsReauth(m)).length;
+  const archivedCount = membersCache.filter((m) => m.archived).length;
   els.summary.innerHTML = `
     <button type="button" class="stat stat-click" id="btnFilterAll" title="查看全部账号">
       <p class="label">账号</p>
       <p class="value">${s.memberCount}</p>
       <p class="note">${money(s.todayBilledDollars)} 今日</p>
+    </button>
+    <button type="button" class="stat stat-click" id="btnFilterArchived" title="查看已归档账号">
+      <p class="label">归档</p>
+      <p class="value archived">${archivedCount}</p>
+      <p class="note">不计入总数</p>
     </button>
     <button type="button" class="stat stat-click" id="btnTodayUsage" title="查看今日用量排行（按 tokens）">
       <p class="label">今日用量</p>
@@ -1099,6 +1123,7 @@ function renderSummary(summary) {
     </button>
   `;
   document.getElementById('btnFilterAll')?.addEventListener('click', () => setAccountStatusFilter('all'));
+  document.getElementById('btnFilterArchived')?.addEventListener('click', () => setAccountStatusFilter('archived'));
   document.getElementById('btnTodayUsage')?.addEventListener('click', openTodayRank);
   document.getElementById('btnFilterOk')?.addEventListener('click', () => setAccountStatusFilter('ok'));
   document
@@ -1174,7 +1199,7 @@ function renderPeopleRank(date) {
     head.innerHTML = `<th>#</th><th>账号</th><th>${date ? '当日 tokens' : '今日 tokens'}</th><th class="num">今日%</th><th>状态</th><th class="num">花费</th>`;
   }
   const ranked = membersCache
-    .filter((m) => !isFreePlanMember(m))
+    .filter((m) => !m.archived && !isFreePlanMember(m))
     .map((m) => ({ m, u: usageOf(m) }))
     .sort((a, b) => b.u.tokens - a.u.tokens);
   if (!els.todayRankBody) return;
@@ -1294,7 +1319,9 @@ function filteredMembers() {
     if (accountStatusFilter === 'speeding' && !isSpeedingMember(m)) return false;
     if (accountStatusFilter === 'expiring' && !isExpiringMember(m)) return false;
     if (accountStatusFilter === 'error' && !isAbnormalMember(m)) return false;
-    if (accountStatusFilter === 'token' && !needsReauth(m)) return false;
+    if (accountStatusFilter === 'token' && (m.archived || !needsReauth(m))) return false;
+    if (accountStatusFilter === 'archived' && !m.archived) return false;
+    if (accountStatusFilter === 'all' && m.archived) return false;
     if (!q) return true;
     return `${m.displayName} ${m.email || ''} ${m.userId || ''}`.toLowerCase().includes(q);
   });
@@ -1332,6 +1359,7 @@ function filteredMembers() {
       'zh',
     );
   });
+  list.sort((a, b) => Number(Boolean(a.archived)) - Number(Boolean(b.archived)));
   return list;
 }
 
@@ -1372,7 +1400,7 @@ function renderCalendar() {
   const showStart = els.calShowStart?.checked !== false;
   const showEnd = els.calShowEnd?.checked !== false;
   for (const member of membersCache) {
-    if (isFreePlanMember(member)) continue;
+    if (member.archived || isFreePlanMember(member)) continue;
     const cycle = calendarCycle(member);
     const endMs = Date.parse(cycle.resetIso || '');
     if (Number.isFinite(endMs)) {
@@ -1453,12 +1481,13 @@ function shiftCalendarMonth(delta) {
 
 /** 同步筛选 Tab 的激活态与计数。 */
 function syncStatusFilterUi() {
-  const all = membersCache.length;
+  const all = membersCache.filter((m) => !m.archived).length;
   const bad = membersCache.filter(isAbnormalMember).length;
   const expiring = membersCache.filter(isExpiringMember).length;
   const speeding = membersCache.filter(isSpeedingMember).length;
   const ok = membersCache.filter(isOkMember).length;
-  const token = membersCache.filter((m) => needsReauth(m)).length;
+  const token = membersCache.filter((m) => !m.archived && needsReauth(m)).length;
+  const archived = membersCache.filter((m) => m.archived).length;
   els.statusFilter?.querySelectorAll('.filter-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.status === accountStatusFilter);
   });
@@ -1475,12 +1504,14 @@ function syncStatusFilterUi() {
               ? bad
               : key === 'token'
                 ? token
-                : all;
+                : key === 'archived'
+                  ? archived
+                  : all;
     el.textContent = String(n);
   });
 }
 
-/** @param {'all' | 'ok' | 'speeding' | 'expiring' | 'error' | 'token'} next */
+/** @param {'all' | 'ok' | 'speeding' | 'expiring' | 'error' | 'token' | 'archived'} next */
 function setAccountStatusFilter(next) {
   navigate('accounts', next === 'all' ? '' : next, accountRouteParams());
 }
@@ -1489,7 +1520,7 @@ function setAccountStatusFilter(next) {
  * 地址路由：每个页面 / 筛选都有自己的 URL，刷新、后退、分享链接都能回到原处。
  * #/accounts[/ok|speeding|expiring|error|token][?sort=&q=] · #/reports[/prev] · #/logs/<kind> · #/users · #/help
  */
-const ACCOUNT_FILTERS = new Set(['ok', 'speeding', 'expiring', 'error', 'token']);
+const ACCOUNT_FILTERS = new Set(['ok', 'speeding', 'expiring', 'error', 'token', 'archived']);
 const LOG_KINDS = new Set(['switches', 'reports', 'upgrades', 'refreshes', 'accounts', 'logins', 'ops']);
 const REPORT_KINDS = new Set(['overview', 'prev']);
 /** @type {'overview' | 'prev'} */
@@ -2304,7 +2335,9 @@ async function loadLogs() {
               (log) => `
           <tr>
             <td>${escapeHtml(formatDateTime(log.createdAt) || log.createdAt || '—')}</td>
-            <td>${escapeHtml(log.operatorUsername || log.hostRemark || '旧版插件')}</td>
+            <td>${escapeHtml(
+              log.operatorLabel || log.operatorUsername || log.hostRemark || '旧版插件',
+            )}</td>
             <td>${escapeHtml(log.memberDisplayName || log.memberEmail || '—')}</td>
             <td>${escapeHtml(
               [log.hostname, log.hostRemark].filter(Boolean).join(' / ') || '—',
@@ -2336,7 +2369,7 @@ async function loadLogs() {
                 [f['旧版本'], f['新版本']].filter(Boolean).join(' → ') || f['新版本'] || '—';
               return `<tr>
             <td>${escapeHtml(formatDateTime(log.createdAt) || log.createdAt || '—')}</td>
-            <td>${escapeHtml(f['操作者'] || '—')}</td>
+            <td>${escapeHtml(log.operatorLabel || f['操作者'] || '—')}</td>
             <td>${escapeHtml(sourceLabel(f['来源']))}</td>
             <td>${escapeHtml(ver)}</td>
             <td>${escapeHtml(f['主机名'] || '—')}</td>
@@ -2359,7 +2392,7 @@ async function loadLogs() {
               (log) => `
           <tr>
             <td>${escapeHtml(formatDateTime(log.createdAt) || log.createdAt || '—')}</td>
-            <td>${escapeHtml(log.username || '—')}</td>
+            <td>${escapeHtml(log.operatorLabel || log.username || '—')}</td>
             <td><span class="badge ${log.ok ? 'ok' : 'danger'}">${
               log.ok ? '成功' : '失败'
             }</span></td>
@@ -3453,14 +3486,16 @@ async function restoreLastLocalAccount() {
 async function switchMember(id, btn) {
   const member = membersCache.find((m) => m.id === id);
   const label = member?.displayName || member?.email || id;
+  const idleBlocked = idleTicketBlockReason(member);
   const blocked = switchBlockReasonForMe(member);
-  if (blocked) {
-    toast(`${label}：${blocked}`);
+  // 管理员不受名单限制，但仍要有空闲票据
+  if (isAdmin() && idleBlocked) {
+    toast(`${accountToastTitle(member, settings.privacyMode)}：${idleBlocked}`);
     return;
   }
-  const idleBlocked = idleTicketBlockReason(member);
-  if (idleBlocked) {
-    toast(`${accountToastTitle(member, settings.privacyMode)}：${idleBlocked}`);
+  if (blocked) {
+    const prefix = idleBlocked ? accountToastTitle(member, settings.privacyMode) : label;
+    toast(`${prefix}：${blocked}`, idleBlocked && assigneeBlockReason(member) ? 7000 : 3600);
     return;
   }
   const approval = approvalStateFor(member);
@@ -4534,6 +4569,33 @@ els.list.addEventListener('click', async (event) => {
         await load();
       } catch (e) {
         toast(e.message || String(e));
+      }
+      return;
+    }
+
+    if (action === 'archive') {
+      if (!isAdmin()) return toast('需要管理员权限');
+      const archived = !member?.archived;
+      if (
+        !confirm(
+          archived
+            ? '归档后不计入账号总数，只探测订阅。票据恢复或重新订阅后会自动回到列表。确定归档？'
+            : '取消归档后会重新计入账号列表。确定？',
+        )
+      ) {
+        return;
+      }
+      setBusy(btn, true, archived ? '归档中…' : '恢复中…');
+      try {
+        await api(`/api/members/${id}/archive`, {
+          method: 'POST',
+          body: JSON.stringify({ archived }),
+        });
+        toast(archived ? '已归档' : '已取消归档');
+        await load();
+      } catch (e) {
+        toast(e.message || String(e));
+        setBusy(btn, false);
       }
       return;
     }

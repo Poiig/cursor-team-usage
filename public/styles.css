@@ -220,7 +220,7 @@ h3 {
 
 .stats {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(8, minmax(0, 1fr));
   gap: 10px;
   margin-bottom: 14px;
 }
@@ -271,6 +271,10 @@ h3 {
   font-weight: 650;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
+}
+
+.stat .value.archived {
+  color: var(--muted);
 }
 
 .stat .value .unit {
@@ -700,6 +704,11 @@ button.chip {
 
 .account.account--error:hover {
   border-color: color-mix(in srgb, var(--red) 75%, var(--border));
+}
+
+/* 归档号弱化展示，避免和在用账号抢视线 */
+.account.account--archived {
+  opacity: 0.72;
 }
 
 /* Token 一周内过期：琥珀色边框，与异常红区分 */
@@ -1472,8 +1481,8 @@ tr.cycle-usage-selected td {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  align-items: flex-start;
-  flex-wrap: wrap;
+  align-items: center;
+  flex-wrap: nowrap;
 }
 
 .account-id {
@@ -1481,6 +1490,8 @@ tr.cycle-usage-selected td {
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .toolbar-hint {
@@ -1969,9 +1980,10 @@ a.user-slot-link:hover .user-slot-name {
 
 .account-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   align-items: center;
+  flex: 0 0 auto;
 }
 
 .meter-block {

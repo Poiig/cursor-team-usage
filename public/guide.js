@@ -90,7 +90,7 @@ function catalog(isAdmin) {
       {
         target: '#memberList .account',
         title: '卡片上直接使用',
-        text: '进度条是剩余额度。点「使用」会切到本机 Grok Build；没有空闲票据时按钮是灰的。',
+        text: '进度条是剩余额度。点「使用」会切到本机 Grok Build；不能用时会说明原因。',
         demo: 'use',
       },
       {

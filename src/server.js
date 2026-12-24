@@ -30,12 +30,20 @@ import { getAppRelease } from './app-release.js';
 import {
   caughtHttpStatus,
   fetchMemberSnapshotWithRetry,
+  fetchMemberSubscription,
   fetchUserRules,
   isCursorAuthFailure,
   isDeviceBoundRefreshToken,
   isTransientCursorError,
   renewCookieIfNeeded,
 } from './cursor-api.js';
+import {
+  isArchivedMember,
+  isPaidSubscription,
+  shouldProbeSubscriptionOnly,
+  shouldReviveArchived,
+  shouldSkipUsageRefresh,
+} from './member-archive.js';
 import {
   isMemberDue as isMemberDueByInterval,
   isRefreshHeld,
@@ -91,7 +99,9 @@ import {
   listUsageEvents,
   pruneOperationalData,
   listBillingCycles,
+  savePlanProbe,
   saveSyncResult,
+  setMemberArchived,
   setMemberAssignedUsers,
   setUsagePercentHistory,
   toPublicMember,
@@ -430,7 +440,8 @@ function buildTeamSummary(members) {
   let ok = 0;
   let errored = 0;
 
-  for (const m of members) {
+  const active = members.filter((m) => !isArchivedMember(m));
+  for (const m of active) {
     // 有错误即算异常（含仍保留旧快照），与列表「异常」徽章一致
     if (m.lastError) errored++;
     else if (m.lastSnapshot) ok++;
@@ -458,7 +469,7 @@ function buildTeamSummary(members) {
   }
 
   return {
-    memberCount: members.length,
+    memberCount: active.length,
     syncedOk: ok,
     syncedError: errored,
     todayBilledDollars: Math.round(todayBilled * 100) / 100,
@@ -561,6 +572,60 @@ async function persistRefreshSnapshot(id, snapshot, logBase) {
   return { fetchedEvents, persistedEvents, result };
 }
 
+/**
+ * 只问套餐并落库；鉴权失败时强制续票再问一次。
+ * @param {string} id
+ * @param {string} cookieValue
+ * @param {Record<string, unknown>} logBase
+ */
+async function probeMemberPlan(id, cookieValue, logBase) {
+  const run = async (cookie) => {
+    const probe = await fetchMemberSubscription(cookie);
+    const saved = await savePlanProbe(id, probe);
+    refreshHoldById.delete(id);
+    return { ok: true, probe, cookieValue: cookie, result: saved };
+  };
+  try {
+    await logAppStep('刷新', '探测订阅', logBase);
+    return await run(cookieValue);
+  } catch (e) {
+    let probeErr = e;
+    if (isCursorAuthFailure(probeErr)) {
+      try {
+        const renewed = await renewMemberCookie(id, cookieValue, { force: true });
+        if (renewed && renewed !== cookieValue) {
+          await logAppStep('刷新', '续票后探测订阅', logBase);
+          return await run(renewed);
+        }
+      } catch (renewErr) {
+        probeErr = renewErr || probeErr;
+      }
+    }
+    const msg = probeErr?.message || String(probeErr);
+    const latest = await getMemberInternal(id);
+    noteRefreshFailure(id, probeErr, { auth: isCursorAuthFailure(probeErr) });
+    if (isTransientCursorError(probeErr) && latest?.lastSnapshot) {
+      await writeAppLog('刷新', {
+        ...logBase,
+        步骤: '完成',
+        结果: '网络抖动(保留上次)',
+        更新: '订阅探测失败，保留上次',
+        错误: msg,
+      });
+      return { ok: false, result: latest ? toPublicMember(latest) : null };
+    }
+    const result = await savePlanProbe(id, { error: msg });
+    await writeAppLog('刷新', {
+      ...logBase,
+      步骤: '完成',
+      结果: '失败',
+      更新: '订阅探测失败',
+      错误: msg,
+    });
+    return { ok: false, result };
+  }
+}
+
 /** @param {string} id @param {{ source?: string, trigger?: string }} [ctx] */
 async function refreshOne(id, ctx = {}) {
   if (refreshingIds.has(id)) {
@@ -578,6 +643,7 @@ async function refreshOne(id, ctx = {}) {
   const trigger = ctx.trigger || '';
   let label = id;
   let slotted = false;
+  let skipSeatProbe = false;
   try {
     await acquireRefreshSlot();
     slotted = true;
@@ -586,6 +652,16 @@ async function refreshOne(id, ctx = {}) {
     label = memberLogLabel(member);
     const logBase = { 账号: label, 来源: source, 触发: trigger || undefined };
     await logAppStep('刷新', '开始', logBase);
+    if (shouldSkipUsageRefresh(member) && source !== '添加账号') {
+      skipSeatProbe = true;
+      await writeAppLog('刷新', {
+        ...logBase,
+        步骤: '完成',
+        结果: '跳过',
+        更新: '票据失效，不刷新用量',
+      });
+      return toPublicMember(member);
+    }
     let cookieValue = member.cookieValue;
     let tokenRenewed = false;
     try {
@@ -601,6 +677,45 @@ async function refreshOne(id, ctx = {}) {
         ...logBase,
         错误: renewErr?.message || String(renewErr),
       });
+    }
+    const latestForPlan = (await getMemberInternal(id)) || member;
+    if (shouldProbeSubscriptionOnly(latestForPlan)) {
+      const wasArchived = isArchivedMember(latestForPlan);
+      const wasFree = isFreePlan(latestForPlan);
+      const probed = await probeMemberPlan(id, cookieValue, logBase);
+      if (!probed.ok) {
+        skipSeatProbe = true;
+        return probed.result;
+      }
+      cookieValue = probed.cookieValue;
+      const afterProbe = (await getMemberInternal(id)) || latestForPlan;
+      const revive = shouldReviveArchived(
+        {
+          ...afterProbe,
+          archived: wasArchived,
+          lastError: latestForPlan.lastError,
+          planName: latestForPlan.planName,
+          membershipType: latestForPlan.membershipType,
+          lastSnapshot: latestForPlan.lastSnapshot,
+        },
+        probed.probe,
+      );
+      const upgradedFree = !wasArchived && wasFree && isPaidSubscription(probed.probe);
+      if (revive) {
+        await setMemberArchived(id, false);
+        await logAppStep('刷新', '归档账号恢复订阅，重新入池', logBase);
+      }
+      if (!revive && !upgradedFree) {
+        skipSeatProbe = true;
+        await writeAppLog('刷新', {
+          ...logBase,
+          步骤: '完成',
+          结果: '成功',
+          更新: `仅探测订阅 ${probed.probe.planName || probed.probe.membershipType || ''}`.trim(),
+        });
+        return probed.result;
+      }
+      await logAppStep('刷新', '已恢复订阅，改拉用量', logBase);
     }
     try {
       await logAppStep('刷新', '拉取用量快照', logBase);
@@ -739,28 +854,32 @@ async function refreshOne(id, ctx = {}) {
   } finally {
     // 席位票跟用量刷新同周期探活，吊销能在下一轮显示待补；失败不挡刷新结果
     try {
-      await logAppStep('刷新', '探活席位票', { 账号: label, 来源: source, 触发: trigger || undefined });
-      const probe = await probeMemberSeatTickets(id);
-      for (const item of probe?.recycled || []) {
-        await writeAppLog('回收票据', {
-          步骤: '完成',
-          操作者: '系统巡检',
+      if (skipSeatProbe) {
+        await logAppStep('刷新', '跳过席位探活', { 账号: label, 来源: source, 触发: trigger || undefined });
+      } else {
+        await logAppStep('刷新', '探活席位票', { 账号: label, 来源: source, 触发: trigger || undefined });
+        const probe = await probeMemberSeatTickets(id);
+        for (const item of probe?.recycled || []) {
+          await writeAppLog('回收票据', {
+            步骤: '完成',
+            操作者: '系统巡检',
+            账号: label,
+            票据: item.tokenKey,
+            主机名: item.hostname || undefined,
+            使用人: item.username || undefined,
+            原因: item.reason,
+            注销: item.logoutError || undefined,
+          });
+        }
+        await logAppStep('刷新', '探活席位完成', {
           账号: label,
-          票据: item.tokenKey,
-          主机名: item.hostname || undefined,
-          使用人: item.username || undefined,
-          原因: item.reason,
-          注销: item.logoutError || undefined,
+          来源: source,
+          触发: trigger || undefined,
+          探活: probe?.probed ?? 0,
+          失效: probe?.dead ?? 0,
+          回收: probe?.deleted || undefined,
         });
       }
-      await logAppStep('刷新', '探活席位完成', {
-        账号: label,
-        来源: source,
-        触发: trigger || undefined,
-        探活: probe?.probed ?? 0,
-        失效: probe?.dead ?? 0,
-        回收: probe?.deleted || undefined,
-      });
     } catch (probeErr) {
       await logAppStep('刷新', '探活席位失败', {
         账号: label,
@@ -800,6 +919,10 @@ function noteRefreshFailure(id, error, opts = {}) {
  */
 function isMemberDue(member, intervalSec, nowMs = Date.now()) {
   if (member?.id && isRefreshHeld(refreshHoldById.get(member.id), nowMs)) return false;
+  // 归档 / Free 只探测订阅：票据失效也要按周期再问，可能已经恢复
+  if (shouldProbeSubscriptionOnly(member)) {
+    return isMemberDueByInterval(member, intervalSec, nowMs);
+  }
   // 鉴权失败等人工换票；自动扫描再打只会白烧 401。
   if (member.lastError && isCursorAuthFailure({ message: member.lastError })) return false;
   // 瞬时错误红条尽快再试，不必等满同步周期（仍受上方 hold 约束）
@@ -1034,7 +1157,9 @@ const PREV_CYCLE_PRELOAD_SCAN_MS = 15 * 60 * 1000;
 async function preloadPrevCycleForMemberId(id) {
   if (!id || prevCyclePreloadingIds.has(id) || refreshingIds.has(id)) return null;
   const member = await getMemberInternal(id);
-  if (!member || !prevCycleNeedsPreload(member)) return null;
+  if (!member || isArchivedMember(member) || isFreePlan(member) || !prevCycleNeedsPreload(member)) {
+    return null;
+  }
   prevCyclePreloadingIds.add(id);
   try {
     await logAppStep('上个周期预加载', '开始', { 账号: memberLogLabel(member) });
@@ -1068,7 +1193,12 @@ async function preloadPrevCycleForMemberId(id) {
 async function runPrevCyclePreloadPass(ctx = {}) {
   const members = await getAllMembersInternal();
   const due = members.filter(
-    (m) => !prevCyclePreloadingIds.has(m.id) && !refreshingIds.has(m.id) && prevCycleNeedsPreload(m),
+    (m) =>
+      !isArchivedMember(m) &&
+      !isFreePlan(m) &&
+      !prevCyclePreloadingIds.has(m.id) &&
+      !refreshingIds.has(m.id) &&
+      prevCycleNeedsPreload(m),
   );
   if (!due.length) return { due: 0, done: 0, results: [] };
   const batch = due.slice(0, 8);
@@ -1219,6 +1349,7 @@ function requiresAdmin(pathname, method) {
   if (pathname === '/api/app-logs') return true;
   if (pathname === '/api/refresh-all' && method === 'POST') return true;
   if (pathname.match(/^\/api\/members\/[^/]+\/refresh$/) && method === 'POST') return true;
+  if (pathname.match(/^\/api\/members\/[^/]+\/archive$/) && method === 'POST') return true;
   const memberWrite = pathname.match(/^\/api\/members\/[^/]+$/);
   if (memberWrite && (method === 'PUT' || method === 'DELETE')) return true;
   // 管理员手动移除账号使用人席位
@@ -1296,6 +1427,27 @@ async function assertAdmin(req) {
     err.status = 403;
     throw err;
   }
+}
+
+/** 日志使用人跟切换操作者同一口径：用户名后附别名。 */
+async function operatorAliasByUser() {
+  return new Map(
+    (await listPublicUsers()).map((u) => [
+      String(u.username || '').toLowerCase(),
+      String(u.alias || '').trim(),
+    ]),
+  );
+}
+
+/**
+ * @param {unknown} username
+ * @param {Map<string, string>} aliasByUser
+ */
+function formatLogOperatorLabel(username, aliasByUser) {
+  const name = String(username || '').trim();
+  if (!name) return '';
+  const alias = aliasByUser.get(name.toLowerCase()) || '';
+  return alias ? `${name}（${alias}）` : name;
 }
 
 /** 未登录跳登录页时带上原地址，登录后回到原页面（哈希由浏览器自动保留）。 */
@@ -1763,13 +1915,23 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/login-logs') {
       await assertAdmin(req);
       const limit = Number(url.searchParams.get('limit') || 200);
-      return sendJson(res, 200, { logs: await listLoginEvents(limit) });
+      const aliasByUser = await operatorAliasByUser();
+      const logs = (await listLoginEvents(limit)).map((log) => ({
+        ...log,
+        operatorLabel: formatLogOperatorLabel(log.username, aliasByUser) || log.username || '—',
+      }));
+      return sendJson(res, 200, { logs });
     }
 
     if (method === 'GET' && pathname === '/api/report-logs') {
       await assertAdmin(req);
       const limit = Number(url.searchParams.get('limit') || 200);
-      return sendJson(res, 200, { logs: await listReportEvents(limit) });
+      const aliasByUser = await operatorAliasByUser();
+      const logs = (await listReportEvents(limit)).map((log) => ({
+        ...log,
+        operatorLabel: formatLogOperatorLabel(log.operatorUsername, aliasByUser) || null,
+      }));
+      return sendJson(res, 200, { logs });
     }
 
     // 管理员手动测企微推送（无候选也会发一条说明）
@@ -1909,7 +2071,11 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/upgrade-logs') {
       await assertAdmin(req);
       const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
-      const logs = await listAppLogs(limit, ['插件升级']);
+      const aliasByUser = await operatorAliasByUser();
+      const logs = (await listAppLogs(limit, ['插件升级'])).map((log) => ({
+        ...log,
+        operatorLabel: formatLogOperatorLabel(log.fields?.['操作者'], aliasByUser) || null,
+      }));
       return sendJson(res, 200, { logs });
     }
 
@@ -2465,7 +2631,7 @@ const server = http.createServer(async (req, res) => {
       const endMs = now + 1;
       const model = String(url.searchParams.get('model') || '').trim();
       const allMembers = await listMembers();
-      const freeIds = allMembers.filter((m) => isFreePlan(m)).map((m) => m.id);
+      const freeIds = allMembers.filter((m) => isFreePlan(m) || isArchivedMember(m)).map((m) => m.id);
       if (model) {
         const rows = await aggregateUsageModelAccountsInRange(model, startMs, endMs, freeIds);
         const memberById = new Map(allMembers.map((m) => [m.id, m]));
@@ -2633,11 +2799,10 @@ const server = http.createServer(async (req, res) => {
             操作者: req.consoleUser,
             账号: memberLogLabel(existing),
           });
-          await addSeatSession(
-            existing.id,
-            { cookieValue: got.cookieValue, refreshToken: got.refreshToken },
-            { replaceDead: true },
-          );
+          await addSeatSession(existing.id, {
+            cookieValue: got.cookieValue,
+            refreshToken: got.refreshToken,
+          });
           source = 'OAuth添加票据';
         } else if (existing?.id) {
           // 控制台路：更新名册主票；仅用户填了显示名才改名
@@ -2649,6 +2814,13 @@ const server = http.createServer(async (req, res) => {
           const patch = { sessionToken: got.cookieValue, refreshToken: got.refreshToken };
           if (typedName) patch.displayName = typedName;
           member = await updateMember(existing.id, patch);
+          if (existing.archived) {
+            member = await setMemberArchived(existing.id, false);
+            await logAppStep('添加账号', '恢复归档账号', {
+              操作者: req.consoleUser,
+              账号: memberLogLabel(member),
+            });
+          }
           await syncConsoleSessionFromMember(existing.id);
           refreshHoldById.delete(existing.id);
           source = purpose === 'console' && got.batchId ? 'OAuth登录' : 'OAuth更新';
@@ -2822,7 +2994,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const memberMatch = pathname.match(
-      /^\/api\/members\/([^/]+)(\/refresh|\/usage-events|\/previous-cycle|\/cycle-range|\/user-rules|\/switch|\/presence|\/approval|\/assigned-users)?$/,
+      /^\/api\/members\/([^/]+)(\/refresh|\/usage-events|\/previous-cycle|\/cycle-range|\/user-rules|\/switch|\/presence|\/approval|\/assigned-users|\/archive)?$/,
     );
     if (memberMatch) {
       const id = decodeURIComponent(memberMatch[1]);
@@ -2995,6 +3167,20 @@ const server = http.createServer(async (req, res) => {
         await assertAdmin(req);
         await logAppStep('刷新', '控制台单账号', { 账号: id, 操作者: req.consoleUser });
         const member = await refreshOne(id, { source: '控制台', trigger: '单账号刷新' });
+        return sendJson(res, 200, { member });
+      }
+      if (method === 'POST' && suffix === '/archive') {
+        await assertAdmin(req);
+        const body = await readBody(req);
+        const archived = body?.archived !== false;
+        const existing = await getMemberInternal(id);
+        if (!existing) throw new Error('成员不存在');
+        const member = await setMemberArchived(id, archived);
+        await writeAppLog(archived ? '归档账号' : '取消归档', {
+          步骤: '完成',
+          操作者: req.consoleUser,
+          账号: memberLogLabel(member),
+        });
         return sendJson(res, 200, { member });
       }
       if (method === 'POST' && suffix === '/approval') {

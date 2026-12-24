@@ -18,19 +18,23 @@ import {
   logoutCursorSession,
   renewCookieIfNeeded,
 } from './cursor-api.js';
-import { noSeatTicketReason } from '../public/shared.js';
+import { busySeatTicketReason, noSeatTicketReason } from '../public/shared.js';
 import {
   deleteMemberSession,
   getAllMembersInternal,
   getMemberInternal,
   getMemberSession,
   listMemberSessions,
+  listStoredReportEvents,
   loadAccountPresenceMap,
   saveMemberSession,
 } from './store.js';
+import { REPORT_EVENTS_MAX } from './store-side-data.js';
 
 /** 切换预留超过此时长仍未占用，放回空闲。 */
 const RESERVE_TTL_MS = 5 * 60 * 1000;
+/** 旧占位 cookie 前缀；列表加载时清掉，不再为本人上报补待补行。 */
+const MISSING_SEAT_COOKIE_PREFIX = 'missing-seat:';
 
 /**
  * @typedef {{
@@ -154,11 +158,11 @@ export async function ensureConsoleSession(member, rows) {
 }
 
 /**
+ * 新票单独入池。待补路可能还挂着使用人，不能拿来顶替，否则名单上那路会消失。
  * @param {string} memberId
  * @param {{ cookieValue: string, refreshToken?: string | null }} token
- * @param {{ replaceDead?: boolean }} [opts]
  */
-export async function addSeatSession(memberId, token, opts = {}) {
+export async function addSeatSession(memberId, token) {
   const session = sessionFromCookie(token.cookieValue);
   if (!session) throw new Error('会话 Token 无效');
   const member = await getMemberInternal(memberId);
@@ -168,24 +172,6 @@ export async function addSeatSession(memberId, token, opts = {}) {
   if (!verified.ok) throw new Error(verified.reason || '票据无效');
   const now = new Date().toISOString();
   const rows = await listMemberSessions(memberId);
-  if (opts.replaceDead) {
-    const dead = rows.find((r) => r.role === 'seat' && r.status === 'dead');
-    if (dead) {
-      return saveMemberSession({
-        ...dead,
-        cookieValue: verified.cookieValue,
-        refreshToken: verified.refreshToken,
-        tokenExpiresAt: verified.expiresAt,
-        status: 'idle',
-        lastError: null,
-        occupiedHostname: null,
-        occupiedUsername: null,
-        reservedUntil: null,
-        ticketId: null,
-        updatedAt: now,
-      });
-    }
-  }
   const dup = rows.find((r) => r.cookieValue === verified.cookieValue);
   if (dup) return dup;
   return saveMemberSession({
@@ -222,16 +208,70 @@ export function summarizeSessions(rows, nowMs = Date.now()) {
     switchableIdle: idle,
     switchableOccupied: occupied,
     switchableDead: dead,
-    sessions: live.map((s) => ({
-      id: s.id,
-      status: s.expired && s.status !== 'dead' ? 'dead' : s.status,
-      tokenKey: sessionDisplayKey(s.cookieValue),
-      tokenExpiresAt: s.tokenExpiresAt || tokenExpiresAtIso(s.cookieValue),
-      occupiedHostname: s.occupiedHostname || null,
-      occupiedUsername: s.occupiedUsername || null,
-      lastError: s.expired ? '票据已过期' : s.lastError || null,
-    })),
+    sessions: live.map((s) => {
+      const missing = isMissingSeatCookie(s.cookieValue);
+      return {
+        id: s.id,
+        status: s.expired && s.status !== 'dead' ? 'dead' : s.status,
+        tokenKey: missing ? '—' : sessionDisplayKey(s.cookieValue),
+        tokenExpiresAt: missing ? null : s.tokenExpiresAt || tokenExpiresAtIso(s.cookieValue),
+        occupiedHostname: s.occupiedHostname || null,
+        occupiedUsername: s.occupiedUsername || null,
+        lastError: missing ? s.lastError || '原票据已丢失' : s.expired ? '票据已过期' : s.lastError || null,
+      };
+    }),
   };
+}
+
+/** 占位票没有 Cursor 会话，探活、下发、注销都要跳过。 */
+export function isMissingSeatCookie(cookieValue) {
+  return String(cookieValue || '').startsWith(MISSING_SEAT_COOKIE_PREFIX);
+}
+
+/** 上报已按时间倒序；同一主机或使用人只认最近一条成功记录。 */
+function latestOccupantReport(reports, host, user) {
+  for (const row of reports || []) {
+    if (row?.ok === false) continue;
+    const reportHost = String(row.hostname || '').trim().toLowerCase();
+    const reportUser = String(row.operatorUsername || '').trim().toLowerCase();
+    if ((host && reportHost === host) || (user && reportUser === user)) return row;
+  }
+  return null;
+}
+
+/** 有上报就以上报所在账号为准；还没上报过才看席位名单，避免断报被当成离开。 */
+function occupantStillOnMember(memberId, host, user, presenceMap, reports) {
+  const latest = latestOccupantReport(reports, host, user);
+  if (latest) return String(latest.memberId || '') === memberId;
+  const hostHere = Boolean(host) && presenceMap?.[host]?.memberId === memberId;
+  const userHere =
+    Boolean(user) &&
+    Object.values(presenceMap || {}).some(
+      (p) => p?.memberId === memberId && String(p.username || '').trim().toLowerCase() === user,
+    );
+  return hostHere || userHere;
+}
+
+/** 读最近上报，供待补票判断使用人是否还在本账号。 */
+async function loadRecentReports() {
+  return listStoredReportEvents(REPORT_EVENTS_MAX);
+}
+
+/**
+ * 清掉旧的待补占位行。本人在用并上报只是席位，不是号池票据丢失。
+ * @param {string} memberId
+ * @param {MemberSession[]} rows
+ */
+export async function fillMissingOccupantDeadSeats(memberId, rows) {
+  const list = rows || [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const seat = list[i];
+    if (seat?.memberId && seat.memberId !== memberId) continue;
+    if (!isMissingSeatCookie(seat.cookieValue)) continue;
+    await deleteMemberSession(seat.id);
+    list.splice(i, 1);
+  }
+  return list;
 }
 
 /** @param {any} member */
@@ -241,7 +281,7 @@ export async function enrichMemberSessions(member) {
   if (internal) await ensureConsoleSession(internal);
   // 预留超时后若无人再发起切换，看板仍会一直显示「切换中」
   await releaseStaleReservations(member.id);
-  const rows = await listMemberSessions(member.id);
+  const rows = await fillMissingOccupantDeadSeats(member.id, await listMemberSessions(member.id));
   const consoleCookie = internal?.cookieValue || member.cookieValue;
   return {
     ...member,
@@ -267,7 +307,7 @@ export async function enrichMembersSessions(members) {
   const out = [];
   for (const member of list) {
     const internal = internals.get(member.id);
-    const rows = grouped.get(member.id) || [];
+    const rows = await fillMissingOccupantDeadSeats(member.id, grouped.get(member.id) || []);
     if (internal) await ensureConsoleSession(internal, rows);
     const consoleCookie = internal?.cookieValue || member.cookieValue;
     out.push({
@@ -341,9 +381,7 @@ export async function reserveSeatForSwitch(memberId, who = {}) {
   const candidates = mine ? [mine, ...idleSeats] : idleSeats;
   if (!candidates.length) {
     const err = new Error(
-      rows.some((r) => r.role === 'seat')
-        ? '当前没有空闲可使用票据，请稍后再试，或联系管理员'
-        : noSeatTicketReason(member),
+      rows.some((r) => r.role === 'seat') ? busySeatTicketReason(member) : noSeatTicketReason(member),
     );
     err.status = 400;
     throw err;
@@ -549,7 +587,9 @@ export async function recycleSeatTicket(memberId, sessionId) {
     err.status = 400;
     throw err;
   }
-  await logoutCursorSession(seat.cookieValue, { refreshToken: seat.refreshToken });
+  if (!isMissingSeatCookie(seat.cookieValue)) {
+    await logoutCursorSession(seat.cookieValue, { refreshToken: seat.refreshToken });
+  }
   await deleteMemberSession(seat.id);
   return seat;
 }
@@ -574,19 +614,14 @@ export function seatsNeedingProbe(rows) {
  * @param {Record<string, { memberId?: string, username?: string | null }>} presenceMap
  * @param {Set<string>} liveSeatHosts
  * @param {Set<string>} liveSeatUsers
+ * @param {Array<{ ok?: boolean | null, memberId?: string | null, hostname?: string | null, operatorUsername?: string | null }>} [reports]
  */
-function deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts, liveSeatUsers) {
+function deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts, liveSeatUsers, reports = []) {
   const host = String(row.occupiedHostname || '').trim().toLowerCase();
   const user = String(row.occupiedUsername || '').trim().toLowerCase();
   if (!host && !user) return '无占用主机';
-  const hostHere = Boolean(host) && presenceMap?.[host]?.memberId === memberId;
-  const userHere =
-    Boolean(user) &&
-    Object.values(presenceMap || {}).some(
-      (p) => p?.memberId === memberId && String(p.username || '').trim().toLowerCase() === user,
-    );
-  // 主机名对不上时，仍按使用人是否还在本账号判断，避免短票切换后误回收
-  if (!hostHere && !userHere) return '使用人已离开';
+  // 离开与否以上报为准：席位名单断报不清，不能单凭名单回收待补
+  if (!occupantStillOnMember(memberId, host, user, presenceMap, reports)) return '使用人已离开';
   if ((host && liveSeatHosts.has(host)) || (user && liveSeatUsers.has(user))) return '使用人已领到新票';
   return null;
 }
@@ -598,10 +633,12 @@ function deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts, liveSe
  */
 async function recycleDeadSeat(seat, reason) {
   let logoutError = null;
-  try {
-    await logoutCursorSession(seat.cookieValue, { refreshToken: seat.refreshToken });
-  } catch (e) {
-    logoutError = e?.message || String(e);
+  if (!isMissingSeatCookie(seat.cookieValue)) {
+    try {
+      await logoutCursorSession(seat.cookieValue, { refreshToken: seat.refreshToken });
+    } catch (e) {
+      logoutError = e?.message || String(e);
+    }
   }
   await deleteMemberSession(seat.id);
   return {
@@ -620,8 +657,9 @@ async function recycleDeadSeat(seat, reason) {
  */
 export async function probeMemberSeatTickets(memberId) {
   if (!memberId) return { probed: 0, dead: 0, deleted: 0, recycled: [] };
-  const allRows = await listMemberSessions(memberId);
   const presenceMap = await loadAccountPresenceMap();
+  const reports = await loadRecentReports();
+  const allRows = await fillMissingOccupantDeadSeats(memberId, await listMemberSessions(memberId));
   let probed = 0;
   let dead = 0;
   let deleted = 0;
@@ -681,7 +719,7 @@ export async function probeMemberSeatTickets(memberId) {
   );
   for (const row of allRows) {
     if (row.role !== 'seat' || row.status !== 'dead') continue;
-    const reason = deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts, liveSeatUsers);
+    const reason = deadSeatRecycleReason(row, memberId, presenceMap, liveSeatHosts, liveSeatUsers, reports);
     if (reason) {
       recycled.push(await recycleDeadSeat(row, reason));
       deleted += 1;

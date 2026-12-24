@@ -861,6 +861,23 @@ export async function fetchStripeProfile(session) {
 }
 
 /**
+ * 只问套餐，不拉用量/事件。归档号与 Free 用这个判断有没有重新订阅。
+ * stripe 鉴权失败会抛出，便于把票据失效写回 lastError。
+ * @param {string} cookieValue
+ */
+export async function fetchMemberSubscription(cookieValue) {
+  const session = sessionFromCookie(cookieValue);
+  if (!session) throw new Error('会话 Token 格式无效');
+  const stripe = await fetchStripeProfile(session);
+  const planInfo = await fetchPlanInfo(session);
+  const membershipType = stripe.membershipType;
+  return {
+    membershipType,
+    planName: resolvePlanDisplayName(planInfo?.planName, membershipType),
+  };
+}
+
+/**
  * Connect RPC 信用赠额余额（可选；企业座常无字段）。
  * @param {{ cookieValue: string }} session
  */

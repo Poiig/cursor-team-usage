@@ -4,7 +4,12 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { computeUsagePace, noSeatTicketReason } from '../public/shared.js';
+import {
+  busySeatTicketReason,
+  combineUseBlockReasons,
+  computeUsagePace,
+  noSeatTicketReason,
+} from '../public/shared.js';
 import {
   getBlockSpeedingSwitch,
   getExpiringWithinDaysForSnapshot,
@@ -277,7 +282,7 @@ function daysUntilReset(iso, nowMs = Date.now()) {
  * @param {number} [nowMs]
  */
 export function isExpiringMember(member, nowMs = Date.now()) {
-  if (!member || member.skipExpiring || member.lastError || isFreePlanMember(member)) {
+  if (!member || member.archived || member.skipExpiring || member.lastError || isFreePlanMember(member)) {
     return false;
   }
   const used = usageTotalPercentOf(member);
@@ -305,15 +310,17 @@ function isSpeedingMember(member, nowMs = Date.now()) {
  */
 export function switchBlockReason(member, opts = {}) {
   if (!member) return '成员不存在';
+  if (member.archived) return '该账号已归档，禁止切换';
   // 没有空闲且未过期的切换路时，管理员也不能把控制台票发出去
-  if (member.switchableTotal != null && !member.switchableIdle) {
-    return member.switchableTotal
-      ? '当前没有空闲可使用票据，请稍后再试，或联系管理员'
-      : noSeatTicketReason(member);
-  }
-  if (opts.isAdmin) return null;
+  const ticketBlocked =
+    member.switchableTotal != null && !member.switchableIdle
+      ? member.switchableTotal
+        ? busySeatTicketReason(member)
+        : noSeatTicketReason(member)
+      : '';
+  if (opts.isAdmin) return ticketBlocked || null;
   const assigneeBlocked = assigneeBlockReason(member, { username: opts.username || '' });
-  if (assigneeBlocked) return assigneeBlocked;
+  if (ticketBlocked || assigneeBlocked) return combineUseBlockReasons(ticketBlocked, assigneeBlocked);
   // 与临期/推送同一白名单：入名单即不可切
   if (member.skipExpiring) return '该账号在白名单中，禁止切换';
   if (isFreePlanMember(member)) return 'Free 套餐不可用，请换号';

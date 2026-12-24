@@ -819,12 +819,30 @@ export function accountToastTitle(member, privacyMode) {
   return `账号：${email || name || member?.id || '未知'}`;
 }
 
-/** 没有可使用票据时的提示。有录入人就同时点名管理员和录入人。 */
+/** 一路可使用票据都没有。谁都能点「添加票据」，不必再找人代办。 */
 export function noSeatTicketReason(member) {
+  return '这个账号还没有可使用票据，请先添加票据后再使用';
+}
+
+/** 有票但都被占用。补票找录入人，避免名单外的人自己去登别人的号。 */
+export function busySeatTicketReason(member) {
   const who = String(member?.addedByLabel || member?.addedBy || '').trim();
   return who
-    ? `暂时没有可使用票据，请联系管理员或录入人${who}添加后再试`
-    : '暂时没有可使用票据，请联系管理员添加后再试';
+    ? `可使用票据都在使用中，请联系录入人 ${who} 添加票据，或稍后再试`
+    : '可使用票据都在使用中，请联系管理员添加票据，或稍后再试';
+}
+
+/** 指定了共享使用人、当前用户不在名单内。加名单只能找录入人或管理员。 */
+export function assigneeDeniedReason(member) {
+  const who = String(member?.addedByLabel || member?.addedBy || '').trim();
+  return who
+    ? `该账号已指定共享使用人，你还不在名单里。请联系录入人 ${who} 把你加进去后再试`
+    : '该账号已指定共享使用人，你还不在名单里。请联系管理员把你加进去后再试';
+}
+
+/** 没票且不在共享名单时两条都说，只处理一条仍用不了。 */
+export function combineUseBlockReasons(ticketReason, assigneeReason) {
+  return [ticketReason, assigneeReason].filter(Boolean).join('；');
 }
 
 export function accountIdentity(member, privacyMode) {

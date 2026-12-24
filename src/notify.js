@@ -99,7 +99,7 @@ export function resolveWecomWebhookUrl(botId) {
  * @param {number} [nowMs]
  */
 export function isExpiringSwitchableMember(member, nowMs = Date.now()) {
-  if (!member || switchBlockReason(member)) return false;
+  if (!member || member.archived || switchBlockReason(member)) return false;
   const used = usageTotalPercentOf(member);
   if (used == null || used >= 100) return false;
   const pace = computeUsagePace(member, nowMs);
@@ -314,7 +314,7 @@ export function buildExpiringNotifyText(input) {
   }
   // 白名单账号约定禁推送，票据提醒同样跳过；这里点名账号，方便对应的人直接去换票据
   const tokenMembers = (input.members || []).filter(
-    (m) => !m?.skipExpiring && needsReauth(m, nowMs),
+    (m) => !m?.skipExpiring && !m?.archived && needsReauth(m, nowMs),
   );
   const tokenCount = tokenMembers.length;
   if (tokenCount) {

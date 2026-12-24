@@ -39,6 +39,7 @@ let side = null;
  *   hostname?: string | null,
  *   source?: 'manual' | 'report',
  *   skipExpiring?: boolean,
+ *   archived?: boolean,
  *   tokenExpiresAt?: string | null,
  *   planName?: string | null,
  *   membershipType?: string | null,
@@ -208,6 +209,7 @@ export function toPublicMember(m) {
     assignedUsers: m.assignedUsers ?? [],
     source: normalizeMemberSource(m.source),
     skipExpiring: Boolean(m.skipExpiring),
+    archived: Boolean(m.archived),
     tokenHint: maskToken(m.cookieValue),
     tokenExpiresAt: m.tokenExpiresAt ?? tokenExpiresAtIso(m.cookieValue),
     planName: m.planName ?? m.lastSnapshot?.plan?.planName ?? null,
@@ -242,7 +244,17 @@ export async function addMember(input) {
   if (!session) throw new Error('会话 Token 无效，请粘贴 WorkosCursorSessionToken');
 
   const store = await readStore();
-  if (store.members.some((m) => m.userId === session.userId)) {
+  const existing = store.members.find((m) => m.userId === session.userId);
+  if (existing) {
+    // 归档号重新录入视为恢复，避免再占一条重复名册
+    if (existing.archived) {
+      await updateMember(existing.id, {
+        displayName,
+        sessionToken: input.sessionToken,
+        refreshToken: input.refreshToken,
+      });
+      return setMemberArchived(existing.id, false);
+    }
     throw new Error(`该账号已在名册中（${session.userId}）`);
   }
 
@@ -338,6 +350,52 @@ export async function setMemberAssignedUsers(id, usernames) {
   if (!member) throw new Error('成员不存在');
   member.assignedUsers = usernames;
   await writeStore(store);
+}
+
+/** @param {string} id @param {boolean} archived */
+export async function setMemberArchived(id, archived) {
+  const store = await readStore();
+  const member = store.members.find((m) => m.id === id);
+  if (!member) throw new Error('成员不存在');
+  member.archived = Boolean(archived);
+  member.updatedAt = new Date().toISOString();
+  await writeStore(store);
+  return toPublicMember(member);
+}
+
+/**
+ * 只写套餐探测结果，不改用量快照里的额度。
+ * @param {string} id
+ * @param {{ planName?: string | null, membershipType?: string | null, error?: string | null }} result
+ */
+export async function savePlanProbe(id, result) {
+  const store = await readStore();
+  const member = store.members.find((m) => m.id === id);
+  if (!member) return;
+  const now = new Date().toISOString();
+  if (result.error) {
+    member.lastError = result.error;
+    member.lastSyncedAt = now;
+  } else {
+    member.planName = result.planName ?? member.planName ?? null;
+    member.membershipType = result.membershipType ?? member.membershipType ?? null;
+    if (member.lastSnapshot) {
+      member.lastSnapshot = {
+        ...member.lastSnapshot,
+        plan: {
+          ...(member.lastSnapshot.plan || {}),
+          planName: result.planName ?? member.lastSnapshot.plan?.planName ?? null,
+          membershipType:
+            result.membershipType ?? member.lastSnapshot.plan?.membershipType ?? null,
+        },
+      };
+    }
+    member.lastError = null;
+    member.lastSyncedAt = now;
+  }
+  member.updatedAt = now;
+  await writeStore(store);
+  return toPublicMember(member);
 }
 
 /** @param {string} id */
