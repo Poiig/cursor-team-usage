@@ -2994,8 +2994,8 @@ td.num {
   border-color: transparent;
 }
 
-.cal-cell--past {
-  opacity: 0.6;
+.cal-cell--past .cal-day {
+  opacity: 0.55;
 }
 
 .cal-cell--today {
@@ -3029,14 +3029,6 @@ td.num {
   text-overflow: ellipsis;
 }
 
-.cal-item--soon {
-  background: color-mix(in srgb, var(--amber) 22%, transparent);
-}
-
-.cal-item--hot {
-  background: color-mix(in srgb, var(--red) 24%, transparent);
-}
-
 .cal-item .badge.plan {
   margin-right: 4px;
   padding: 0 5px;
@@ -3047,11 +3039,43 @@ td.num {
   background: color-mix(in srgb, var(--green, #16a34a) 22%, transparent);
 }
 
+.cal-item--end {
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+
+.cal-item--soon {
+  background: color-mix(in srgb, var(--amber) 22%, transparent);
+}
+
+.cal-item--hot {
+  background: color-mix(in srgb, var(--red) 24%, transparent);
+}
+
 .cal-kind {
+  display: inline-block;
+  min-width: 2.2em;
   margin-right: 4px;
-  font-size: 11px;
-  font-weight: 600;
-  opacity: 0.8;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.cal-item--start .cal-kind {
+  color: #052e1c;
+  background: var(--green);
+}
+
+.cal-item--end .cal-kind {
+  color: #fff;
+  background: var(--red);
+}
+
+.cal-item--soon .cal-kind {
+  background: var(--amber);
+  color: #3b2500;
 }
 
 body.feature-guide-open {

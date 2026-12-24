@@ -696,8 +696,9 @@ export async function updateMember(id, patch) {
   // 只有网页改 Token 才升为人工号；改显示名不应把插件上报号标成「人工」
   const promoteManual = Boolean(patch.sessionToken != null && String(patch.sessionToken).trim());
   if (promoteManual) {
+    // 新票已写入，旧会话错误不能再挡展示和自动刷新
     await db().query(
-      `UPDATE members SET display_name=$1, cookie_value=$2, refresh_token=$3, user_id=$4, hostname=$5, token_expires_at=$6, source=$7, skip_expiring=$8, updated_at=$9 WHERE id=$10`,
+      `UPDATE members SET display_name=$1, cookie_value=$2, refresh_token=$3, user_id=$4, hostname=$5, token_expires_at=$6, source=$7, skip_expiring=$8, last_error=NULL, updated_at=$9 WHERE id=$10`,
       [
         displayName,
         cookieValue,

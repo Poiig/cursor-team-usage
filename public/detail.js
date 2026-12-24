@@ -23,6 +23,7 @@ import {
   formatTokens,
   isSessionRejected,
   isSyntheticBillingWindow,
+  paidSubscriptionCycle,
   loadSettings,
   money,
   planBadgeClass,
@@ -388,10 +389,23 @@ function renderDetailMeta(member) {
   const syncedText = formatDateTime(member.lastSyncedAt);
   const chips = [];
   if (resetText) {
+    const weekly =
+      member.lastSnapshot?.plan?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY' ||
+      member.lastSnapshot?.planMeters?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY';
     chips.push(
-      `<span class="chip ${chipClassForDays(resetDays)}" title="额度有效期 / 重置时间">${
+      `<span class="chip ${chipClassForDays(resetDays)}" title="${
+        weekly ? '周额度重置时间，临期按此判断' : '额度有效期 / 重置时间'
+      }">${
         resetDays != null ? `${resetDays}天 · ` : ''
       }${escapeHtml(resetText)}</span>`,
+    );
+  }
+  const paid = paidSubscriptionCycle(member);
+  const paidStart = formatDateTime(paid?.startIso);
+  const paidEnd = formatDateTime(paid?.endIso);
+  if (paidStart && paidEnd) {
+    chips.push(
+      `<span class="chip neutral" title="付费订阅账期 ${escapeHtml(paidStart)} → ${escapeHtml(paidEnd)}">账期 ${escapeHtml(paidStart.slice(0, 10))} → ${escapeHtml(paidEnd.slice(0, 10))}</span>`,
     );
   }
   if (isSessionRejected(member)) {

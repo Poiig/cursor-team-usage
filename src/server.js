@@ -643,10 +643,46 @@ async function refreshOne(id, ctx = {}) {
       });
       return persisted.result;
     } catch (e) {
-      if (isCursorAuthFailure(e)) {
+      let refreshErr = e;
+      if (isCursorAuthFailure(refreshErr)) {
+        // 更新票据可能赶在这次旧票刷新中途完成，失败不能把刚清掉的异常写回去
+        const latest = await getMemberInternal(id);
+        if (latest?.cookieValue && latest.cookieValue !== cookieValue) {
+          await logAppStep('刷新', '票据已更新，改用新票重拉', logBase);
+          try {
+            cookieValue = latest.cookieValue;
+            const eventsWindow = await resolveUsageEventsFetchWindow(id);
+            const snapshot = await fetchMemberSnapshotWithRetry(cookieValue, {
+              eventsStartMs: eventsWindow.startMs,
+            });
+            const persisted = await persistRefreshSnapshot(id, snapshot, logBase);
+            const eventsFailed = Array.isArray(snapshot?.warnings)
+              && snapshot.warnings.some((w) => String(w).startsWith('用量事件'));
+            if ((eventsWindow.catchup || !eventsWindow.watermark) && !eventsFailed) {
+              await markUsageEventsCatchup(id);
+            }
+            await writeAppLog('刷新', {
+              ...logBase,
+              步骤: '完成',
+              结果: '成功',
+              更新: `票据更新后重拉；用量快照；事件拉取 ${persisted.fetchedEvents} / 落库 ${persisted.persistedEvents.upserted}`,
+              拉取记录数: persisted.fetchedEvents,
+              落库记录数: persisted.persistedEvents.upserted,
+              同步时间: persisted.result?.lastSyncedAt || snapshot?.syncedAt,
+            });
+            queueMicrotask(() => {
+              preloadPrevCycleForMemberId(id).catch(() => {});
+            });
+            return persisted.result;
+          } catch (retryErr) {
+            refreshErr = retryErr;
+          }
+        }
+      }
+      if (isCursorAuthFailure(refreshErr)) {
         await logAppStep('刷新', '鉴权失败，强制续票', {
           ...logBase,
-          错误: e?.message || String(e),
+          错误: refreshErr?.message || String(refreshErr),
         });
         try {
           const renewed = await renewMemberCookie(id, cookieValue, { force: true });
@@ -674,8 +710,8 @@ async function refreshOne(id, ctx = {}) {
             return persisted.result;
           }
         } catch (renewErr) {
-          const msg = renewErr?.message || e?.message || String(e);
-          noteRefreshFailure(id, renewErr || e, { auth: true });
+          const msg = renewErr?.message || refreshErr?.message || String(refreshErr);
+          noteRefreshFailure(id, renewErr || refreshErr, { auth: true });
           const result = await saveSyncResult(id, { error: msg });
           await writeAppLog('刷新', {
             ...logBase,
@@ -687,9 +723,9 @@ async function refreshOne(id, ctx = {}) {
           return result;
         }
       }
-      const msg = e?.message || String(e);
-      const keepSnapshot = isTransientCursorError(e) && Boolean(member.lastSnapshot);
-      noteRefreshFailure(id, e, { auth: isCursorAuthFailure(e) });
+      const msg = refreshErr?.message || String(refreshErr);
+      const keepSnapshot = isTransientCursorError(refreshErr) && Boolean(member.lastSnapshot);
+      noteRefreshFailure(id, refreshErr, { auth: isCursorAuthFailure(refreshErr) });
       const result = await saveSyncResult(id, { error: msg, transient: keepSnapshot });
       await writeAppLog('刷新', {
         ...logBase,
@@ -2614,6 +2650,7 @@ const server = http.createServer(async (req, res) => {
           if (typedName) patch.displayName = typedName;
           member = await updateMember(existing.id, patch);
           await syncConsoleSessionFromMember(existing.id);
+          refreshHoldById.delete(existing.id);
           source = purpose === 'console' && got.batchId ? 'OAuth登录' : 'OAuth更新';
         } else {
           await logAppStep('添加账号', '新建名册', { 操作者: req.consoleUser, 显示名: displayName });

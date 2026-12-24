@@ -25,6 +25,7 @@ import {
   formatTokens,
   isFreePlan,
   isSyntheticBillingWindow,
+  paidSubscriptionCycle,
   isSessionRejected,
   isTokenExpiringSoon,
   needsReauth,
@@ -99,6 +100,8 @@ const els = {
   calGrid: document.getElementById('calGrid'),
   calTitle: document.getElementById('calTitle'),
   calHint: document.getElementById('calHint'),
+  calShowStart: document.getElementById('calShowStart'),
+  calShowEnd: document.getElementById('calShowEnd'),
   btnCalPrev: document.getElementById('btnCalPrev'),
   btnCalNext: document.getElementById('btnCalNext'),
   btnCalToday: document.getElementById('btnCalToday'),
@@ -611,7 +614,9 @@ function metaChips(member) {
   const resetChip =
     resetText == null
       ? ''
-      : `<span class="chip ${chipClassForDays(resetDays)}" title="额度有效期 / 重置时间">${
+      : `<span class="chip ${chipClassForDays(resetDays)}" title="${
+          isWeeklyMember(member) ? '周额度重置时间，临期按此判断' : '额度有效期 / 重置时间'
+        }">${
           resetDays != null ? `${resetDays}天 · ` : ''
         }${escapeHtml(resetText)}</span>`;
   const tokenChip = isSessionRejected(member)
@@ -654,6 +659,15 @@ function metaChips(member) {
     ? `<span class="chip neutral" title="录入这个账号的人">录入人 ${escapeHtml(member.addedByLabel)}</span>`
     : '';
   return `${remainChip}${resetChip}${tokenChip}${slotChip}${computerChip}${addedByChip}${skipExpiringChip}${syncedChip}`;
+}
+
+/** 列表名下的付费账期：只写日期，完整时刻放 title，避免 chip 行被撑换行。 */
+function paidCycleLine(member) {
+  const paid = paidSubscriptionCycle(member);
+  const start = formatDateTime(paid?.startIso);
+  const end = formatDateTime(paid?.endIso);
+  if (!start || !end) return '';
+  return `<span class="account-sub" title="付费订阅账期 ${escapeHtml(start)} → ${escapeHtml(end)}">账期 ${escapeHtml(start.slice(0, 10))} → ${escapeHtml(end.slice(0, 10))}</span>`;
 }
 
 function slotStatusLabel(status) {
@@ -989,6 +1003,7 @@ function renderAccountRow(member) {
           <div class="account-title">
             <span class="account-name">${escapeHtml(idn.title)}</span>
             ${idn.subtitle ? `<span class="account-sub">${escapeHtml(idn.subtitle)}</span>` : ''}
+            ${paidCycleLine(member)}
           </div>
           <div class="badges">
             <span class="badge plan ${planClass}">${escapeHtml(plan)}</span>
@@ -1329,7 +1344,21 @@ function localDayKey(d) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-/** 订阅到期日历：把每个账号的额度重置日（resetIso）挂到对应日期格里。 */
+/** 日历画付费账期起止；周订额度窗留给临期，不进这张订阅日历。 */
+function calendarCycle(member) {
+  const paid = paidSubscriptionCycle(member);
+  if (paid) return { startIso: paid.startIso, resetIso: paid.endIso, synthetic: false };
+  // 周订额度窗不是账期，缺账期时宁可空着
+  if (isWeeklyMember(member)) return { startIso: null, resetIso: null, synthetic: true };
+  const win = member.lastSnapshot?.window;
+  return {
+    startIso: win?.startIso,
+    resetIso: win?.resetIso,
+    synthetic: isSyntheticBillingWindow(win),
+  };
+}
+
+/** 订阅到期日历：把每个账号的账期起止挂到对应日期格里。 */
 function renderCalendar() {
   if (!els.calGrid) return;
   const { y, m } = calendarMonth;
@@ -1340,14 +1369,20 @@ function renderCalendar() {
     if (!byDay.has(key)) byDay.set(key, []);
     byDay.get(key).push({ member, kind });
   };
+  const showStart = els.calShowStart?.checked !== false;
+  const showEnd = els.calShowEnd?.checked !== false;
   for (const member of membersCache) {
-    const t = resetMs(member);
-    if (Number.isFinite(t)) addEvent(t, member, 'end');
-    else unknown += 1;
+    if (isFreePlanMember(member)) continue;
+    const cycle = calendarCycle(member);
+    const endMs = Date.parse(cycle.resetIso || '');
+    if (Number.isFinite(endMs)) {
+      if (showEnd) addEvent(cycle.resetIso, member, 'end');
+    } else unknown += 1;
     // 到期后不一定立刻续订，所以开始日单独成点；估窗的起点不可靠，不画
-    const win = member.lastSnapshot?.window;
-    const startMs = Date.parse(win?.startIso || '');
-    if (Number.isFinite(startMs) && !isSyntheticBillingWindow(win)) addEvent(startMs, member, 'start');
+    const startMs = Date.parse(cycle.startIso || '');
+    if (showStart && Number.isFinite(startMs) && !cycle.synthetic) {
+      addEvent(cycle.startIso, member, 'start');
+    }
   }
   const first = new Date(y, m, 1);
   const lead = (first.getDay() + 6) % 7; // 周一为一周起点
@@ -1362,29 +1397,29 @@ function renderCalendar() {
   let startCount = 0;
   for (let day = 1; day <= daysInMonth; day += 1) {
     const key = localDayKey(new Date(y, m, day));
-    const items = byDay.get(key) || [];
+    const items = [...(byDay.get(key) || [])].sort((a, b) =>
+      a.kind === b.kind ? 0 : a.kind === 'end' ? -1 : 1,
+    );
     const chips = items
       .map(({ member, kind }) => {
         if (kind === 'end') endCount += 1;
         else startCount += 1;
         const idn = accountIdentity(member, settings.privacyMode);
-        const days = daysUntil(member.lastSnapshot?.window?.resetIso);
+        const cycle = calendarCycle(member);
+        const days = daysUntil(cycle.resetIso);
         const snap = member.lastSnapshot;
-        const win = snap?.window || {};
         const planRaw = snap?.plan?.planName || snap?.plan?.membershipType || 'unknown';
         const plan = formatPlanLabel(planRaw);
-        const kindLabel = kind === 'end' ? '到期' : '开始';
+        const kindLabel = kind === 'end' ? '结束' : '开始';
         const cls =
           kind === 'start'
             ? ' cal-item--start'
-            : days == null || days > 7
-              ? ''
-              : days <= 3
-                ? ' cal-item--hot'
-                : ' cal-item--soon';
-        const when = kind === 'end' ? win.resetIso : win.startIso;
+            : ` cal-item--end${
+                days == null || days > 7 ? '' : days <= 3 ? ' cal-item--hot' : ' cal-item--soon'
+              }`;
+        const when = kind === 'end' ? cycle.resetIso : cycle.startIso;
         return `<a class="cal-item${cls}" href="/detail.html?id=${encodeURIComponent(member.id)}" title="${escapeHtml(
-          `${idn.title} · ${plan} · ${kindLabel} ${formatDateTime(when)}`,
+          `${idn.title} · ${plan} · 账期${kindLabel} ${formatDateTime(when)}`,
         )}"><span class="cal-kind">${kindLabel}</span><span class="badge plan ${planBadgeClass(planRaw)}">${escapeHtml(plan)}</span>${escapeHtml(idn.title)}</a>`;
       })
       .join('');
@@ -1396,8 +1431,8 @@ function renderCalendar() {
     );
   }
   els.calTitle.textContent = `${y} 年 ${m + 1} 月`;
-  els.calHint.textContent = `本月 ${endCount} 个到期、${startCount} 个开始（当前订阅周期起点）；到期红 = 3 天内，橙 = 7 天内，绿 = 开始${
-    unknown ? `；另有 ${unknown} 个账号暂无到期日` : ''
+  els.calHint.textContent = `本月 ${endCount} 个结束、${startCount} 个开始（仅付费账期）；绿 = 开始，其余 = 结束；结束红 = 3 天内，橙 = 7 天内${
+    unknown ? `；另有 ${unknown} 个付费账号暂无账期` : ''
   }。`;
   els.calGrid.innerHTML = weekdays + cells.join('');
 }
@@ -3862,6 +3897,8 @@ els.btnHelp.addEventListener('click', () => navigate('help'));
 els.btnCalPrev?.addEventListener('click', () => shiftCalendarMonth(-1));
 els.btnCalNext?.addEventListener('click', () => shiftCalendarMonth(1));
 els.btnCalToday?.addEventListener('click', () => shiftCalendarMonth(0));
+els.calShowStart?.addEventListener('change', renderCalendar);
+els.calShowEnd?.addEventListener('change', renderCalendar);
 els.btnRestartGuide?.addEventListener('click', async () => {
   try {
     await resetFeatureTours();

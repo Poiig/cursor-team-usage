@@ -64,9 +64,16 @@ export function previousCycleWindow(snapshot) {
  * @param {any} _prevSnapshot
  * @param {any} nextSnapshot
  */
-export function carryCycleHistory(_prevSnapshot, nextSnapshot) {
+export function carryCycleHistory(prevSnapshot, nextSnapshot) {
   if (!nextSnapshot) return nextSnapshot;
   nextSnapshot.cycleHistory = [];
+  // GetPlanInfo 失败时别把已算出的付费账期冲掉
+  const prevPlan = prevSnapshot?.plan;
+  const nextPlan = nextSnapshot.plan;
+  if (nextPlan && !nextPlan.subscriptionCycleEnd && prevPlan?.subscriptionCycleEnd) {
+    nextPlan.subscriptionCycleEnd = prevPlan.subscriptionCycleEnd;
+    nextPlan.subscriptionCycleStart = prevPlan.subscriptionCycleStart || null;
+  }
   return nextSnapshot;
 }
 

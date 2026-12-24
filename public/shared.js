@@ -540,6 +540,27 @@ export function planRawOf(planOrMember) {
 }
 
 /**
+ * 付费账期。周订额度窗不是账期；月订没有单独账期字段时，额度窗就是账期。
+ * @param {any} member
+ * @returns {{ startIso: string, endIso: string } | null}
+ */
+export function paidSubscriptionCycle(member) {
+  const snap = member?.lastSnapshot;
+  const startIso = snap?.plan?.subscriptionCycleStart;
+  const endIso = snap?.plan?.subscriptionCycleEnd;
+  if (startIso && endIso) return { startIso, endIso };
+  const weekly =
+    snap?.plan?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY' ||
+    snap?.planMeters?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY';
+  if (weekly) return null;
+  const win = snap?.window;
+  if (!win?.startIso || isSyntheticBillingWindow(win)) return null;
+  const winEnd = win.endIso || win.resetIso;
+  if (!winEnd) return null;
+  return { startIso: win.startIso, endIso: winEnd };
+}
+
+/**
  * 是否像旧版「自然月 1 号 0 点 → 当天 23:59」估窗（不是 Cursor 真实订阅日周期）。
  * @param {{ startIso?: string | null, endIso?: string | null, source?: string | null, inferred?: boolean } | null | undefined} row
  */

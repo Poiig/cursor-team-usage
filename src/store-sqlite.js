@@ -956,8 +956,9 @@ export async function updateMember(id, patch) {
     patch.sessionToken != null && String(patch.sessionToken).trim(),
   );
   if (promoteManual) {
+    // 新票已写入，旧会话错误不能再挡展示和自动刷新
     run(
-      `UPDATE members SET display_name=?, cookie_value=?, refresh_token=?, user_id=?, hostname=?, token_expires_at=?, source=?, skip_expiring=?, updated_at=? WHERE id=?`,
+      `UPDATE members SET display_name=?, cookie_value=?, refresh_token=?, user_id=?, hostname=?, token_expires_at=?, source=?, skip_expiring=?, last_error=NULL, updated_at=? WHERE id=?`,
       [
         displayName,
         cookieValue,

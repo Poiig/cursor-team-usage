@@ -700,6 +700,26 @@ export function computeResetIso(startOfCycleIso) {
 }
 
 /**
+ * 付费账期起点：GetPlanInfo 只给 billingCycleEnd，按 UTC 整月倒推并夹紧到目标月天数。
+ * 周额度窗不能拿来当账期起点。
+ * @param {string | null | undefined} endIso
+ */
+export function subscriptionCycleStartIso(endIso) {
+  if (!endIso) return null;
+  const end = new Date(endIso);
+  if (Number.isNaN(end.getTime())) return null;
+  const start = new Date(end);
+  const day = start.getUTCDate();
+  start.setUTCDate(1);
+  start.setUTCMonth(start.getUTCMonth() - 1);
+  const daysInTargetMonth = new Date(
+    Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  start.setUTCDate(Math.min(day, daysInTargetMonth));
+  return start.toISOString();
+}
+
+/**
  * 解析 /api/usage 的请求额度桶（形态未文档化，缺字段时返回 null）。
  * @param {any} data
  */
@@ -1418,6 +1438,8 @@ export async function fetchPlanInfo(session) {
       price: info.price ? String(info.price) : null,
       includedUsagePeriod: info.includedUsagePeriod ? String(info.includedUsagePeriod) : null,
       includedUsageResetsAt: msToIso(info.includedUsageResetsAt),
+      // 付费账期结束；周订的 includedUsageResetsAt 是额度周窗，不是这个
+      billingCycleEnd: msToIso(info.billingCycleEnd),
       // Cursor+X+Grok 合并账号：Credits / Additional usage 走另一套接口
       isMerged: data?.isMerged === true,
     };
@@ -2498,6 +2520,9 @@ export async function fetchMemberSnapshot(cookieValue, opts = {}) {
       price: planInfo?.price || null,
       includedUsagePeriod: planInfo?.includedUsagePeriod || null,
       isMerged,
+      // 账期与 window 周额度窗分开：临期仍看 window.resetIso
+      subscriptionCycleEnd: planInfo?.billingCycleEnd || null,
+      subscriptionCycleStart: subscriptionCycleStartIso(planInfo?.billingCycleEnd),
     },
     quota,
     hardLimit,

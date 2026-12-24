@@ -25,6 +25,7 @@ import {
 import {
   parseQuotaResponse,
   computeResetIso,
+  subscriptionCycleStartIso,
   summarizeEvents,
   parseUsageSummary,
   mergePlanMeters,
@@ -66,6 +67,7 @@ import {
 } from '../src/cursor-api.js';
 import {
   formatPlanLabel,
+  paidSubscriptionCycle,
   planBadgeClass,
   resolveSpendRow,
   formatSpendPart,
@@ -569,6 +571,69 @@ test('parseQuotaResponse 优先 gpt-4 桶', () => {
   assert.equal(q?.limit, 500);
   assert.ok(q?.resetIso);
   assert.equal(computeResetIso('2026-01-31T00:00:00.000Z')?.startsWith('2026-02-28'), true);
+});
+
+test('付费账期起点：官方只给结束日，按 UTC 整月倒推', () => {
+  assert.equal(
+    subscriptionCycleStartIso('2027-01-17T11:13:21.741Z'),
+    '2026-12-17T11:13:21.741Z',
+  );
+  assert.equal(
+    subscriptionCycleStartIso('2026-03-31T05:21:15.801Z'),
+    '2026-02-28T05:21:15.801Z',
+  );
+  assert.equal(subscriptionCycleStartIso(''), null);
+  assert.equal(subscriptionCycleStartIso('not-a-date'), null);
+});
+
+test('账期：周订用付费起止，月订回退额度窗', () => {
+  const weekly = {
+    lastSnapshot: {
+      plan: {
+        includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY',
+        subscriptionCycleStart: '2026-12-17T11:13:21.741Z',
+        subscriptionCycleEnd: '2027-01-17T11:13:21.741Z',
+      },
+      window: {
+        startIso: '2026-12-22T11:19:35.095Z',
+        endIso: '2026-12-29T11:19:35.095Z',
+        resetIso: '2026-12-29T11:19:35.095Z',
+      },
+    },
+  };
+  assert.deepEqual(paidSubscriptionCycle(weekly), {
+    startIso: '2026-12-17T11:13:21.741Z',
+    endIso: '2027-01-17T11:13:21.741Z',
+  });
+  assert.equal(
+    paidSubscriptionCycle({
+      lastSnapshot: {
+        plan: { includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY' },
+        window: {
+          startIso: '2026-12-14T01:48:43.223Z',
+          endIso: '2026-12-21T01:48:43.223Z',
+        },
+      },
+    }),
+    null,
+  );
+  assert.deepEqual(
+    paidSubscriptionCycle({
+      lastSnapshot: {
+        plan: { includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_MONTHLY' },
+        window: {
+          startIso: '2026-12-11T03:32:58.000Z',
+          endIso: '2027-01-11T03:32:58.000Z',
+          resetIso: '2027-01-11T03:32:58.000Z',
+          source: 'billing',
+        },
+      },
+    }),
+    {
+      startIso: '2026-12-11T03:32:58.000Z',
+      endIso: '2027-01-11T03:32:58.000Z',
+    },
+  );
 });
 
 test('summarizeEvents 汇总花费、token 与模型', () => {
@@ -1419,6 +1484,16 @@ test('短暂同步失败有旧快照时不写 lastError，会话错误仍落红�
       error: 'not_authenticated (HTTP 401): https://cursor.com/api/auth/me',
     });
     assert.match(hard.lastError, /401/);
+    const renamed = await store.updateMember(added.id, { displayName: '补偿测改名' });
+    assert.match(renamed.lastError, /401/);
+    const nextJwt =
+      'eyJhbGciOiJub25lIn0.' +
+      Buffer.from(JSON.stringify({ sub: 'auth0|user_sync', exp: Math.floor(Date.now() / 1000) + 86400 })).toString('base64url') +
+      '.y';
+    const renewed = await store.updateMember(added.id, {
+      sessionToken: buildCookieValue('user_sync', nextJwt),
+    });
+    assert.equal(renewed.lastError, null);
     await store.close();
   } finally {
     const store = await import('../src/store-sqlite.js');
@@ -3469,6 +3544,17 @@ test('上个账单周期：窗口、收尾使用率留存与按模型汇总', as
   assert.deepEqual(same.cycleHistory, []);
   const next = carryCycleHistory(prev, { ...cur });
   assert.deepEqual(next.cycleHistory, []);
+  const kept = carryCycleHistory(
+    {
+      plan: {
+        subscriptionCycleStart: '2026-12-12T05:21:15.801Z',
+        subscriptionCycleEnd: '2027-01-12T05:21:15.801Z',
+      },
+    },
+    { plan: { planName: 'Premium' } },
+  );
+  assert.equal(kept.plan.subscriptionCycleStart, '2026-12-12T05:21:15.801Z');
+  assert.equal(kept.plan.subscriptionCycleEnd, '2027-01-12T05:21:15.801Z');
 
   const exact = previousCycleFinalPercents(
     {

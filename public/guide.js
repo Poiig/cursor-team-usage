@@ -110,7 +110,7 @@ function catalog(isAdmin) {
       {
         target: '#calGrid',
         title: '哪天到期一眼看到',
-        text: '格子里的账号是当天重置或到期。颜色越暖越近，点名字进详情。',
+        text: '只画付费账号的账期。绿标是开始，红标是结束；结束越近颜色越暖。可勾选开始、结束筛选。点名字进详情。',
         demo: 'calendar',
       },
     ],
