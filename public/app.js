@@ -1232,7 +1232,7 @@ function renderPeopleRank(date) {
         return `
           <tr class="rank-row" data-id="${escapeHtml(m.id)}" title="打开详情">
             <td class="rank-num">${i + 1}</td>
-            <td>
+            <td title="${escapeHtml(idn.subtitle ? `${idn.title} ${idn.subtitle}` : idn.title)}">
               <span class="rank-name">${escapeHtml(idn.title)}</span>
               ${idn.subtitle ? `<span class="rank-sub">${escapeHtml(idn.subtitle)}</span>` : ''}
             </td>
@@ -1273,7 +1273,7 @@ async function renderModelRank() {
         return `
         <tr class="rank-row" data-model="${escapeHtml(row.model)}" title="查看各账号用量">
           <td class="rank-num">${i + 1}</td>
-          <td><span class="rank-name">${escapeHtml(row.model)}</span></td>
+          <td title="${escapeHtml(row.model)}"><span class="rank-name">${escapeHtml(row.model)}</span></td>
           <td class="num">${escapeHtml(formatTokens(tokens))}</td>
           <td class="num">${Number(row.requests) || 0}</td>
           <td class="num">${pct}%</td>
@@ -1312,7 +1312,7 @@ async function renderModelAccountRank(model) {
         return `
         <tr class="rank-row" data-id="${escapeHtml(member.id)}" title="打开详情">
           <td class="rank-num">${i + 1}</td>
-          <td>
+          <td title="${escapeHtml(idn.subtitle ? `${idn.title} ${idn.subtitle}` : idn.title)}">
             <span class="rank-name">${escapeHtml(idn.title)}</span>
             ${idn.subtitle ? `<span class="rank-sub">${escapeHtml(idn.subtitle)}</span>` : ''}
           </td>
