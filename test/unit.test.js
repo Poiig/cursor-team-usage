@@ -5386,7 +5386,8 @@ test('快照批处理留间隔；个人号也合并 v2 billing', async () => {
     { batchSize: 2, gapMs: SNAPSHOT_API_BATCH_GAP_MS },
   );
   assert.equal(stamps.length, 3);
-  assert.ok(stamps[2] - stamps[0] >= SNAPSHOT_API_BATCH_GAP_MS);
+  // Date.now 毫秒截断时，250ms 间隔可能记成 249
+  assert.ok(stamps[2] - stamps[0] >= SNAPSHOT_API_BATCH_GAP_MS - 5);
 
   const session = { cookieValue: buildCookieValue('user_solo', 'h.p.s') };
   const realFetch = globalThis.fetch;
