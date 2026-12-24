@@ -2250,6 +2250,58 @@ code {
   overflow: auto;
 }
 
+/* 排行三种表头列数不同，数字列按内容收窄，避免名称列把次数挤到最右侧 */
+#todayRankTable {
+  table-layout: fixed;
+}
+#todayRankTable th:first-child,
+#todayRankTable td:first-child {
+  width: 2.6em;
+}
+#todayRankTable[data-rank='people'] th:nth-child(3),
+#todayRankTable[data-rank='people'] td:nth-child(3),
+#todayRankTable[data-rank='model'] th:nth-child(3),
+#todayRankTable[data-rank='model'] td:nth-child(3),
+#todayRankTable[data-rank='accounts'] th:nth-child(3),
+#todayRankTable[data-rank='accounts'] td:nth-child(3) {
+  width: 7.4em;
+}
+#todayRankTable[data-rank='people'] th:nth-child(4),
+#todayRankTable[data-rank='people'] td:nth-child(4),
+#todayRankTable[data-rank='model'] th:nth-child(4),
+#todayRankTable[data-rank='model'] td:nth-child(4),
+#todayRankTable[data-rank='accounts'] th:nth-child(4),
+#todayRankTable[data-rank='accounts'] td:nth-child(4) {
+  width: 5.6em;
+}
+#todayRankTable[data-rank='people'] th:nth-child(5),
+#todayRankTable[data-rank='people'] td:nth-child(5) {
+  width: 4.8em;
+}
+#todayRankTable[data-rank='people'] th:nth-child(6),
+#todayRankTable[data-rank='people'] td:nth-child(6) {
+  width: 4.4em;
+}
+#todayRankTable[data-rank='people'] th:nth-child(7),
+#todayRankTable[data-rank='people'] td:nth-child(7) {
+  width: 5.2em;
+}
+#todayRankTable[data-rank='model'] th:nth-child(5),
+#todayRankTable[data-rank='model'] td:nth-child(5),
+#todayRankTable[data-rank='model'] th:nth-child(6),
+#todayRankTable[data-rank='model'] td:nth-child(6) {
+  width: 4.8em;
+}
+#todayRankTable[data-rank='accounts'] th:nth-child(5),
+#todayRankTable[data-rank='accounts'] td:nth-child(5) {
+  width: 6.2em;
+}
+#todayRankTable[data-rank='model'] td:nth-child(2) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 用户规则弹窗：Markdown 阅读视图 */
 .md-view {
   max-height: min(65vh, 560px);

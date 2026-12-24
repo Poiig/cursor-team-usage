@@ -2993,6 +2993,17 @@ test('sqlite usage_events upsert 去重、model 筛选与分页', async () => {
     assert.equal(grok.total, 2);
     assert.equal(grok.events.every((e) => e.model === 'grok'), true);
 
+    const rangeStart = now - 7 * 86400000;
+    const rangeEnd = now + 1;
+    const models = await store.aggregateUsageModelsInRange(rangeStart, rangeEnd);
+    const byModel = Object.fromEntries(models.map((row) => [row.model, row]));
+    assert.equal(byModel.default.requests, 1);
+    assert.equal(byModel.grok.requests, 2);
+    assert.equal(byModel.composer, undefined); // 40 天前的事件不进 7 日窗
+    const grokAccounts = await store.aggregateUsageModelAccountsInRange('grok', rangeStart, rangeEnd);
+    assert.equal(grokAccounts.length, 1);
+    assert.equal(grokAccounts[0].requests, 2);
+
     // 凑满超过一页，验证 hasNext（tokens 错开，避免指纹去重把同模型同刻合成一条）。
     const more = [];
     for (let i = 0; i < 12; i++) {

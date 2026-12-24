@@ -1182,6 +1182,8 @@ function renderDayRank() {
     btn.classList.toggle('active', btn.dataset.mode === mode);
   });
   document.getElementById('btnTodayRankBack')?.classList.toggle('hidden', !drilled);
+  const table = document.getElementById('todayRankTable');
+  if (table) table.dataset.rank = drilled ? 'accounts' : mode === 'model' ? 'model' : 'people';
   if (drilled) void renderModelAccountRank(todayRankModel);
   else if (mode === 'model') void renderModelRank();
   else renderPeopleRank(todayRankDate);
@@ -1206,9 +1208,9 @@ function renderPeopleRank(date) {
   const hintEl = document.getElementById('todayRankHint');
   const head = document.querySelector('#todayRankTable thead tr');
   if (titleEl) titleEl.textContent = `${dayText}用量排行`;
-  if (hintEl) hintEl.textContent = `按${dayText} tokens 从高到低；点击行可进入账号详情。`;
+  if (hintEl) hintEl.textContent = `按${dayText} tokens 从高到低，并列出调用次数；点击行可进入账号详情。`;
   if (head) {
-    head.innerHTML = `<th>#</th><th>账号</th><th>${date ? '当日 tokens' : '今日 tokens'}</th><th class="num">今日%</th><th>状态</th><th class="num">花费</th>`;
+    head.innerHTML = `<th>#</th><th>账号</th><th class="num">${date ? '当日 tokens' : '今日 tokens'}</th><th class="num">调用次数</th><th class="num">今日%</th><th>状态</th><th class="num">花费</th>`;
   }
   const ranked = membersCache
     .filter((m) => !m.archived && !isFreePlanMember(m))
@@ -1216,12 +1218,12 @@ function renderPeopleRank(date) {
     .sort((a, b) => b.u.tokens - a.u.tokens);
   if (!els.todayRankBody) return;
   if (!ranked.length) {
-    els.todayRankBody.innerHTML = `<tr><td colspan="6" class="muted">暂无账号</td></tr>`;
+    els.todayRankBody.innerHTML = `<tr><td colspan="7" class="muted">暂无账号</td></tr>`;
   } else {
     els.todayRankBody.innerHTML = ranked
       .map(({ m, u }, i) => {
         const idn = accountIdentity(m, settings.privacyMode);
-        const { tokens, dollars } = u;
+        const { tokens, requests, dollars } = u;
         const used = usedPercent(m);
         const todayPct = date
           ? null
@@ -1234,7 +1236,8 @@ function renderPeopleRank(date) {
               <span class="rank-name">${escapeHtml(idn.title)}</span>
               ${idn.subtitle ? `<span class="rank-sub">${escapeHtml(idn.subtitle)}</span>` : ''}
             </td>
-            <td class="rank-metric">${escapeHtml(formatTokens(tokens))}</td>
+            <td class="num">${escapeHtml(formatTokens(tokens))}</td>
+            <td class="num">${Number(requests) || 0}</td>
             <td class="num">${escapeHtml(pctText)}</td>
             <td>${paceOnlyBadgeHtml(m)}</td>
             <td class="num">${money(dollars)}</td>
@@ -1251,16 +1254,16 @@ async function renderModelRank() {
   const hintEl = document.getElementById('todayRankHint');
   const head = document.querySelector('#todayRankTable thead tr');
   if (titleEl) titleEl.textContent = '今日用量排行';
-  if (hintEl) hintEl.textContent = '按今日 tokens 从高到低；点击模型可看各账号用量。';
-  if (head) head.innerHTML = `<th>#</th><th>模型</th><th>今日 tokens</th><th>占比</th><th>账号数</th>`;
+  if (hintEl) hintEl.textContent = '按今日 tokens 从高到低，并列出调用次数；点击模型可看各账号用量。';
+  if (head) head.innerHTML = `<th>#</th><th>模型</th><th class="num">今日 tokens</th><th class="num">调用次数</th><th class="num">占比</th><th class="num">账号数</th>`;
   if (!els.todayRankBody) return;
-  els.todayRankBody.innerHTML = `<tr><td colspan="5" class="muted">加载中…</td></tr>`;
+  els.todayRankBody.innerHTML = `<tr><td colspan="6" class="muted">加载中…</td></tr>`;
   try {
     const data = await api('/api/usage/today-models');
     const ranked = Array.isArray(data.models) ? data.models : [];
     const total = ranked.reduce((sum, row) => sum + (Number(row.tokens) || 0), 0);
     if (!ranked.length) {
-      els.todayRankBody.innerHTML = `<tr><td colspan="5" class="muted">今日暂无模型用量</td></tr>`;
+      els.todayRankBody.innerHTML = `<tr><td colspan="6" class="muted">今日暂无模型用量</td></tr>`;
       return;
     }
     els.todayRankBody.innerHTML = ranked
@@ -1271,15 +1274,16 @@ async function renderModelRank() {
         <tr class="rank-row" data-model="${escapeHtml(row.model)}" title="查看各账号用量">
           <td class="rank-num">${i + 1}</td>
           <td><span class="rank-name">${escapeHtml(row.model)}</span></td>
-          <td class="rank-metric">${escapeHtml(formatTokens(tokens))}</td>
-          <td class="rank-metric">${pct}%</td>
-          <td class="rank-metric">${row.accounts}</td>
+          <td class="num">${escapeHtml(formatTokens(tokens))}</td>
+          <td class="num">${Number(row.requests) || 0}</td>
+          <td class="num">${pct}%</td>
+          <td class="num">${row.accounts}</td>
         </tr>
       `;
       })
       .join('');
   } catch (e) {
-    els.todayRankBody.innerHTML = `<tr><td colspan="5" class="muted">加载失败：${escapeHtml(e?.message || String(e))}</td></tr>`;
+    els.todayRankBody.innerHTML = `<tr><td colspan="6" class="muted">加载失败：${escapeHtml(e?.message || String(e))}</td></tr>`;
   }
 }
 
@@ -1289,20 +1293,20 @@ async function renderModelAccountRank(model) {
   const hintEl = document.getElementById('todayRankHint');
   const head = document.querySelector('#todayRankTable thead tr');
   if (titleEl) titleEl.textContent = model;
-  if (hintEl) hintEl.textContent = '按该模型今日 tokens 从高到低；点击行可进入账号详情。';
-  if (head) head.innerHTML = `<th>#</th><th>用户名</th><th>今日 tokens</th><th>占该模型</th>`;
+  if (hintEl) hintEl.textContent = '按该模型今日 tokens 从高到低，并列出调用次数；点击行可进入账号详情。';
+  if (head) head.innerHTML = `<th>#</th><th>用户名</th><th class="num">今日 tokens</th><th class="num">调用次数</th><th class="num">占该模型</th>`;
   if (!els.todayRankBody) return;
-  els.todayRankBody.innerHTML = `<tr><td colspan="4" class="muted">加载中…</td></tr>`;
+  els.todayRankBody.innerHTML = `<tr><td colspan="5" class="muted">加载中…</td></tr>`;
   try {
     const data = await api(`/api/usage/today-models?model=${encodeURIComponent(model)}`);
     const ranked = Array.isArray(data.accounts) ? data.accounts : [];
     const total = ranked.reduce((sum, row) => sum + (Number(row.tokens) || 0), 0);
     if (!ranked.length) {
-      els.todayRankBody.innerHTML = `<tr><td colspan="4" class="muted">暂无账号用量</td></tr>`;
+      els.todayRankBody.innerHTML = `<tr><td colspan="5" class="muted">暂无账号用量</td></tr>`;
       return;
     }
     els.todayRankBody.innerHTML = ranked
-      .map(({ member, tokens }, i) => {
+      .map(({ member, tokens, requests }, i) => {
         const idn = accountIdentity(member, settings.privacyMode);
         const pct = total ? ((tokens / total) * 100).toFixed(1) : '0.0';
         return `
@@ -1312,14 +1316,15 @@ async function renderModelAccountRank(model) {
             <span class="rank-name">${escapeHtml(idn.title)}</span>
             ${idn.subtitle ? `<span class="rank-sub">${escapeHtml(idn.subtitle)}</span>` : ''}
           </td>
-          <td class="rank-metric">${escapeHtml(formatTokens(tokens))}</td>
-          <td class="rank-metric">${pct}%</td>
+          <td class="num">${escapeHtml(formatTokens(tokens))}</td>
+          <td class="num">${Number(requests) || 0}</td>
+          <td class="num">${pct}%</td>
         </tr>
       `;
       })
       .join('');
   } catch (e) {
-    els.todayRankBody.innerHTML = `<tr><td colspan="4" class="muted">加载失败：${escapeHtml(e?.message || String(e))}</td></tr>`;
+    els.todayRankBody.innerHTML = `<tr><td colspan="5" class="muted">加载失败：${escapeHtml(e?.message || String(e))}</td></tr>`;
   }
 }
 

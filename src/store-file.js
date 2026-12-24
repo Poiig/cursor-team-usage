@@ -415,12 +415,12 @@ export async function upsertUsageEvents() {
   return { upserted: 0 };
 }
 
-/** @returns {Promise<Array<{ model: string, tokens: number, accounts: number }>>} */
+/** @returns {Promise<Array<{ model: string, tokens: number, accounts: number, requests: number }>>} */
 export async function aggregateUsageModelsInRange() {
   return [];
 }
 
-/** @returns {Promise<Array<{ memberId: string, tokens: number }>>} */
+/** @returns {Promise<Array<{ memberId: string, tokens: number, requests: number }>>} */
 export async function aggregateUsageModelAccountsInRange() {
   return [];
 }

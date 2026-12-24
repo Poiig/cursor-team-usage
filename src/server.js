@@ -2671,6 +2671,7 @@ const server = http.createServer(async (req, res) => {
             .map((r) => ({
               member: memberById.get(r.memberId) || { id: r.memberId },
               tokens: r.tokens,
+              requests: r.requests,
             }))
             .filter((r) => r.tokens > 0),
         });

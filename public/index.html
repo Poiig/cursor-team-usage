@@ -538,15 +538,16 @@
           <button type="button" class="filter-tab" data-mode="model">按模型</button>
         </div>
         <div class="rank-table-wrap rank-table-wrap-tall">
-          <table class="rank-table" id="todayRankTable">
+          <table class="rank-table" id="todayRankTable" data-rank="people">
             <thead>
               <tr>
                 <th>#</th>
                 <th>账号</th>
-                <th id="todayRankTokensTh">今日 tokens</th>
-                <th>今日%</th>
+                <th class="num" id="todayRankTokensTh">今日 tokens</th>
+                <th class="num">调用次数</th>
+                <th class="num">今日%</th>
                 <th>状态</th>
-                <th>花费</th>
+                <th class="num">花费</th>
               </tr>
             </thead>
             <tbody id="todayRankBody"></tbody>

@@ -1104,7 +1104,7 @@ export async function aggregateMemberSpendDays(memberId, last30Start, endMs, tod
  * @param {number} startMs
  * @param {number} endMs
  * @param {string[]} [excludeMemberIds] 报表排除 Free 等
- * @returns {Promise<Array<{ model: string, tokens: number, accounts: number }>>}
+ * @returns {Promise<Array<{ model: string, tokens: number, accounts: number, requests: number }>>}
  */
 export async function aggregateUsageModelsInRange(startMs, endMs, excludeMemberIds = []) {
   const excl = [...new Set((excludeMemberIds || []).map(String).filter(Boolean))];
@@ -1118,7 +1118,8 @@ export async function aggregateUsageModelsInRange(startMs, endMs, excludeMemberI
   const { rows } = await db().query(
     `SELECT model,
             COALESCE(SUM(total_tokens), 0)::bigint AS tokens,
-            COUNT(DISTINCT member_id)::int AS accounts
+            COUNT(DISTINCT member_id)::int AS accounts,
+            COUNT(*)::int AS requests
      FROM usage_events
      WHERE ts_ms >= $1 AND ts_ms < $2
        AND model IS NOT NULL AND model <> ''
@@ -1132,6 +1133,7 @@ export async function aggregateUsageModelsInRange(startMs, endMs, excludeMemberI
     model: String(r.model),
     tokens: Number(r.tokens) || 0,
     accounts: Number(r.accounts) || 0,
+    requests: Number(r.requests) || 0,
   }));
 }
 
@@ -1155,7 +1157,7 @@ export async function listGrokBotMembersSince(sinceMs) {
  * @param {number} startMs
  * @param {number} endMs
  * @param {string[]} [excludeMemberIds]
- * @returns {Promise<Array<{ memberId: string, tokens: number }>>}
+ * @returns {Promise<Array<{ memberId: string, tokens: number, requests: number }>>}
  */
 export async function aggregateUsageModelAccountsInRange(model, startMs, endMs, excludeMemberIds = []) {
   const name = String(model || '').trim();
@@ -1170,7 +1172,8 @@ export async function aggregateUsageModelAccountsInRange(model, startMs, endMs, 
   }
   const { rows } = await db().query(
     `SELECT member_id,
-            COALESCE(SUM(total_tokens), 0)::bigint AS tokens
+            COALESCE(SUM(total_tokens), 0)::bigint AS tokens,
+            COUNT(*)::int AS requests
      FROM usage_events
      WHERE ts_ms >= $1 AND ts_ms < $2 AND model = $3 AND total_tokens > 0
        ${notIn}
@@ -1181,6 +1184,7 @@ export async function aggregateUsageModelAccountsInRange(model, startMs, endMs, 
   return rows.map((r) => ({
     memberId: String(r.member_id),
     tokens: Number(r.tokens) || 0,
+    requests: Number(r.requests) || 0,
   }));
 }
 
