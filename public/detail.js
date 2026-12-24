@@ -72,6 +72,7 @@ const els = {
   cycleUsagePager: document.getElementById('cycleUsagePager'),
   deviceTitle: document.getElementById('deviceTitle'),
   deviceBody: document.getElementById('deviceBody'),
+  deviceReportStats: document.getElementById('deviceReportStats'),
   deviceNextSlot: document.getElementById('deviceNextSlot'),
   accountSwitchBody: document.getElementById('accountSwitchBody'),
 };
@@ -637,6 +638,11 @@ function renderUsageRecords(m) {
   const count = Number(m.computers24h) || 0;
   if (els.deviceTitle) {
     els.deviceTitle.textContent = `近 24 小时设备 ${limit ? `${count}/${limit}` : count}`;
+  }
+  if (els.deviceReportStats) {
+    const hookN = Number(m.hookReports24h) || 0;
+    const ideN = Number(m.ideReports24h) || 0;
+    els.deviceReportStats.textContent = `近 24 小时 Hook 上报 ${hookN} 次，IDE 上报 ${ideN} 次。`;
   }
   if (els.deviceNextSlot) {
     els.deviceNextSlot.textContent = !limit

@@ -184,6 +184,18 @@ const els = {
   chartAccountTokensMonthly: document.getElementById('chartAccountTokensMonthly'),
   chartAccountTokensWeekly: document.getElementById('chartAccountTokensWeekly'),
   chartTodayModels: document.getElementById('chartTodayModels'),
+  presenceReportNote: document.getElementById('presenceReportNote'),
+  presenceReportKpis: document.getElementById('presenceReportKpis'),
+  presenceDailyTable: document.getElementById('presenceDailyTable'),
+  chartPresenceDailyIde: document.getElementById('chartPresenceDailyIde'),
+  chartPresenceDailyHook: document.getElementById('chartPresenceDailyHook'),
+  chartPresenceHourIde: document.getElementById('chartPresenceHourIde'),
+  chartPresenceHourHook: document.getElementById('chartPresenceHourHook'),
+  presenceHourTable: document.getElementById('presenceHourTable'),
+  presenceUserTable: document.getElementById('presenceUserTable'),
+  presenceHostTable: document.getElementById('presenceHostTable'),
+  presenceAnomalyTable: document.getElementById('presenceAnomalyTable'),
+  presenceAnomalyCard: document.getElementById('presenceAnomalyCard'),
   prevCycleReportNote: document.getElementById('prevCycleReportNote'),
   prevCycleReportKpis: document.getElementById('prevCycleReportKpis'),
   prevCycleCohorts: document.getElementById('prevCycleCohorts'),
@@ -1518,12 +1530,12 @@ function setAccountStatusFilter(next) {
 
 /*
  * 地址路由：每个页面 / 筛选都有自己的 URL，刷新、后退、分享链接都能回到原处。
- * #/accounts[/ok|speeding|expiring|error|token][?sort=&q=] · #/reports[/prev] · #/logs/<kind> · #/users · #/help
+ * #/accounts[/ok|speeding|expiring|error|token][?sort=&q=] · #/reports[/presence|prev] · #/logs/<kind> · #/users · #/help
  */
 const ACCOUNT_FILTERS = new Set(['ok', 'speeding', 'expiring', 'error', 'token', 'archived']);
 const LOG_KINDS = new Set(['switches', 'reports', 'upgrades', 'refreshes', 'accounts', 'logins', 'ops']);
-const REPORT_KINDS = new Set(['overview', 'prev']);
-/** @type {'overview' | 'prev'} */
+const REPORT_KINDS = new Set(['overview', 'presence', 'prev']);
+/** @type {'overview' | 'presence' | 'prev'} */
 let activeReportKind = 'overview';
 
 function parseRoute() {
@@ -1710,12 +1722,12 @@ function showView(view) {
 }
 
 /**
- * 报表子页：当前概览 / 上个周期。
- * @param {'overview' | 'prev'} kind
+ * 报表子页：当前概览 / 上报 / 上个周期。
+ * @param {'overview' | 'presence' | 'prev'} kind
  * @param {{ silent?: boolean }} [opts] silent=true 只切 UI，不改 hash（由 applyRoute 调用）
  */
 function setReportKind(kind, opts = {}) {
-  const next = kind === 'prev' && isAdmin() ? 'prev' : 'overview';
+  const next = isAdmin() && (kind === 'prev' || kind === 'presence') ? kind : 'overview';
   activeReportKind = next;
   document.querySelectorAll('.reports-nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.report === next);
@@ -1732,6 +1744,7 @@ function setReportKind(kind, opts = {}) {
 /** 按当前报表子页加载数据。 */
 function loadActiveReport() {
   if (activeReportKind === 'prev') return loadPreviousCycleReportPage();
+  if (activeReportKind === 'presence') return loadPresenceReportPage();
   return loadReports();
 }
 
@@ -2801,6 +2814,220 @@ function renderSubscriptionReport(report) {
         .join('')}
     </tbody>
   </table>`;
+}
+
+/** 上报报表页专用加载。 */
+async function loadPresenceReportPage() {
+  if (!isAdmin()) return;
+  try {
+    const report = await api('/api/reports/presence');
+    renderPresenceReport(report);
+  } catch (e) {
+    if (els.presenceReportNote) {
+      els.presenceReportNote.textContent = `上报报表加载失败：${e.message || e}`;
+    }
+    toast(e.message || String(e));
+  }
+}
+
+/**
+ * 上报报表：日次数、时段频率、按人汇总。
+ * @param {any} report
+ */
+function renderPresenceReport(report) {
+  if (!report) return;
+  const days = Number(report.days) || 7;
+  const retained = Number(report.retained) || 0;
+  const retainedMax = Number(report.retainedMax) || 0;
+  const oldest = report.oldestAt ? formatDateTime(report.oldestAt) : '';
+  if (els.presenceReportNote) {
+    const cap = retainedMax ? `上报日志只保留最近 ${retainedMax} 条` : '上报日志有保留上限';
+    const cut = report.truncated ? '，窗口开头可能已被裁掉' : '';
+    els.presenceReportNote.textContent =
+      `仅管理员可见。Hook 在打开会话时上报，IDE 约每 10 分钟备份上报。${cap}${cut}` +
+      (oldest ? `。当前最早一条 ${oldest}` : '') +
+      `。统计近 ${days} 日；当前保留 ${retained} 条。工作日 9–18 点为 0，或一边有上报另一边为 0，标成异常。`;
+  }
+  const today = report.today || {};
+  const yesterday = report.yesterday || {};
+  const win = report.window || {};
+  const peak =
+    report.peakHour == null ? '—' : `${String(report.peakHour).padStart(2, '0')}:00`;
+  const anomalyCount = Number(report.anomalyCount) || 0;
+  const todayIde = Number(today.ide) || 0;
+  const todayHook = Number(today.hook) || 0;
+  if (els.presenceReportKpis) {
+    els.presenceReportKpis.innerHTML = `
+      <article class="stat"><p class="label">今日 IDE</p><p class="value ${todayIde === 0 ? 'danger' : ''}">${todayIde}</p><p class="note">${Number(today.userCount) || 0} 人 · ${Number(today.hostCount) || 0} 台 · 成功率 ${today.okRate == null ? '—' : `${today.okRate}%`}</p></article>
+      <article class="stat"><p class="label">今日 Hook</p><p class="value ${todayHook === 0 && todayIde > 0 ? 'danger' : ''}">${todayHook}</p><p class="note">失败 ${Number(today.hookFail) || 0} 次</p></article>
+      <article class="stat"><p class="label">异常</p><p class="value ${anomalyCount ? 'danger' : ''}">${anomalyCount}</p><p class="note">Hook 缺失 ${Number(report.hookMissingUsers) || 0} 人 · IDE 缺失 ${Number(report.ideMissingUsers) || 0} 人</p></article>
+      <article class="stat"><p class="label">昨日 IDE / Hook</p><p class="value">${Number(yesterday.ide) || 0} / ${Number(yesterday.hook) || 0}</p><p class="note">失败 ${(Number(yesterday.ideFail) || 0) + (Number(yesterday.hookFail) || 0)} 次</p></article>
+      <article class="stat"><p class="label">近 ${days} 日 IDE</p><p class="value">${Number(win.ide) || 0}</p><p class="note">日均 ${Number(win.idePerDay) || 0} 次 · 成功率 ${win.okRate == null ? '—' : `${win.okRate}%`}</p></article>
+      <article class="stat"><p class="label">近 ${days} 日 Hook</p><p class="value">${Number(win.hook) || 0}</p><p class="note">日均 ${Number(win.hookPerDay) || 0} 次</p></article>
+      <article class="stat"><p class="label">高峰时段</p><p class="value">${escapeHtml(peak)}</p><p class="note">近 ${days} 日合计最多</p></article>
+    `;
+  }
+
+  const anomalies = Array.isArray(report.anomalies) ? report.anomalies : [];
+  if (els.presenceAnomalyCard) els.presenceAnomalyCard.classList.toggle('hidden', !anomalies.length);
+  if (els.presenceAnomalyTable) {
+    els.presenceAnomalyTable.innerHTML = anomalies.length
+      ? `<table class="rank-table"><thead><tr>
+          <th>范围</th><th>对象</th><th>说明</th>
+        </tr></thead><tbody>${anomalies
+          .map((row) => {
+            const scope = { user: '使用人', day: '日期', hour: '时段' }[row.scope] || row.scope || '—';
+            const who =
+              row.operatorLabel ||
+              row.username ||
+              row.date ||
+              (row.hour != null ? `${String(row.hour).padStart(2, '0')}:00` : '—');
+            return `<tr>
+              <td>${escapeHtml(scope)}</td>
+              <td>${escapeHtml(who)}</td>
+              <td><span class="badge danger">异常</span> ${escapeHtml(row.text || '')}</td>
+            </tr>`;
+          })
+          .join('')}</tbody></table>`
+      : '<p class="muted">暂无异常</p>';
+  }
+
+  /** @param {number} n @param {boolean} bad */
+  const zeroCell = (n, bad) => {
+    const v = Number(n) || 0;
+    return bad && v === 0 ? `<td class="zero-anomaly">0</td>` : `<td>${v}</td>`;
+  };
+
+  const daily = Array.isArray(report.daily) ? report.daily : [];
+  if (els.presenceDailyTable) {
+    els.presenceDailyTable.innerHTML = daily.length
+      ? `<table class="rank-table"><thead><tr>
+          <th>日期</th><th>IDE</th><th>Hook</th><th>合计</th><th>人数</th><th>主机</th><th>成功率</th><th>IDE 失败</th><th>Hook 失败</th>
+        </tr></thead><tbody>${daily
+          .map((row) => {
+            const ide = Number(row.ide) || 0;
+            const hook = Number(row.hook) || 0;
+            return `<tr>
+              <td>${escapeHtml(row.date || '—')}</td>
+              ${zeroCell(ide, row.ideZeroAnomaly || row.zeroAnomaly)}
+              ${zeroCell(hook, row.hookZeroAnomaly || row.zeroAnomaly)}
+              ${zeroCell(ide + hook, row.zeroAnomaly)}
+              <td>${Number(row.userCount) || 0}</td>
+              <td>${Number(row.hostCount) || 0}</td>
+              <td>${row.okRate == null ? '—' : `${row.okRate}%`}</td>
+              <td>${Number(row.ideFail) || 0}</td><td>${Number(row.hookFail) || 0}</td>
+            </tr>`;
+          })
+          .join('')}</tbody></table>`
+      : '<p class="muted">暂无上报</p>';
+  }
+  const intFmt = (v) => String(Math.round(v));
+  renderBarChart(
+    els.chartPresenceDailyIde,
+    daily.map((row) => ({ label: row.date, value: Number(row.ide) || 0 })),
+    '#7c9cff',
+    intFmt,
+  );
+  renderBarChart(
+    els.chartPresenceDailyHook,
+    daily.map((row) => ({ label: row.date, value: Number(row.hook) || 0 })),
+    '#38d6c7',
+    intFmt,
+  );
+
+  const hourly = Array.isArray(report.hourly) ? report.hourly : [];
+  const todayHourly = Array.isArray(report.todayHourly) ? report.todayHourly : [];
+  renderBarChart(
+    els.chartPresenceHourIde,
+    hourly.map((row) => ({ label: row.label || String(row.hour).padStart(2, '0'), value: Number(row.ide) || 0 })),
+    '#7c9cff',
+    intFmt,
+  );
+  renderBarChart(
+    els.chartPresenceHourHook,
+    hourly.map((row) => ({ label: row.label || String(row.hour).padStart(2, '0'), value: Number(row.hook) || 0 })),
+    '#38d6c7',
+    intFmt,
+  );
+  if (els.presenceHourTable) {
+    els.presenceHourTable.innerHTML = hourly.length
+      ? `<table class="rank-table"><thead><tr>
+          <th>时段</th><th>今日 IDE</th><th>今日 Hook</th>
+          <th>近 ${days} 日 IDE</th><th>近 ${days} 日 Hook</th>
+          <th>IDE 日均</th><th>Hook 日均</th>
+        </tr></thead><tbody>${hourly
+          .map((row, i) => {
+            const todayRow = todayHourly[i] || {};
+            const label = `${row.label || String(row.hour).padStart(2, '0')}:00`;
+            return `<tr>
+              <td>${escapeHtml(label)}</td>
+              ${zeroCell(todayRow.ide, todayRow.ideZeroAnomaly)}
+              ${zeroCell(todayRow.hook, todayRow.hookZeroAnomaly)}
+              <td>${Number(row.ide) || 0}</td><td>${Number(row.hook) || 0}</td>
+              <td>${Number(row.idePerDay) || 0}</td><td>${Number(row.hookPerDay) || 0}</td>
+            </tr>`;
+          })
+          .join('')}</tbody></table>`
+      : '<p class="muted">暂无上报</p>';
+  }
+
+  const users = Array.isArray(report.users) ? report.users : [];
+  if (els.presenceUserTable) {
+    els.presenceUserTable.innerHTML = users.length
+      ? `<table class="rank-table"><thead><tr>
+          <th>使用人</th><th>状态</th><th>今日 IDE</th><th>今日 Hook</th>
+          <th>近 ${days} 日 IDE</th><th>近 ${days} 日 Hook</th><th>合计</th><th>最近上报</th>
+        </tr></thead><tbody>${users
+          .map((row) => {
+            const windowIde = Number(row.windowIde) || 0;
+            const windowHook = Number(row.windowHook) || 0;
+            const status = row.anomaly
+              ? `<span class="badge danger" title="${escapeHtml(row.anomalyText || '')}">异常</span>`
+              : row.online
+                ? '<span class="badge ok">在线</span>'
+                : '<span class="muted">—</span>';
+            return `<tr>
+              <td>${escapeHtml(row.operatorLabel || row.username || '—')}</td>
+              <td>${status}</td>
+              ${zeroCell(row.todayIde, row.anomaly === 'ide_missing' || row.anomaly === 'online_silent')}
+              ${zeroCell(row.todayHook, row.anomaly === 'hook_missing' || row.anomaly === 'online_silent')}
+              ${zeroCell(windowIde, row.anomaly === 'window_silent')}
+              ${zeroCell(windowHook, row.anomaly === 'window_silent')}
+              <td>${windowIde + windowHook}</td>
+              <td>${escapeHtml(row.lastAt ? formatDateTime(row.lastAt) || row.lastAt : '—')}</td>
+            </tr>`;
+          })
+          .join('')}</tbody></table>`
+      : '<p class="muted">暂无上报</p>';
+  }
+
+  const hosts = Array.isArray(report.hosts) ? report.hosts : [];
+  if (els.presenceHostTable) {
+    els.presenceHostTable.innerHTML = hosts.length
+      ? `<table class="rank-table"><thead><tr>
+          <th>主机</th><th>使用人</th><th>状态</th><th>今日 IDE</th><th>今日 Hook</th>
+          <th>近 ${days} 日 IDE</th><th>近 ${days} 日 Hook</th><th>最近上报</th>
+        </tr></thead><tbody>${hosts
+          .map((row) => {
+            const status = row.anomaly
+              ? `<span class="badge danger" title="${escapeHtml(row.anomalyText || '')}">异常</span>`
+              : row.online
+                ? '<span class="badge ok">在线</span>'
+                : '<span class="muted">—</span>';
+            return `<tr>
+              <td>${escapeHtml(row.hostname || '—')}</td>
+              <td>${escapeHtml(row.operatorLabel || row.username || '—')}</td>
+              <td>${status}</td>
+              ${zeroCell(row.todayIde, row.anomaly === 'ide_missing' || row.anomaly === 'online_silent')}
+              ${zeroCell(row.todayHook, row.anomaly === 'hook_missing' || row.anomaly === 'online_silent')}
+              <td>${Number(row.windowIde) || 0}</td>
+              <td>${Number(row.windowHook) || 0}</td>
+              <td>${escapeHtml(row.lastAt ? formatDateTime(row.lastAt) || row.lastAt : '—')}</td>
+            </tr>`;
+          })
+          .join('')}</tbody></table>`
+      : '<p class="muted">暂无上报</p>';
+  }
 }
 
 /** 上个周期报表页专用加载。 */
@@ -3966,7 +4193,7 @@ els.btnPreloadPrevCycle?.addEventListener('click', async () => {
 document.querySelector('.reports-nav')?.addEventListener('click', (event) => {
   const btn = event.target.closest('button[data-report]');
   if (!btn) return;
-  setReportKind(/** @type {'overview' | 'prev'} */ (btn.dataset.report || 'overview'));
+  setReportKind(/** @type {'overview' | 'presence' | 'prev'} */ (btn.dataset.report || 'overview'));
 });
 document.querySelector('.logs-nav')?.addEventListener('click', (event) => {
   const btn = event.target.closest('button[data-log]');

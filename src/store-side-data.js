@@ -319,7 +319,9 @@ function createSqliteApi(ctx) {
     async listReportHostsSince(sinceIso) {
       return getAll(
         `SELECT member_id, min(hostname) AS hostname, operator_username, max(created_at) AS last_at,
-                max(CASE WHEN plugin_build = 'cursor-hook' THEN created_at END) AS hook_at
+                max(CASE WHEN plugin_build = 'cursor-hook' THEN created_at END) AS hook_at,
+                sum(CASE WHEN plugin_build = 'cursor-hook' THEN 1 ELSE 0 END) AS hook_count,
+                sum(CASE WHEN plugin_build = 'cursor-hook' THEN 0 ELSE 1 END) AS ide_count
          FROM report_events
          WHERE ok = 1 AND member_id IS NOT NULL AND hostname IS NOT NULL AND created_at >= ?
          GROUP BY member_id, lower(hostname), operator_username`,
@@ -807,7 +809,9 @@ function createPgApi(ctx) {
     async listReportHostsSince(sinceIso) {
       const { rows } = await query(
         `SELECT member_id, min(hostname) AS hostname, operator_username, max(created_at) AS last_at,
-                max(CASE WHEN plugin_build = 'cursor-hook' THEN created_at END) AS hook_at
+                max(CASE WHEN plugin_build = 'cursor-hook' THEN created_at END) AS hook_at,
+                sum(CASE WHEN plugin_build = 'cursor-hook' THEN 1 ELSE 0 END) AS hook_count,
+                sum(CASE WHEN plugin_build = 'cursor-hook' THEN 0 ELSE 1 END) AS ide_count
          FROM report_events
          WHERE ok IS TRUE AND member_id IS NOT NULL AND hostname IS NOT NULL AND created_at >= $1
          GROUP BY member_id, lower(hostname), operator_username`,
@@ -1089,6 +1093,8 @@ function createFileApi(ctx) {
           operatorUsername: r.operatorUsername ?? null,
           lastAt: r.createdAt,
           hookAt: r.pluginBuild === 'cursor-hook' ? r.createdAt : null,
+          hookCount: r.pluginBuild === 'cursor-hook' ? 1 : 0,
+          ideCount: r.pluginBuild === 'cursor-hook' ? 0 : 1,
         }));
     },
 
@@ -1498,6 +1504,8 @@ function reportHostFromDb(row) {
     operatorUsername: row.operator_username ?? null,
     lastAt: toIso(row.last_at),
     hookAt: toIso(row.hook_at),
+    hookCount: Number(row.hook_count) || 0,
+    ideCount: Number(row.ide_count) || 0,
   };
 }
 

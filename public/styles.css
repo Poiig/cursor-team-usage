@@ -289,6 +289,15 @@ h3 {
   color: var(--red);
 }
 
+.rank-table td.zero-anomaly {
+  color: var(--red);
+  font-weight: 650;
+}
+
+#presenceAnomalyCard {
+  margin-top: 12px;
+}
+
 .stat .note {
   margin: 2px 0 0;
   color: var(--muted);

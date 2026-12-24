@@ -17,6 +17,8 @@ export const GROK_BOT_DEVICE = 'Grok Bot';
  *   hosts: Map<string, { hostname: string, users: Set<string>, lastAt: number }>,
  *   users: Set<string>,
  *   grokBotAt: number | null,
+ *   hookReports: number,
+ *   ideReports: number,
  * }} ComputerUsageEntry
  */
 
@@ -26,9 +28,9 @@ let cache = null;
 /**
  * 各账号近 24 小时用过的不同电脑。Cursor 按账号限制滚动 24 小时内的设备数，
  * 超限会直接拒绝登录，所以要在换号前挡住，而不是等登录失败。
- * 只有 Cursor hook 上报过的主机才算真正用上了：IDE 定时上报在被 Cursor 拒绝时照样会发，不能当证据。
- * 刚切进来还没 hook 的主机先占位 30 分钟，防止并发切入一起超限；
- * 超时仍没 hook、已切去别的号或已离开席位的，视为没用上，不占名额。
+ * hook 上报和 IDE 定时上报都算用过：机器挂着号过夜时往往只有 IDE 续报，漏计会把名额看少。
+ * 刚切进来还没上报的主机先占位 30 分钟，防止并发切入一起超限；
+ * 超时仍没上报、已切去别的号或已离开席位的，视为没用上，不占名额。
  * Grok Bot 在云端跑，官方同样记作一台设备，按用量事件里的 grok-bot 模型判断。
  * @param {{ fresh?: boolean, nowMs?: number }} [opts]
  */
@@ -42,10 +44,12 @@ export async function loadComputerUsage(opts = {}) {
     listGrokBotMembersSince(sinceMs),
     loadAccountPresenceMap(),
   ]);
-  /** @type {Map<string, { memberId: string, hostname: string, users: Set<string>, lastAt: number, hookAt: number, switchAt: number }>} */
+  /** @type {Map<string, { memberId: string, hostname: string, users: Set<string>, lastAt: number, reportAt: number, switchAt: number }>} */
   const candidates = new Map();
   /** 每台主机最近一次成功切到的账号，用来判断切进来之后是否又切走了 */
   const latestSwitchByHost = new Map();
+  /** @type {Map<string, { hookReports: number, ideReports: number }>} */
+  const reportCounts = new Map();
   const touch = (memberId, hostname, username, atMs) => {
     const name = String(hostname || '').trim();
     const key = name.toLowerCase();
@@ -53,7 +57,7 @@ export async function loadComputerUsage(opts = {}) {
     const id = `${memberId}\n${key}`;
     let c = candidates.get(id);
     if (!c) {
-      c = { memberId, hostname: name, users: new Set(), lastAt: 0, hookAt: 0, switchAt: 0 };
+      c = { memberId, hostname: name, users: new Set(), lastAt: 0, reportAt: 0, switchAt: 0 };
       candidates.set(id, c);
     }
     if (atMs > c.lastAt) c.lastAt = atMs;
@@ -62,9 +66,13 @@ export async function loadComputerUsage(opts = {}) {
     return c;
   };
   for (const r of reports) {
-    const c = touch(r.memberId, r.hostname, r.operatorUsername, Date.parse(r.lastAt) || 0);
-    const hookAt = Date.parse(r.hookAt || '') || 0;
-    if (c && hookAt > c.hookAt) c.hookAt = hookAt;
+    const atMs = Date.parse(r.lastAt) || 0;
+    const c = touch(r.memberId, r.hostname, r.operatorUsername, atMs);
+    if (c && atMs > c.reportAt) c.reportAt = atMs;
+    const counts = reportCounts.get(r.memberId) || { hookReports: 0, ideReports: 0 };
+    counts.hookReports += Number(r.hookCount) || 0;
+    counts.ideReports += Number(r.ideCount) || 0;
+    reportCounts.set(r.memberId, counts);
   }
   for (const log of switches) {
     if (log.status !== 'success') continue;
@@ -82,7 +90,8 @@ export async function loadComputerUsage(opts = {}) {
   const entryOf = (memberId) => {
     let entry = usage.get(memberId);
     if (!entry) {
-      entry = { hosts: new Map(), users: new Set(), grokBotAt: null };
+      const counts = reportCounts.get(memberId) || { hookReports: 0, ideReports: 0 };
+      entry = { hosts: new Map(), users: new Set(), grokBotAt: null, ...counts };
       usage.set(memberId, entry);
     }
     return entry;
@@ -94,7 +103,7 @@ export async function loadComputerUsage(opts = {}) {
       nowMs - c.switchAt < PENDING_HOOK_MS &&
       latestSwitchByHost.get(key)?.memberId === c.memberId &&
       presence[key]?.memberId === c.memberId;
-    if (!c.hookAt && !pending) continue;
+    if (!c.reportAt && !pending) continue;
     const entry = entryOf(c.memberId);
     entry.hosts.set(key, { hostname: c.hostname, users: c.users, lastAt: c.lastAt });
     for (const u of c.users) entry.users.add(u);
@@ -141,6 +150,8 @@ export function computerQuotaFields(entry) {
   return {
     computers24h: deviceCount(entry),
     computerHosts24h: entry?.grokBotAt ? [...hostNames, GROK_BOT_DEVICE] : hostNames,
+    hookReports24h: entry?.hookReports || 0,
+    ideReports24h: entry?.ideReports || 0,
   };
 }
 

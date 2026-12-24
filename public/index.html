@@ -140,6 +140,7 @@
         <div class="reports-layout">
           <nav class="reports-nav" aria-label="报表类型">
             <button type="button" class="reports-nav-item active" data-report="overview">当前概览</button>
+            <button type="button" class="reports-nav-item admin-only hidden" data-report="presence">上报</button>
             <button type="button" class="reports-nav-item" data-report="prev">上个周期</button>
           </nav>
           <div class="reports-main">
@@ -211,6 +212,54 @@
                 <article class="chart-card">
                   <h3>按人切换量</h3>
                   <div id="chartSwitchByUser" class="chart-box chart-box--scroll"></div>
+                </article>
+              </div>
+            </div>
+
+            <div class="reports-pane hidden" data-report-pane="presence" id="presenceReport">
+              <p class="chart-note" id="presenceReportNote">
+                仅管理员可见。Hook 在打开会话时上报，IDE 约每 10 分钟备份上报。工作日白天、或一边有上报另一边为 0，会标成异常。
+              </p>
+              <div class="stats report-kpis" id="presenceReportKpis"></div>
+              <article class="chart-card chart-card--wide" id="presenceAnomalyCard">
+                <h3>异常</h3>
+                <div class="table-wrap" id="presenceAnomalyTable"></div>
+              </article>
+              <div class="charts report-charts">
+                <article class="chart-card chart-card--wide">
+                  <h3>每日上报次数</h3>
+                  <div class="table-wrap" id="presenceDailyTable"></div>
+                </article>
+                <article class="chart-card">
+                  <h3>IDE 每日上报</h3>
+                  <div id="chartPresenceDailyIde" class="chart-box"></div>
+                </article>
+                <article class="chart-card">
+                  <h3>Hook 每日上报</h3>
+                  <div id="chartPresenceDailyHook" class="chart-box"></div>
+                </article>
+                <article class="chart-card">
+                  <h3>IDE 时段频率（近几日各小时合计）</h3>
+                  <p class="chart-note">横轴 0–23 点。柱高是该小时累计次数。</p>
+                  <div id="chartPresenceHourIde" class="chart-box"></div>
+                </article>
+                <article class="chart-card">
+                  <h3>Hook 时段频率（近几日各小时合计）</h3>
+                  <p class="chart-note">横轴 0–23 点。柱高是该小时累计次数。</p>
+                  <div id="chartPresenceHourHook" class="chart-box"></div>
+                </article>
+                <article class="chart-card chart-card--wide">
+                  <h3>时段上报频率</h3>
+                  <p class="chart-note">今日次数看当天节奏；日均是窗口内该小时合计除以天数。</p>
+                  <div class="table-wrap" id="presenceHourTable"></div>
+                </article>
+                <article class="chart-card chart-card--wide">
+                  <h3>按使用人</h3>
+                  <div class="table-wrap" id="presenceUserTable"></div>
+                </article>
+                <article class="chart-card chart-card--wide">
+                  <h3>按主机</h3>
+                  <div class="table-wrap" id="presenceHostTable"></div>
                 </article>
               </div>
             </div>

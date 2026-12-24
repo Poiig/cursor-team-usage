@@ -19,3 +19,8 @@ export async function listReportEvents(limit = 200) {
   const n = Math.max(1, Math.min(1000, Number(limit) || 200));
   return listStoredReportEvents(n);
 }
+
+/** 报表统计要扫保留期内全部上报，不受日志页 1000 条上限限制。 */
+export async function listReportEventsForStats() {
+  return listStoredReportEvents(REPORT_EVENTS_MAX);
+}

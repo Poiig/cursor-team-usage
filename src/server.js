@@ -177,7 +177,9 @@ import {
   recordPluginReport,
 } from './plugin-clients.js';
 import { recordPluginUpgrade } from './plugin-upgrade.js';
-import { listReportEvents, recordReportEvent } from './report-log.js';
+import { listReportEvents, listReportEventsForStats, recordReportEvent } from './report-log.js';
+import { buildPresenceReport, PRESENCE_REPORT_DAYS } from './presence-report.js';
+import { REPORT_EVENTS_MAX } from './store-side-data.js';
 import { pushSwitchApprovalNotice, runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
 import { getPersonDetail } from './people.js';
 import {
@@ -2134,6 +2136,32 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         preload: result,
         report: buildPreviousCycleReport(members),
+      });
+    }
+
+    if (method === 'GET' && pathname === '/api/reports/presence') {
+      await assertAdmin(req);
+      const aliasByUser = await operatorAliasByUser();
+      const report = buildPresenceReport(await listReportEventsForStats(), {
+        days: PRESENCE_REPORT_DAYS,
+        retainedMax: REPORT_EVENTS_MAX,
+        plugins: await listPluginClientViews(),
+      });
+      const labelOf = (username) => formatLogOperatorLabel(username, aliasByUser) || username;
+      return sendJson(res, 200, {
+        ...report,
+        users: report.users.map((row) => ({
+          ...row,
+          operatorLabel: labelOf(row.username),
+        })),
+        hosts: report.hosts.map((row) => ({
+          ...row,
+          operatorLabel: labelOf(row.username),
+        })),
+        anomalies: report.anomalies.map((row) => ({
+          ...row,
+          operatorLabel: row.username ? labelOf(row.username) : null,
+        })),
       });
     }
 

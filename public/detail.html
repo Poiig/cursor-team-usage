@@ -53,7 +53,8 @@
           <div class="person-sections">
             <article class="chart-card">
               <h3 id="deviceTitle">近 24 小时设备</h3>
-              <p class="muted person-hint">Grok Build 按账号限制 24 小时内登录的设备数，Grok Bot 也算一台。只统计 hook 上报过的电脑，刚切入的先占位 30 分钟，期间没 hook 或已离开就不再占名额；仅作展示，不拦截使用，达上限后其余设备须等滑出 24 小时窗口才不占名额。</p>
+              <p class="muted person-hint">Grok Build 按账号限制 24 小时内登录的设备数，Grok Bot 也算一台。hook 上报和 IDE 定时上报都计入；刚切入尚未上报的先占位 30 分钟，超时、已切走或已离开就不再占名额。仅作展示，不拦截使用，达上限后其余设备须等滑出 24 小时窗口才不占名额。</p>
+              <p class="muted person-hint" id="deviceReportStats"></p>
               <p class="muted person-hint" id="deviceNextSlot"></p>
               <div class="table-wrap">
                 <table class="data-table">

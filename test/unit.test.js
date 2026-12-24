@@ -3901,6 +3901,75 @@ test('上个周期分群：Pro / Pro+ / XAI；用量价值与按量花费拆分'
   assert.equal(report.cohorts.pro_plus.totals.billedDollars, 0.5);
 });
 
+test('上报报表：按日拆 IDE/Hook，并统计时段频率', async () => {
+  const { buildPresenceReport } = await import('../src/presence-report.js');
+  const nowMs = new Date(2026, 11, 24, 15, 30, 0).getTime();
+  const at = (day, hour, minute = 0) => new Date(2026, 11, day, hour, minute, 0).toISOString();
+  const report = buildPresenceReport(
+    [
+      { createdAt: at(24, 9), pluginBuild: '0.2.58', operatorUsername: 'alice', ok: true },
+      { createdAt: at(24, 9, 10), pluginBuild: 'cursor-hook', operatorUsername: 'alice', ok: true },
+      { createdAt: at(24, 10), pluginBuild: 'cursor-hook', operatorUsername: 'bob', ok: false },
+      { createdAt: at(23, 9), pluginBuild: '0.2.57', operatorUsername: 'alice', ok: true },
+      { createdAt: at(23, 21), pluginBuild: 'cursor-hook', operatorUsername: 'bob', ok: true },
+      { createdAt: at(16, 9), pluginBuild: '0.2.51', operatorUsername: 'alice', ok: true },
+      { createdAt: 'bad', pluginBuild: 'cursor-hook', operatorUsername: 'bob', ok: true },
+    ],
+    { nowMs, days: 7, retainedMax: 3000 },
+  );
+  assert.equal(report.today.ide, 1);
+  assert.equal(report.today.hook, 2);
+  assert.equal(report.today.hookFail, 1);
+  assert.equal(report.yesterday.ide, 1);
+  assert.equal(report.yesterday.hook, 1);
+  assert.equal(report.window.ide, 2);
+  assert.equal(report.window.hook, 3);
+  assert.equal(report.daily.length, 7);
+  assert.equal(report.daily[0].date, '2026-12-18');
+  assert.equal(report.daily.at(-1).date, '2026-12-24');
+  assert.equal(report.hourly[9].ide, 2);
+  assert.equal(report.hourly[9].hook, 1);
+  assert.equal(report.hourly[9].idePerDay, 0.3);
+  assert.equal(report.hourly[10].hook, 1);
+  assert.equal(report.todayHourly[9].ide, 1);
+  assert.equal(report.todayHourly[9].hook, 1);
+  assert.equal(report.peakHour, 9);
+  assert.equal(report.users.find((u) => u.username === 'alice')?.todayIde, 1);
+  assert.equal(report.users.find((u) => u.username === 'alice')?.windowHook, 1);
+  assert.equal(report.truncated, false);
+  assert.equal(report.retained, 6);
+  // 15:30 时 9–15 点已过观察窗；样例只在 9/10/21 点有数，工作日白天其余整点 IDE 为 0 算异常
+  assert.equal(report.todayHourly[11].ideZeroAnomaly, true);
+  assert.equal(report.todayHourly[8].hookZeroAnomaly, false);
+
+  const missing = buildPresenceReport(
+    [
+      { createdAt: at(24, 11), pluginBuild: '0.2.58', operatorUsername: 'jane', hostname: 'PC-J', ok: true },
+      { createdAt: at(24, 11, 5), pluginBuild: 'cursor-hook', operatorUsername: 'bob', hostname: 'PC-B', ok: true },
+    ],
+    {
+      nowMs,
+      days: 7,
+      retainedMax: 3000,
+      plugins: {
+        jane: { online: true, hostname: 'PC-J' },
+        bob: { online: true, hostname: 'PC-B' },
+        iris: { online: true, hostname: 'PC-I' },
+      },
+    },
+  );
+  assert.equal(missing.users.find((u) => u.username === 'jane')?.anomaly, 'hook_missing');
+  assert.equal(missing.users.find((u) => u.username === 'bob')?.anomaly, 'ide_missing');
+  assert.equal(missing.users.find((u) => u.username === 'iris')?.anomaly, 'online_silent');
+  assert.ok(missing.anomalyCount >= 3);
+
+  const truncated = buildPresenceReport(
+    [{ createdAt: at(24, 9), pluginBuild: 'cursor-hook', operatorUsername: 'alice', ok: true }],
+    { nowMs, days: 7, retainedMax: 1 },
+  );
+  assert.equal(truncated.truncated, true);
+});
+
 test('订阅报表：快照价签、公开标价、周期均用量与每美元 Tokens', async () => {
   const {
     parsePlanPriceUsd,
@@ -6360,7 +6429,7 @@ test('账号 24 小时电脑数：只做展示，不拦截使用；超额设备�
   assert.equal(devices.find((d) => d.hostname === 'a').releaseAt, new Date(1000 + DAY).toISOString());
 });
 
-test('loadComputerUsage：hook 确认才占名额，刚切入未 hook 占位 30 分钟，已离开或超时不算', async () => {
+test('loadComputerUsage：hook 或 IDE 上报占名额，刚切入未上报占位 30 分钟，已离开或超时不算', async () => {
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const pathMod = await import('node:path');
@@ -6437,23 +6506,29 @@ test('loadComputerUsage：hook 确认才占名额，刚切入未 hook 占位 30 
     );
     const usage = await loadComputerUsage({ fresh: true, nowMs });
     const fields = computerQuotaFields(usage.get('m1'));
-    assert.equal(fields.computers24h, 4);
+    assert.equal(fields.computers24h, 5);
     assert.ok(fields.computerHosts24h.includes('Grok Bot'));
+    assert.equal(fields.hookReports24h, 2);
+    assert.equal(fields.ideReports24h, 2);
     const devices = computerUsageDevices(usage.get('m1'));
-    // PC-D 切入 5 小时仍无 hook、PC-G 已离开席位、PC-IDE 只有 IDE 定时上报，均不占名额
+    // PC-D 切入 5 小时仍无上报、PC-G 已离开席位，均不占名额；PC-IDE 只有 IDE 定时上报也算
     assert.deepEqual(
       devices.map((d) => d.hostname),
-      ['PC-F', 'PC-A', 'Grok Bot', 'PC-B'],
+      ['PC-F', 'PC-A', 'PC-IDE', 'Grok Bot', 'PC-B'],
     );
     assert.equal(computerQuotaFields(usage.get('m2')).computers24h, 0);
+    assert.equal(computerQuotaFields(usage.get('m2')).hookReports24h, 0);
+    assert.equal(computerQuotaFields(usage.get('m2')).ideReports24h, 0);
 
     // 管理员删除 PC-A 的使用记录后不再占名额，24 小时外的旧记录保留
     await store.deleteHostActivitySince('m1', 'pc-a', at(24));
     const afterDelete = await loadComputerUsage({ fresh: true, nowMs });
     assert.deepEqual(
       computerUsageDevices(afterDelete.get('m1')).map((d) => d.hostname),
-      ['PC-F', 'Grok Bot', 'PC-B'],
+      ['PC-F', 'PC-IDE', 'Grok Bot', 'PC-B'],
     );
+    assert.equal(computerQuotaFields(afterDelete.get('m1')).hookReports24h, 1);
+    assert.equal(computerQuotaFields(afterDelete.get('m1')).ideReports24h, 1);
     assert.ok((await store.listReportHostsSince(at(48))).some((r) => r.hostname === 'PC-OLD'));
   } finally {
     const sqlite = await import('../src/store-sqlite.js');
