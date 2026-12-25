@@ -211,6 +211,33 @@ function copyHookScripts(extensionRoot, opts) {
  * @param {{ platform?: string, home?: string }} [opts]
  * @returns {string}
  */
+/**
+ * 看本机 hook 文件和 hooks.json 是否还挂着我们的命令。校验时不改文件。
+ * @param {{ platform?: string, home?: string }} [opts]
+ */
+export function inspectPresenceUserHooks(opts = {}) {
+  const home = opts.home || os.homedir();
+  const platform = opts.platform || process.platform;
+  const dir = presenceHookDir(home);
+  const command = presenceUserHookCommand(dir, platform);
+  /** @type {string[]} */
+  const missingFiles = [];
+  for (const name of HOOK_FILES) {
+    if (!existsSync(path.join(dir, name))) missingFiles.push(name);
+  }
+  for (const name of HELPER_FILES) {
+    if (!existsSync(path.join(path.dirname(dir), name))) missingFiles.push(name);
+  }
+  let registered = false;
+  let hooksError = null;
+  try {
+    registered = userHooksAlreadyInstalled(readUserHooks(userHooksFile(home)), command);
+  } catch (e) {
+    hooksError = e instanceof Error ? e.message : String(e);
+  }
+  return { registered, command, missingFiles, hooksError, hookDir: dir };
+}
+
 export function syncPresenceUserHooks(extensionRoot, opts = {}) {
   const home = opts.home || os.homedir();
   const platform = opts.platform || process.platform;

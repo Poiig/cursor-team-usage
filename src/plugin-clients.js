@@ -1,6 +1,7 @@
 /** 每个看板用户最近一次安装 / 上报 / 心跳的插件状态。落存储驱动。 */
 
 import { isNewerVersion } from './extension-asset.js';
+import { cleanHookVerify } from './hook-verify.js';
 import {
   deletePluginClient,
   loadPluginClientsMap,
@@ -84,6 +85,7 @@ export function pluginClientView(row) {
     hostname: row.hostname || null,
     state: reportedAt ? 'reported' : 'installed',
     online: isPluginOnline(heartbeatAt),
+    hookVerify: row.hookVerify?.reason ? row.hookVerify : null,
   };
 }
 
@@ -178,6 +180,23 @@ export async function getPluginClientView(username) {
   if (!name) return null;
   const rows = await loadPluginClientsMap();
   return pluginClientView(rows[name] || null);
+}
+
+/**
+ * 记下最近一次 Hook 自检或执行失败，供上报报表看是没挂上还是脚本坏了。
+ * @param {string} username
+ * @param {{ ok?: unknown, reason?: unknown, detail?: unknown, source?: unknown }} info
+ */
+export async function recordPluginHookVerify(username, info) {
+  const name = String(username || '').trim();
+  const hookVerify = cleanHookVerify(info);
+  if (!name || !hookVerify) return null;
+  const rows = await loadPluginClientsMap();
+  const prev = rows[name];
+  if (!prev) return null;
+  const next = { ...prev, hookVerify };
+  await savePluginClient(name, next);
+  return pluginClientView(next);
 }
 
 /**

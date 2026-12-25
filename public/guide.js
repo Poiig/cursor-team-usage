@@ -126,7 +126,7 @@ function catalog(isAdmin) {
             {
               target: '.logs-nav',
               title: '管理员还能看更多日志',
-              text: '上报、插件升级、刷新、登录都在左侧切换。普通用户只看到切换记录。',
+              text: '上报、Hook 检查、插件升级、刷新、登录都在左侧切换。普通用户只看到切换记录。',
               demo: 'filter',
             },
           ]

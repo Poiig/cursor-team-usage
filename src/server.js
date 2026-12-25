@@ -173,6 +173,7 @@ import {
   listPluginClientViews,
   normalizePluginVersion,
   recordPluginHeartbeat,
+  recordPluginHookVerify,
   recordPluginInstall,
   recordPluginReport,
 } from './plugin-clients.js';
@@ -1347,6 +1348,7 @@ function requiresAdmin(pathname, method) {
   if (pathname === '/api/login-logs') return true;
   if (pathname === '/api/report-logs') return true;
   if (pathname === '/api/upgrade-logs') return true;
+  if (pathname === '/api/hook-verify-logs') return true;
   if (pathname === '/api/account-logs') return true;
   if (pathname === '/api/app-logs') return true;
   if (pathname === '/api/refresh-all' && method === 'POST') return true;
@@ -2082,6 +2084,17 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { logs });
     }
 
+    if (method === 'GET' && pathname === '/api/hook-verify-logs') {
+      await assertAdmin(req);
+      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
+      const aliasByUser = await operatorAliasByUser();
+      const logs = (await listAppLogs(limit, ['Hook校验'])).map((log) => ({
+        ...log,
+        operatorLabel: formatLogOperatorLabel(log.fields?.['使用人'], aliasByUser) || null,
+      }));
+      return sendJson(res, 200, { logs });
+    }
+
     if (method === 'GET' && pathname === '/api/reports/subscriptions') {
       await assertAdmin(req);
       const members = applyPresenceDisplayNames(
@@ -2400,6 +2413,54 @@ const server = http.createServer(async (req, res) => {
         operatorVerified: true,
         operatorError: null,
       });
+    }
+
+    // IDE 每日首次上报后，本机自检 Hook 把结论送回来
+    if (method === 'POST' && pathname === '/api/agent/hook-verify') {
+      assertAccessKey(req);
+      const body = await readBody(req);
+      const { username: operatorUsername, reason } = await checkOperator(
+        body?.operatorUsername,
+        body?.operatorProof,
+      );
+      if (!operatorUsername) {
+        await writeAppLog('Hook校验', {
+          步骤: '拒绝',
+          使用人: body?.operatorUsername || undefined,
+          主机名: body?.hostname || undefined,
+          原因: reason,
+        });
+        return sendJson(res, 401, {
+          error: `插件使用人校验失败（${reason}），请在看板重新安装插件`,
+          code: 'OPERATOR_PROOF',
+        });
+      }
+      const sourceRaw = String(body?.source || '').trim();
+      const source = sourceRaw === 'hook' || sourceRaw === 'ide' ? sourceRaw : 'ide';
+      const view = await recordPluginHookVerify(operatorUsername, {
+        ok: body?.ok === true,
+        reason: body?.reason,
+        detail: body?.detail,
+        source,
+      });
+      if (!view) {
+        return sendJson(res, 400, { error: '校验结论无效或尚未安装插件' });
+      }
+      await writeAppLog('Hook校验', {
+        使用人: operatorUsername,
+        主机名: body?.hostname || view.hostname || undefined,
+        来源: source === 'hook' ? 'Hook执行' : '每日检查',
+        事件:
+          String(body?.event || '')
+            .replace(/[\r\n]/g, '')
+            .trim()
+            .slice(0, 40) || undefined,
+        结果: body?.ok === true ? '通过' : '失败',
+        原因: body?.reason || undefined,
+        详情: body?.detail || undefined,
+        插件版本: body?.pluginVersion || undefined,
+      });
+      return sendJson(res, 200, { ok: true, hookVerify: view.hookVerify });
     }
 
     // 无本地 home 备份时：按成员表首次上报 hostname 找回本机原账号

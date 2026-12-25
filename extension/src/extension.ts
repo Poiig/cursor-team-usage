@@ -24,6 +24,7 @@ import {
 import { readLocalBridgePort, startLocalBridge } from './localBridge';
 import { registerEmbeddedCursorPlugin } from './cursorPlugin';
 import { ctuInfo, ctuWarn, pruneCtuLogsOnActivate } from './ctuLog';
+import { maybeVerifyHookDaily } from './hookVerify';
 import {
   markPresenceReportOk,
   shouldSkipPresenceReport,
@@ -139,6 +140,8 @@ async function doReport(
     updateStatus('正在切换账号，已跳过上报');
     return;
   }
+  // Hook 正常时 IDE 常被 10 分钟节流跳过，仍要做当天第一次检查
+  void maybeVerifyHookDaily(context, readReporterConfig());
   if (shouldSkipPresenceReport({ force })) {
     if (!silent) {
       ctuInfo('extension', '上报跳过：IDE 备份节流');

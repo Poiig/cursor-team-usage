@@ -1300,6 +1300,11 @@ tr.cycle-usage-selected td {
   height: 100%;
 }
 
+/* 筛选条和表格叠在同一栏，避免 Tab 贴住表头 */
+.logs-pane .filter-tabs {
+  margin-bottom: 8px;
+}
+
 .logs-table-wrap {
   max-height: min(70vh, 720px);
   overflow: auto;

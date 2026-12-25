@@ -161,6 +161,8 @@ const els = {
   btnSettingsCancel: document.getElementById('btnSettingsCancel'),
   switchLogBody: document.getElementById('switchLogBody'),
   reportLogBody: document.getElementById('reportLogBody'),
+  hookCheckLogBody: document.getElementById('hookCheckLogBody'),
+  hookCheckFilter: document.getElementById('hookCheckFilter'),
   upgradeLogBody: document.getElementById('upgradeLogBody'),
   loginLogBody: document.getElementById('loginLogBody'),
   refreshLogBody: document.getElementById('refreshLogBody'),
@@ -253,8 +255,12 @@ let currentUser = null;
 let switchLogsCache = [];
 /** @type {object[]} */
 let usersCache = [];
-/** @type {'switches' | 'reports' | 'upgrades' | 'refreshes' | 'accounts' | 'logins'} */
+/** @type {'switches' | 'reports' | 'hookChecks' | 'upgrades' | 'refreshes' | 'accounts' | 'logins' | 'ops'} */
 let activeLogKind = 'switches';
+/** @type {'all' | 'ok' | 'fail'} */
+let hookCheckResultFilter = 'all';
+/** @type {object[]} */
+let hookCheckLogsCache = [];
 let recommendedSwitchId = null;
 let currentCursorMemberId = null;
 let currentCursorChecked = false;
@@ -1538,7 +1544,7 @@ function setAccountStatusFilter(next) {
  * #/accounts[/ok|speeding|expiring|error|token][?sort=&q=] · #/reports[/presence|prev] · #/logs/<kind> · #/users · #/help
  */
 const ACCOUNT_FILTERS = new Set(['ok', 'speeding', 'expiring', 'error', 'token', 'archived']);
-const LOG_KINDS = new Set(['switches', 'reports', 'upgrades', 'refreshes', 'accounts', 'logins', 'ops']);
+const LOG_KINDS = new Set(['switches', 'reports', 'hookChecks', 'upgrades', 'refreshes', 'accounts', 'logins', 'ops']);
 const REPORT_KINDS = new Set(['overview', 'presence', 'prev']);
 /** @type {'overview' | 'presence' | 'prev'} */
 let activeReportKind = 'overview';
@@ -1757,7 +1763,7 @@ function loadActiveReport() {
   return loadReports();
 }
 
-/** @param {'switches' | 'reports' | 'upgrades' | 'refreshes' | 'accounts' | 'logins' | 'ops'} kind */
+/** @param {'switches' | 'reports' | 'hookChecks' | 'upgrades' | 'refreshes' | 'accounts' | 'logins' | 'ops'} kind */
 function setLogKind(kind) {
   const next =
     kind !== 'switches' && LOG_KINDS.has(kind)
@@ -2337,6 +2343,75 @@ function renderSwitchLogRows(logs) {
     .join('');
 }
 
+/** 拒绝和失败都算没过，方便日志页只看问题。 */
+function hookCheckPassed(log) {
+  const f = log?.fields || {};
+  if (String(f['步骤'] || '') === '拒绝') return false;
+  return String(f['结果'] || '') === '通过';
+}
+
+/** 按当前成功/失败筛选画出 Hook 检查表。 */
+function renderHookCheckLogs() {
+  if (!els.hookCheckLogBody) return;
+  els.hookCheckFilter?.querySelectorAll('.filter-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.result === hookCheckResultFilter);
+  });
+  const logs = hookCheckLogsCache.filter((log) => {
+    if (hookCheckResultFilter === 'ok') return hookCheckPassed(log);
+    if (hookCheckResultFilter === 'fail') return !hookCheckPassed(log);
+    return true;
+  });
+  els.hookCheckLogBody.innerHTML = logs.length
+    ? logs
+        .map((log) => {
+          const f = log.fields || {};
+          const rejected = String(f['步骤'] || '') === '拒绝';
+          const ok = hookCheckPassed(log);
+          const conclusion = rejected
+            ? '拒绝'
+            : hookVerifyLabel(f['原因']) || f['结果'] || '—';
+          const detail = rejected
+            ? f['原因'] || '—'
+            : [f['事件'], f['详情']].filter(Boolean).join(' · ') || '—';
+          return `<tr>
+            <td>${escapeHtml(formatDateTime(log.createdAt) || log.createdAt || '—')}</td>
+            <td>${escapeHtml(log.operatorLabel || f['使用人'] || '—')}</td>
+            <td>${escapeHtml(f['主机名'] || '—')}</td>
+            <td>${escapeHtml(f['来源'] || '每日检查')}</td>
+            <td><span class="badge ${ok ? 'ok' : 'danger'}">${escapeHtml(conclusion)}</span></td>
+            <td class="muted">${escapeHtml(detail)}</td>
+            <td>${escapeHtml(f['插件版本'] || '—')}</td>
+          </tr>`;
+        })
+        .join('')
+    : `<tr><td colspan="7" class="muted">${
+        hookCheckLogsCache.length ? '当前筛选下无记录' : '暂无 Hook 检查记录'
+      }</td></tr>`;
+}
+
+/** Hook 自检原因码转成日志/报表上的短句。 */
+function hookVerifyLabel(reason) {
+  const labels = {
+    script_ok: 'Hook 正常',
+    hooks_unregistered: 'Hook 未挂上',
+    files_missing: 'Hook 脚本缺失',
+    hooks_json: 'hooks.json 无法解析',
+    no_token: '脚本读不到登录态',
+    token_locked: '脚本解不开 Token',
+    token_expired: '本机票已过期',
+    no_db: '没有 state.vscdb',
+    no_build_info: '找不到插件配置',
+    node_too_old: 'Hook 用的 Node 过旧',
+    http_fail: '脚本连不上看板',
+    timeout: '脚本超时',
+    no_result: '脚本没有结论',
+    script_error: '脚本报错',
+    no_userid: '脚本读不到账号',
+  };
+  const key = String(reason || '').trim();
+  return key ? labels[key] || key : '';
+}
+
 /** 日志页：只拉当前侧栏这一类。第一次打开若等齐全部接口，空表会卡住半秒以上。 */
 let logsLoadSeq = 0;
 
@@ -2383,6 +2458,14 @@ async function loadLogs() {
             )
             .join('')
         : '<tr><td colspan="6" class="muted">暂无自动上报记录</td></tr>';
+      return;
+    }
+
+    if (kind === 'hookChecks' && els.hookCheckLogBody) {
+      const logs = (await api('/api/hook-verify-logs?limit=200'))?.logs || [];
+      if (seq !== logsLoadSeq) return;
+      hookCheckLogsCache = logs;
+      renderHookCheckLogs();
       return;
     }
 
@@ -2872,7 +2955,7 @@ function renderPresenceReport(report) {
     const cap = retainedMax ? `上报日志只保留最近 ${retainedMax} 条` : '上报日志有保留上限';
     const cut = report.truncated ? '，窗口开头可能已被裁掉' : '';
     els.presenceReportNote.textContent =
-      `仅管理员可见。Hook 在打开会话时上报，IDE 约每 10 分钟备份上报。${cap}${cut}` +
+      `仅管理员可见。Hook 在打开会话时上报，IDE 约每 10 分钟备份上报。每天第一次 IDE 上报会检查本机 Hook 是否挂上、脚本能否运行。${cap}${cut}` +
       (oldest ? `。当前最早一条 ${oldest}` : '') +
       `。统计近 ${days} 日；当前保留 ${retained} 条。工作日 9–18 点为 0，或一边有上报另一边为 0，标成异常。`;
   }
@@ -2924,6 +3007,16 @@ function renderPresenceReport(report) {
   const zeroCell = (n, bad) => {
     const v = Number(n) || 0;
     return bad && v === 0 ? `<td class="zero-anomaly">0</td>` : `<td>${v}</td>`;
+  };
+
+  /** 每日 IDE 自检结论，挂在状态旁边。 */
+  const hookVerifyNote = (verify) => {
+    if (!verify?.reason) return '';
+    const text = hookVerifyLabel(verify.reason);
+    const when = verify.at ? formatDateTime(verify.at) || verify.at : '';
+    const title = [text, verify.detail, when].filter(Boolean).join(' · ');
+    const cls = verify.ok ? 'ok' : 'danger';
+    return ` <span class="badge ${cls}" title="${escapeHtml(title)}">${escapeHtml(text)}</span>`;
   };
 
   const daily = Array.isArray(report.daily) ? report.daily : [];
@@ -3016,7 +3109,7 @@ function renderPresenceReport(report) {
                 : '<span class="muted">—</span>';
             return `<tr>
               <td>${escapeHtml(row.operatorLabel || row.username || '—')}</td>
-              <td>${status}</td>
+              <td>${status}${hookVerifyNote(row.hookVerify)}</td>
               ${zeroCell(row.todayIde, row.anomaly === 'ide_missing' || row.anomaly === 'online_silent')}
               ${zeroCell(row.todayHook, row.anomaly === 'hook_missing' || row.anomaly === 'online_silent')}
               ${zeroCell(windowIde, row.anomaly === 'window_silent')}
@@ -3045,7 +3138,7 @@ function renderPresenceReport(report) {
             return `<tr>
               <td>${escapeHtml(row.hostname || '—')}</td>
               <td>${escapeHtml(row.operatorLabel || row.username || '—')}</td>
-              <td>${status}</td>
+              <td>${status}${hookVerifyNote(row.hookVerify)}</td>
               ${zeroCell(row.todayIde, row.anomaly === 'ide_missing' || row.anomaly === 'online_silent')}
               ${zeroCell(row.todayHook, row.anomaly === 'hook_missing' || row.anomaly === 'online_silent')}
               <td>${Number(row.windowIde) || 0}</td>
@@ -4227,6 +4320,13 @@ document.querySelector('.logs-nav')?.addEventListener('click', (event) => {
   const btn = event.target.closest('button[data-log]');
   if (!btn) return;
   navigate('logs', btn.dataset.log || 'switches');
+});
+els.hookCheckFilter?.addEventListener('click', (event) => {
+  const btn = event.target.closest('button[data-result]');
+  if (!btn) return;
+  const next = btn.dataset.result;
+  hookCheckResultFilter = next === 'ok' || next === 'fail' ? next : 'all';
+  renderHookCheckLogs();
 });
 els.btnAddUser?.addEventListener('click', () => openUserDialog());
 els.btnInstallExtension?.addEventListener('click', () => oneClickInstallExtension());

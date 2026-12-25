@@ -311,6 +311,7 @@ export function buildPresenceReport(events, opts = {}) {
       lastHookAt: user.lastHookAt,
       hostCount: user.hosts.size,
       online: Boolean(pluginView?.online),
+      hookVerify: pluginView?.hookVerify || null,
       anomaly: anomaly?.code || null,
       anomalyText: anomaly?.text || null,
     };
@@ -322,7 +323,13 @@ export function buildPresenceReport(events, opts = {}) {
         (p) => String(p?.hostname || '').toLowerCase() === host.hostname.toLowerCase(),
       ) || null;
     const anomaly = channelAnomaly(host, plugin);
-    return { ...host, online: Boolean(plugin?.online), anomaly: anomaly?.code || null, anomalyText: anomaly?.text || null };
+    return {
+      ...host,
+      online: Boolean(plugin?.online),
+      hookVerify: plugin?.hookVerify || null,
+      anomaly: anomaly?.code || null,
+      anomalyText: anomaly?.text || null,
+    };
   });
 
   const anomalies = [

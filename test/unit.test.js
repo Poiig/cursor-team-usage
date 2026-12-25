@@ -2449,8 +2449,24 @@ test('插件使用人签名与版本展示', async () => {
   assert.equal(reported.online, true);
   assert.ok(reported.heartbeatAt);
   await recordPluginReport(name, { version: '<bad>', build: 'def' });
+  const { recordPluginHookVerify } = await import('../src/plugin-clients.js');
+  const verified = await recordPluginHookVerify(name, {
+    ok: false,
+    reason: 'hooks_unregistered',
+    detail: '未挂上',
+  });
+  assert.equal(verified?.hookVerify?.reason, 'hooks_unregistered');
+  const hookFailed = await recordPluginHookVerify(name, {
+    ok: false,
+    reason: 'no_token',
+    detail: '读不到 accessToken',
+    source: 'hook',
+  });
+  assert.equal(hookFailed?.hookVerify?.source, 'hook');
   const views = await listPluginClientViews();
   assert.equal(views[name].version, '0.2.8');
+  assert.equal(views[name].hookVerify?.reason, 'no_token');
+  assert.equal(views[name].hookVerify?.source, 'hook');
   await forgetPluginClient(name);
   const left = await listPluginClientViews();
   assert.equal(left[name], undefined);
@@ -3980,6 +3996,72 @@ test('上报报表：按日拆 IDE/Hook，并统计时段频率', async () => {
     { nowMs, days: 7, retainedMax: 1 },
   );
   assert.equal(truncated.truncated, true);
+
+  const verified = buildPresenceReport(
+    [{ createdAt: at(24, 11), pluginBuild: '0.2.59', operatorUsername: 'jane', hostname: 'PC-J', ok: true }],
+    {
+      nowMs,
+      days: 7,
+      plugins: {
+        jane: {
+          online: true,
+          hostname: 'PC-J',
+          hookVerify: { at: at(24, 11), ok: false, reason: 'hooks_unregistered', detail: '未挂上' },
+        },
+      },
+    },
+  );
+  assert.equal(verified.users.find((u) => u.username === 'jane')?.hookVerify?.reason, 'hooks_unregistered');
+  assert.equal(verified.hosts.find((h) => h.hostname === 'PC-J')?.hookVerify?.ok, false);
+});
+
+test('Hook 自检结论清洗，以及 hooks.json 未挂上能被看出来', async () => {
+  const { cleanHookVerify } = await import('../src/hook-verify.js');
+  assert.equal(cleanHookVerify({}), null);
+  assert.equal(cleanHookVerify({ ok: true, reason: 'script_ok', detail: 'node=22\nfoo' })?.detail, 'node=22 foo');
+  assert.equal(cleanHookVerify({ ok: 'yes', reason: 'script_ok' })?.ok, false);
+  assert.equal(cleanHookVerify({ ok: false, reason: 'no_token', source: 'hook' })?.source, 'hook');
+  assert.equal(cleanHookVerify({ ok: true, reason: 'script_ok', source: 'ide' })?.source, 'ide');
+  assert.equal(cleanHookVerify({ ok: false, reason: 'no_token', source: 'other' })?.source, null);
+
+  const { hookErrorReportDue } = await import('../extension/cursor-plugin/hooks/ctu-hook-report.mjs');
+  const now = Date.parse('2026-12-25T10:00:00.000Z');
+  assert.equal(hookErrorReportDue('no_token', '', ''), true);
+  assert.equal(hookErrorReportDue('no_token', 'http_fail', '2026-12-25T09:59:00.000Z', now), true);
+  assert.equal(hookErrorReportDue('no_token', 'no_token', '2026-12-25T09:55:00.000Z', now), false);
+  assert.equal(hookErrorReportDue('no_token', 'no_token', '2026-12-25T09:49:00.000Z', now), true);
+
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { inspectPresenceUserHooks, presenceHookDir, syncPresenceUserHooks, userHooksFile } =
+    await import('../extension/presence-user-hooks.mjs');
+  const home = mkdtempSync(path.join(tmpdir(), 'ctu-hook-inspect-'));
+  const ext = path.join(home, 'ext');
+  mkdirSync(path.join(ext, 'cursor-plugin', 'hooks'), { recursive: true });
+  writeFileSync(path.join(ext, 'cursor-plugin', 'hooks', 'ctu-hook-report.mjs'), 'x');
+  writeFileSync(path.join(ext, 'cursor-plugin', 'hooks', 'run-report.sh'), '#!/bin/sh\n');
+  writeFileSync(path.join(ext, 'cursor-plugin', 'hooks', 'run-report.cmd'), '@echo off\n');
+  writeFileSync(path.join(ext, 'presence-skip.mjs'), '');
+  writeFileSync(path.join(ext, 'ctu-file-log.mjs'), '');
+  writeFileSync(path.join(ext, 'presence-hooks-config.mjs'), '');
+  writeFileSync(path.join(ext, 'presence-user-hooks.mjs'), '');
+  try {
+    const missing = inspectPresenceUserHooks({ home, platform: 'darwin' });
+    assert.equal(missing.registered, false);
+    assert.ok(missing.missingFiles.includes('ctu-hook-report.mjs'));
+    syncPresenceUserHooks(ext, { home, platform: 'darwin' });
+    const ok = inspectPresenceUserHooks({ home, platform: 'darwin' });
+    assert.equal(ok.registered, true);
+    assert.deepEqual(ok.missingFiles, []);
+    writeFileSync(userHooksFile(home), JSON.stringify({ version: 1, hooks: {} }));
+    const gone = inspectPresenceUserHooks({ home, platform: 'darwin' });
+    assert.equal(gone.registered, false);
+    assert.equal(gone.missingFiles.length, 0);
+    assert.ok(presenceHookDir(home).includes('ctu-presence'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test('订阅报表：快照价签、公开标价、周期均用量与每美元 Tokens', async () => {
@@ -4712,6 +4794,8 @@ test('Hook 启动脚本优先 helper Node，PATH Node 要能读库', async () =>
   assert.match(mjs, /skip: Token 解不开/);
   assert.match(mjs, /reexecIfNoSqlite/);
   assert.match(mjs, /stdio: 'inherit'/);
+  assert.match(mjs, /source: 'hook'/);
+  assert.match(mjs, /fail-report:/);
 });
 
 test('Hook 批处理入口必须 CRLF，否则 cmd.exe 解析错乱、上报不触发', async () => {

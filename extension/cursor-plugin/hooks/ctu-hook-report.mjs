@@ -63,6 +63,13 @@ const HOOK_DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = fileURLToPath(import.meta.url);
 const DATA_DIR = CTU_DATA_DIR;
 const STATE = path.join(DATA_DIR, 'report.state.json');
+const VERIFY_RESULT = path.join(DATA_DIR, 'hook-verify.json');
+/** IDE 每日首次上报时拉起本脚本做自检，不写席位。 */
+const VERIFYING = process.env.CTU_HOOK_VERIFY === '1';
+/** 同一失败原因 10 分钟内不重复上报，避免 sessionStart/workspaceOpen 刷屏。 */
+const HOOK_ERROR_REPORT_MS = 10 * 60 * 1000;
+/** 当前 Hook 事件名，失败上报时带上便于对日志。 */
+let currentHookEvent = process.env.CTU_HOOK_EVENT || '';
 const UPDATE_LOCK = path.join(DATA_DIR, 'update.lock');
 const UPDATE_CHECK_MS =
   Number(process.env.CTU_HOOK_UPDATE_CHECK_MS) || HOOK_UPDATE_CHECK_MIN_INTERVAL_MS;
@@ -487,6 +494,122 @@ function writeState(patch) {
   ensureDataDir();
   const next = { ...readState(), ...patch };
   writeFileSync(STATE, JSON.stringify(next) + '\n');
+}
+
+/**
+ * 真实执行失败是否该再报一次。原因变了立刻报，同因冷却期内跳过。
+ * @param {unknown} reason
+ * @param {unknown} lastReason
+ * @param {unknown} lastAt
+ * @param {number} [now]
+ */
+export function hookErrorReportDue(reason, lastReason, lastAt, now = Date.now()) {
+  if (String(lastReason || '') !== String(reason || '')) return true;
+  const at = Date.parse(String(lastAt || ''));
+  return !Number.isFinite(at) || now - at >= HOOK_ERROR_REPORT_MS;
+}
+
+/**
+ * 真实 Hook 跑失败时报到看板。不写席位、不写自检结果文件，免得和每日检查抢同一份结论。
+ * @param {string} reason
+ * @param {string} [detail]
+ */
+async function reportHookRuntimeFailure(reason, detail) {
+  const state = readState();
+  if (!hookErrorReportDue(reason, state.lastHookErrorReason, state.lastHookErrorAt)) {
+    log(`fail-report: 跳过重复 ${reason}`);
+    return;
+  }
+  const build = findBuildInfo();
+  if (!build) {
+    log('fail-report: 无 build-info，无法上报');
+    return;
+  }
+  try {
+    const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
+    const { ok, status, data } = await postJson(
+      `${apiBaseUrl}/api/agent/hook-verify`,
+      {
+        'Content-Type': 'application/json',
+        'X-Access-Key': String(build.accessKey),
+      },
+      {
+        operatorUsername: build.operatorUsername,
+        operatorProof: build.operatorProof,
+        hostname: os.hostname(),
+        pluginVersion: build.version,
+        ok: false,
+        reason: String(reason || 'script_error'),
+        detail: String(detail || '').slice(0, 240),
+        source: 'hook',
+        event: currentHookEvent || undefined,
+      },
+      15000,
+    );
+    if (!ok) {
+      log(`fail-report: HTTP ${status} ${data.error || data.code || ''}`);
+      return;
+    }
+    writeState({
+      lastHookErrorAt: new Date().toISOString(),
+      lastHookErrorReason: String(reason || 'script_error'),
+    });
+    log(`fail-report: 已上报 ${reason}`);
+  } catch (e) {
+    log(`fail-report: ${e?.message || e}`);
+  }
+}
+
+/**
+ * 自检结论落盘并报到看板。IDE 读这份文件，脚本自己 POST 失败时还能补送。
+ * 真实跑失败也走这里转到运行失败上报。
+ * @param {boolean} ok
+ * @param {string} reason
+ * @param {string} [detail]
+ */
+async function finishVerify(ok, reason, detail) {
+  if (!VERIFYING) {
+    if (!ok) await reportHookRuntimeFailure(reason, detail);
+    return;
+  }
+  const row = {
+    at: new Date().toISOString(),
+    ok: Boolean(ok),
+    reason: String(reason || 'unknown'),
+    detail: String(detail || '').slice(0, 240),
+    node: process.versions.node,
+  };
+  try {
+    ensureDataDir();
+    writeFileSync(VERIFY_RESULT, `${JSON.stringify(row)}\n`);
+  } catch {
+    /* 写不出结果时 IDE 会按无结论上报 */
+  }
+  const build = findBuildInfo();
+  if (!build) return;
+  try {
+    const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
+    await postJson(
+      `${apiBaseUrl}/api/agent/hook-verify`,
+      {
+        'Content-Type': 'application/json',
+        'X-Access-Key': String(build.accessKey),
+      },
+      {
+        operatorUsername: build.operatorUsername,
+        operatorProof: build.operatorProof,
+        hostname: os.hostname(),
+        pluginVersion: build.version,
+        ok: row.ok,
+        reason: row.reason,
+        detail: row.detail,
+        source: 'ide',
+      },
+      15000,
+    );
+  } catch (e) {
+    log(`verify: 结论上报失败 ${e?.message || e}`);
+  }
 }
 
 /**
@@ -975,6 +1098,7 @@ function refreshInstalledHookScripts(remoteVer) {
 async function main() {
   if (nodeMajor() < MIN_NODE_MAJOR) {
     log(`skip: Node ${process.versions.node} < ${MIN_NODE_MAJOR}（${process.execPath}）`);
+    await finishVerify(false, 'node_too_old', `Node ${process.versions.node}`);
     return;
   }
 
@@ -985,19 +1109,22 @@ async function main() {
     /* ignore */
   }
 
-  const hook = await readStdin();
+  const hook = VERIFYING ? null : await readStdin();
   const event = hook?.hook_event_name || process.env.CTU_HOOK_EVENT || 'manual';
+  currentHookEvent = String(event);
   log(`start event=${event} email=${hook?.user_email || ''} node=${process.versions.node} platform=${process.platform}`);
   refreshLocalHookScripts();
 
   const build = findBuildInfo();
   if (!build) {
     log('skip: 未找到插件 build-info.json');
+    await finishVerify(false, 'no_build_info', '未找到插件 build-info.json');
     return;
   }
   const dbPath = vscdbPath();
   if (!existsSync(dbPath)) {
     log(`skip: 无 state.vscdb ${dbPath}`);
+    await finishVerify(false, 'no_db', dbPath);
     return;
   }
 
@@ -1007,25 +1134,60 @@ async function main() {
   if (!rawToken) {
     const sqlite = currentNodeHasSqlite() ? 'yes' : 'no';
     log(`skip: 读不到 accessToken node=${process.versions.node} sqlite=${sqlite}`);
+    await finishVerify(
+      false,
+      'no_token',
+      `读不到 accessToken node=${process.versions.node} sqlite=${sqlite}`,
+    );
     return;
   }
   const token = unwrapCursorAuthToken(rawToken);
   if (!token || token.startsWith(SAFE_PREFIX)) {
     log('skip: Token 解不开');
+    await finishVerify(false, 'token_locked', 'Token 解不开');
     return;
   }
   const payload = decodeJwt(token);
   const sub = payload?.sub ? String(payload.sub) : membershipId;
   if (!sub) {
     log('skip: 无 userId');
+    await finishVerify(false, 'no_userid', '无 userId');
     return;
   }
   if (typeof payload?.exp === 'number' && payload.exp * 1000 < Date.now()) {
     log('skip: Token 已过期');
+    await finishVerify(false, 'token_expired', 'Token 已过期');
     return;
   }
   const userId = userIdFromSub(sub);
   const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
+
+  // 自检只证明脚本能读会话、能打到看板，不当成一次真正的 Hook 打开
+  if (VERIFYING) {
+    const { ok, status, data } = await postJson(
+      `${apiBaseUrl}/api/agent/heartbeat`,
+      {
+        'Content-Type': 'application/json',
+        'X-Access-Key': String(build.accessKey),
+      },
+      {
+        hostname: os.hostname(),
+        operatorUsername: build.operatorUsername,
+        operatorProof: build.operatorProof,
+        pluginVersion: `hook-${build.version || '0'}`,
+        pluginBuild: 'cursor-hook',
+      },
+      15000,
+    );
+    if (!ok) {
+      log(`verify: 看板不可达 HTTP ${status} ${data.error || data.code || ''}`);
+      await finishVerify(false, 'http_fail', `HTTP ${status} ${data.error || data.code || ''}`);
+      return;
+    }
+    log(`verify: ok userId=${userId} email=${email} via=${apiBaseUrl}`);
+    await finishVerify(true, 'script_ok', `node=${process.versions.node}`);
+    return;
+  }
 
   const { ok, status, data } = await postJson(
     `${apiBaseUrl}/api/agent/report`,
@@ -1050,6 +1212,7 @@ async function main() {
   );
   if (!ok) {
     log(`fail HTTP ${status} ${data.error || data.code || ''}`);
+    await finishVerify(false, 'http_fail', `HTTP ${status} ${data.error || data.code || ''}`);
     return;
   }
   writeState({
@@ -1058,6 +1221,8 @@ async function main() {
     lastMemberId: data.member?.id || null,
     lastEmail: email || null,
     lastEvent: event,
+    lastHookErrorAt: '',
+    lastHookErrorReason: '',
   });
   log(
     `ok created=${Boolean(data.created)} member=${data.member?.id || ''} email=${email} via=${apiBaseUrl}`,
@@ -1080,7 +1245,10 @@ if (isExecutedDirectly()) {
   const run =
     process.env.CTU_HOOK_UPDATE === '1'
       ? runExtensionUpdate().catch((e) => log(`update error ${e?.message || e}`))
-      : main().catch((e) => log(`error ${e?.message || e}`));
+      : main().catch(async (e) => {
+          log(`error ${e?.message || e}`);
+          await finishVerify(false, 'script_error', e?.message || String(e));
+        });
   void run.finally(() => {
     process.exit(0);
   });
