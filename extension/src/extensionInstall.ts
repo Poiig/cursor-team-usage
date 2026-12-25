@@ -299,6 +299,33 @@ export function isNewerVersion(remote: string, local: string): boolean {
 }
 
 let updateBusy = false;
+let reloadPrompted = false;
+/** 重载命令偶发不退出进程；超时后必须放开，否则心跳再也进不了自动更新。 */
+const RELOAD_WAIT_MS = 8_000;
+
+/**
+ * 新包装上后重载窗口。进程还在说明重载没生效，放开锁并让用户点一次。
+ * @param version 刚装上的版本，仅用于提示
+ */
+async function reloadAfterUpdate(version: string): Promise<void> {
+  ctuInfo('extension', `自动更新完成，准备重载窗口 ${version}`);
+  void Promise.resolve(vscode.commands.executeCommand('workbench.action.reloadWindow')).then(
+    () => undefined,
+    () => undefined,
+  );
+  // 重载成功时进程会在这之前退出；还能往下走说明窗口仍在跑旧插件
+  await new Promise<void>((resolve) => setTimeout(resolve, RELOAD_WAIT_MS));
+  updateBusy = false;
+  if (reloadPrompted) return;
+  reloadPrompted = true;
+  const choice = await vscode.window.showWarningMessage(
+    `Grok Build Team Usage 已安装 ${version}，请重载窗口后生效`,
+    '重载窗口',
+  );
+  if (choice === '重载窗口') {
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  }
+}
 
 /**
  * 看板版本更高时静默安装并重载窗口。心跳下发与启动检查共用；与 Hook 共锁。
@@ -315,13 +342,17 @@ export async function autoUpdateAndReload(extensionPath: string): Promise<void> 
       updateBusy = false;
       return;
     }
+    // 磁盘已是新版本、窗口还在跑旧目录：只重载，避免反复报升级成功
+    if (reporterVersionOnDisk(remote.version)) {
+      await reloadAfterUpdate(remote.version);
+      return;
+    }
     ctuInfo('extension', `自动更新 ${local.version} → ${remote.version}`);
     await installFromBoardWithAccessKey({
       source: 'ide',
       fromVersion: local.version,
     });
-    ctuInfo('extension', `自动更新完成，准备重载窗口 ${remote.version}`);
-    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    await reloadAfterUpdate(remote.version);
   } catch (e) {
     updateBusy = false;
     const msg = e instanceof Error ? e.message : String(e);
