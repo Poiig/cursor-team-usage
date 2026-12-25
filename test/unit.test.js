@@ -1846,6 +1846,8 @@ test('用户名与密码校验', async () => {
   assert.equal(pub.guideCompleted, false);
   assert.deepEqual(pub.guideSeen, ['accounts']);
   assert.equal('passwordHash' in pub, false);
+  assert.equal(pub.passwordResetPending, false);
+  assert.equal('pendingPasswordHash' in pub, false);
 });
 
 test('用户完成引导后持久化状态', async () => {
@@ -5796,6 +5798,46 @@ test('改密：强制改密可跳过当前密码，平时必须核对', async ()
     await changeOwnPassword('alice', 'alice-new2', 'alice-new1');
     assert.equal((await authenticateUser('alice', 'alice-new2'))?.username, 'alice');
     assert.equal(await authenticateUser('alice', 'alice-new1'), null);
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('密码重置：提交后立刻换新密码，旧密码失效', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-reset-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const {
+      initUsers,
+      createUser,
+      changeOwnPassword,
+      requestPasswordReset,
+      authenticateUser,
+    } = await import('../src/users.js');
+    await initUsers();
+    await createUser({ username: 'bob', password: 'bob-old-1' });
+    await changeOwnPassword('bob', 'bob-keep-1');
+    await requestPasswordReset({ username: 'bob', password: 'bob-reset-1' });
+    assert.equal((await authenticateUser('bob', 'bob-reset-1'))?.username, 'bob');
+    assert.equal(await authenticateUser('bob', 'bob-keep-1'), null);
   } finally {
     const sqlite = await import('../src/store-sqlite.js');
     await sqlite.close().catch(() => {});

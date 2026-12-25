@@ -24,7 +24,7 @@
 | 用量总览 | Total / Grok Build Models / Other Models；剩余额度、额度重置、Token 有效至 |
 | 详情页 | Grok Bot、日花费 / tokens 图、Top models、请求明细（可 Export CSV） |
 | 隐私模式 | 列表邮箱脱敏 |
-| 控制台 | 默认 `admin` / `admin`，首次登录强制改密；支持多用户 |
+| 控制台 | 默认 `admin` / `admin`，首次登录强制改密；登录后点右上角头像可改密或退出；忘记密码可在登录页直接重置 |
 | 配置 | 仓库根目录 `.env`（模板 `.env.example`）；管理员也可在顶栏「设置」在线编辑并热重载，存储驱动 / 监听地址等仍需重启 |
 | 存储 | 默认本地 SQLite（`data/app.sqlite`，含名册、控制台账号、使用人席位）；可选 PostgreSQL；`file` 为遗留 JSON |
 | 刷新 | 每个账号按 `AUTO_REFRESH_SEC` 周期同步用量与 events（默认 5 分钟）；到期账号按队列拉取，最多同时 2 路；「刷新用量」立刻刷并重置该周期；额度重置后会补偿刷一次 |

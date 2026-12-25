@@ -632,6 +632,9 @@ function migrateConsoleAdminToUsers() {
  *   alias: string,
  *   guideCompleted: boolean,
  *   guideSeen: string[],
+ *   passwordResetPending: boolean,
+ *   pendingPasswordHash: string,
+ *   pendingSalt: string,
  * }} ConsoleUserRow
  */
 
@@ -649,6 +652,15 @@ function ensureConsoleUserColumns() {
   }
   if (!cols.has('guide_seen')) {
     run("ALTER TABLE console_users ADD COLUMN guide_seen TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols.has('password_reset_pending')) {
+    run('ALTER TABLE console_users ADD COLUMN password_reset_pending INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!cols.has('pending_password_hash')) {
+    run("ALTER TABLE console_users ADD COLUMN pending_password_hash TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols.has('pending_salt')) {
+    run("ALTER TABLE console_users ADD COLUMN pending_salt TEXT NOT NULL DEFAULT ''");
   }
 }
 
@@ -673,6 +685,9 @@ function rowToConsoleUser(row) {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
+    passwordResetPending: Boolean(row.password_reset_pending),
+    pendingPasswordHash: String(row.pending_password_hash || ''),
+    pendingSalt: String(row.pending_salt || ''),
   };
 }
 
@@ -1679,8 +1694,8 @@ export async function createConsoleUser(user) {
   if (exists) throw new Error('用户名已存在');
   run(
     `INSERT INTO console_users
-      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed, guide_seen)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed, guide_seen, password_reset_pending, pending_password_hash, pending_salt)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [
       user.username,
       user.passwordHash,
@@ -1693,6 +1708,9 @@ export async function createConsoleUser(user) {
       String(user.alias || ''),
       user.guideCompleted ? 1 : 0,
       (user.guideSeen || []).join(','),
+      user.passwordResetPending ? 1 : 0,
+      String(user.pendingPasswordHash || ''),
+      String(user.pendingSalt || ''),
     ],
   );
   // 同步写回遗留 console_admin，避免旧工具只读那张表时丢 admin
@@ -1723,8 +1741,8 @@ export async function createConsoleUser(user) {
 export async function saveConsoleUser(user) {
   run(
     `INSERT INTO console_users
-      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed, guide_seen)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?)
+      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed, guide_seen, password_reset_pending, pending_password_hash, pending_salt)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(username) DO UPDATE SET
        password_hash=excluded.password_hash,
        salt=excluded.salt,
@@ -1735,7 +1753,10 @@ export async function saveConsoleUser(user) {
        pending=excluded.pending,
        alias=excluded.alias,
        guide_completed=excluded.guide_completed,
-       guide_seen=excluded.guide_seen`,
+       guide_seen=excluded.guide_seen,
+       password_reset_pending=excluded.password_reset_pending,
+       pending_password_hash=excluded.pending_password_hash,
+       pending_salt=excluded.pending_salt`,
     [
       user.username,
       user.passwordHash,
@@ -1748,6 +1769,9 @@ export async function saveConsoleUser(user) {
       String(user.alias || ''),
       user.guideCompleted ? 1 : 0,
       (user.guideSeen || []).join(','),
+      user.passwordResetPending ? 1 : 0,
+      String(user.pendingPasswordHash || ''),
+      String(user.pendingSalt || ''),
     ],
   );
   if (user.username === 'admin') {

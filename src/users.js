@@ -25,6 +25,9 @@ import {
  *   alias: string,
  *   guideCompleted: boolean,
  *   guideSeen: string[],
+ *   passwordResetPending: boolean,
+ *   pendingPasswordHash: string,
+ *   pendingSalt: string,
  * }} ConsoleUser
  */
 
@@ -79,6 +82,7 @@ export function toPublicUser(user) {
     alias: String(user.alias || '').trim(),
     guideCompleted: Boolean(user.guideCompleted),
     guideSeen: normalizeGuideSeen(user.guideSeen),
+    passwordResetPending: Boolean(user.passwordResetPending),
   };
 }
 
@@ -126,6 +130,9 @@ function createDefaultAdmin() {
     alias: '',
     guideCompleted: false,
     guideSeen: [],
+    passwordResetPending: false,
+    pendingPasswordHash: '',
+    pendingSalt: '',
   };
 }
 
@@ -157,7 +164,8 @@ export async function authenticateUser(username, password) {
   const name = normalizeUsername(username);
   if (!name) return null;
   const user = await getConsoleUser(name);
-  if (!user || !verifyPassword(String(password || ''), user)) return null;
+  const given = String(password || '');
+  if (!user || !verifyPassword(given, user)) return null;
   // 待审批 / 已禁用给出明确提示，避免与「账号密码错误」混淆
   if (user.pending) {
     const err = new Error('账号待管理员审批，通过后即可登录');
@@ -228,6 +236,9 @@ export async function registerUser(input) {
     alias: '',
     guideCompleted: false,
     guideSeen: [],
+    passwordResetPending: false,
+    pendingPasswordHash: '',
+    pendingSalt: '',
   };
   await createConsoleUser(user);
   return toPublicUser(user);
@@ -288,9 +299,19 @@ export async function createUser(input) {
     alias: '',
     guideCompleted: false,
     guideSeen: [],
+    passwordResetPending: false,
+    pendingPasswordHash: '',
+    pendingSalt: '',
   };
   await createConsoleUser(user);
   return toPublicUser(user);
+}
+
+/** 清掉库里残留的待审批重置字段，避免旧申请状态继续展示。 */
+function clearPasswordReset(user) {
+  user.passwordResetPending = false;
+  user.pendingPasswordHash = '';
+  user.pendingSalt = '';
 }
 
 /**
@@ -314,6 +335,7 @@ export async function changeOwnPassword(username, password, currentPassword) {
   user.salt = newSalt();
   user.passwordHash = hashPassword(next, user.salt);
   user.mustChangePassword = false;
+  clearPasswordReset(user);
   await saveConsoleUser(user);
   return toPublicUser(user);
 }
@@ -366,6 +388,7 @@ export async function resetUserPassword(username, password) {
   user.salt = newSalt();
   user.passwordHash = hashPassword(next, user.salt);
   user.mustChangePassword = true;
+  clearPasswordReset(user);
   await saveConsoleUser(user);
   return toPublicUser(user);
 }
@@ -414,6 +437,25 @@ export async function removeUser(username) {
   const user = await getConsoleUser(name);
   if (!user) throw new Error('用户不存在');
   await deleteConsoleUser(name);
+}
+
+/**
+ * 未登录用户凭用户名直接换新口令；旧会话随口令指纹失效。
+ * @param {{ username: string, password: string }} input
+ */
+export async function requestPasswordReset(input) {
+  const username = assertValidUsername(input.username);
+  const password = assertValidPassword(input.password);
+  const user = await getConsoleUser(username);
+  if (!user) throw new Error('用户不存在');
+  if (user.pending) throw new Error('账号待管理员审批，通过后即可登录');
+  if (user.disabled) throw new Error('账号已禁用');
+  user.salt = newSalt();
+  user.passwordHash = hashPassword(password, user.salt);
+  user.mustChangePassword = false;
+  clearPasswordReset(user);
+  await saveConsoleUser(user);
+  return toPublicUser(user);
 }
 
 /** @param {string | undefined} username */

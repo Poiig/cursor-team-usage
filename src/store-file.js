@@ -712,6 +712,9 @@ export async function getLatestClosedBillingCycle(memberId) {
  *   alias: string,
  *   guideCompleted: boolean,
  *   guideSeen: string[],
+ *   passwordResetPending: boolean,
+ *   pendingPasswordHash: string,
+ *   pendingSalt: string,
  * }} ConsoleUserRow
  */
 
@@ -768,6 +771,9 @@ async function readUsersFile() {
       alias: String(u.alias || ''),
       guideCompleted: Boolean(u.guideCompleted),
       guideSeen: Array.isArray(u.guideSeen) ? u.guideSeen.map((s) => String(s)) : [],
+      passwordResetPending: Boolean(u.passwordResetPending),
+      pendingPasswordHash: String(u.pendingPasswordHash || ''),
+      pendingSalt: String(u.pendingSalt || ''),
     }));
     return { users, admin: parsed.admin };
   } catch (e) {

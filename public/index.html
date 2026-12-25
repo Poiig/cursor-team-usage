@@ -37,10 +37,16 @@
             <button type="button" class="nav-item admin-only hidden" data-tab="users">用户</button>
             <button type="button" class="nav-item" data-tab="help">说明</button>
             <button type="button" class="nav-item admin-only hidden" id="btnSettings" title="在线编辑 .env 并热重载">设置</button>
-            <span class="nav-session">
-              <span id="currentUsername" class="nav-user">—</span>
-              <button type="button" class="btn-link-inline" id="btnLogout">退出</button>
-            </span>
+            <div class="nav-session">
+              <button type="button" class="nav-user-btn" id="btnUserMenu" aria-haspopup="menu" aria-expanded="false" aria-controls="userMenu">
+                <span id="userAvatar" class="nav-avatar" aria-hidden="true">—</span>
+                <span id="currentUsername" class="nav-user">—</span>
+              </button>
+              <div id="userMenu" class="nav-user-menu hidden" role="menu">
+                <button type="button" class="nav-user-menu-item" id="btnChangePassword" role="menuitem">修改密码</button>
+                <button type="button" class="nav-user-menu-item" id="btnLogout" role="menuitem">退出</button>
+              </div>
+            </div>
           </nav>
         </div>
       </header>
@@ -443,7 +449,7 @@
             <button type="button" class="btn primary" id="btnAddUser">+ 添加用户</button>
           </div>
         </div>
-        <p class="hint">别名会显示在账号席位上。老插件没有绑定用户时，席位用该主机对应账号的中文备注。插件列：绿色「在线」= IDE 约每 2 分钟心跳（约 5 分钟无心跳为离线）；「上报 xx 前」= 完整席位上报（Hook 打开触发，IDE 约每 10 分钟备份）。登录日志见「日志」页。</p>
+        <p class="hint">别名会显示在账号席位上。老插件没有绑定用户时，席位用该主机对应账号的中文备注。用户忘记密码可在登录页直接重置。插件列：绿色「在线」= IDE 约每 2 分钟心跳（约 5 分钟无心跳为离线）；「上报 xx 前」= 完整席位上报（Hook 打开触发，IDE 约每 10 分钟备份）。登录日志见「日志」页。</p>
         <div class="rank-table-wrap">
           <table class="rank-table" id="userTable">
             <thead>
@@ -473,7 +479,7 @@
             <strong>定位</strong>：本地 / 内网并排看多个 Grok Build 账号的用量与花费，不是官方 Team Admin。
           </li>
           <li>
-            <strong>登录</strong>：在登录页进入，或申请注册，管理员在「用户」页同意后即可登录。禁用后立即失去访问。每个功能第一次打开时会有动画引导，可跳过；本页可重新打开。
+            <strong>登录</strong>：在登录页进入，或申请注册，管理员在「用户」页同意后即可登录。登录后点右上角头像可改密或退出；忘记密码可在登录页直接重置。禁用后立即失去访问。每个功能第一次打开时会有动画引导，可跳过；本页可重新打开。
           </li>
           <li>
             <strong>权限</strong>：普通用户可看全部用量、刷新、一键使用与切换日志；添加 / 删除账号、导出、用户管理、报表图表、上报/登录日志仅管理员。异常账号（同步失败、Free 或额满）、满员、白名单账号以及开启拦截时的超速账号不可使用；没有空闲可使用票据时，管理员也不能使用。
@@ -694,6 +700,34 @@
           <div class="sheet-footer-right">
             <button type="button" class="btn" id="btnOauthResultDismiss">关闭</button>
             <button type="button" class="btn primary" id="btnOauthResultDetail">查看详情</button>
+          </div>
+        </footer>
+      </div>
+    </dialog>
+
+    <dialog id="changePasswordDialog" class="sheet">
+      <div class="sheet-body">
+        <header>
+          <h3>修改密码</h3>
+          <button type="button" class="icon-close" id="btnChangePasswordClose" aria-label="关闭">×</button>
+        </header>
+        <label>
+          当前密码
+          <input id="changeCurrentPassword" type="password" autocomplete="current-password" />
+        </label>
+        <label>
+          新密码
+          <input id="changeNewPassword" type="password" placeholder="至少 8 位" autocomplete="new-password" />
+        </label>
+        <label>
+          确认新密码
+          <input id="changeNewPassword2" type="password" placeholder="再输入一次" autocomplete="new-password" />
+        </label>
+        <p class="hint error-hint hidden" id="changePasswordError"></p>
+        <footer class="sheet-footer">
+          <div class="sheet-footer-right">
+            <button type="button" class="btn" id="btnChangePasswordCancel">取消</button>
+            <button type="button" class="btn primary" id="btnSavePassword">保存</button>
           </div>
         </footer>
       </div>

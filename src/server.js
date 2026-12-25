@@ -199,6 +199,7 @@ import {
   registerUser,
   rejectUser,
   removeUser,
+  requestPasswordReset,
   resetUserPassword,
   updateUser,
 } from './users.js';
@@ -251,6 +252,8 @@ const PUBLIC_STATIC = new Set([
   '/login.js',
   '/register.html',
   '/register.js',
+  '/reset.html',
+  '/reset.js',
   '/application-status.js',
   '/styles.css',
   '/favicon.svg',
@@ -1307,6 +1310,7 @@ function requiresConsoleAuth(pathname, method) {
   if (pathname === '/api/health') return false;
   if (pathname === '/api/auth/login' && method === 'POST') return false;
   if (pathname === '/api/auth/register' && method === 'POST') return false;
+  if (pathname === '/api/auth/reset-password' && method === 'POST') return false;
   if (pathname === '/api/auth/application-status' && method === 'POST') return false;
   // 扩展侧用 Access Key，不走控制台 Cookie
   if (pathname.startsWith('/api/agent/')) return false;
@@ -1719,6 +1723,30 @@ const server = http.createServer(async (req, res) => {
         user,
         token: application.token,
         message: '已提交注册申请，请等待管理员审批后再登录',
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/reset-password') {
+      if (!allowAttempt(`reset:${peerIp(req)}`, 10, 10 * 60 * 1000)) {
+        const err = new Error('申请过于频繁，请稍后再试');
+        err.status = 429;
+        throw err;
+      }
+      const body = await readBody(req);
+      await logAppStep('重置密码', '提交', { 用户: body?.username || undefined });
+      const user = await requestPasswordReset({
+        username: body?.username,
+        password: body?.password,
+      });
+      await writeAppLog('重置密码', {
+        步骤: '完成',
+        用户: user.username,
+        IP: clientIpOf(req) || undefined,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        user,
+        message: '密码已重置，请用新密码登录',
       });
     }
 

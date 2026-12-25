@@ -295,7 +295,10 @@ export async function init() {
       pending BOOLEAN NOT NULL DEFAULT FALSE,
       alias TEXT NOT NULL DEFAULT '',
       guide_completed BOOLEAN NOT NULL DEFAULT FALSE,
-      guide_seen TEXT NOT NULL DEFAULT ''
+      guide_seen TEXT NOT NULL DEFAULT '',
+      password_reset_pending BOOLEAN NOT NULL DEFAULT FALSE,
+      pending_password_hash TEXT NOT NULL DEFAULT '',
+      pending_salt TEXT NOT NULL DEFAULT ''
     )
   `);
   await db().query(`
@@ -313,6 +316,18 @@ export async function init() {
   await db().query(`
     ALTER TABLE console_users
       ADD COLUMN IF NOT EXISTS guide_seen TEXT NOT NULL DEFAULT ''
+  `);
+  await db().query(`
+    ALTER TABLE console_users
+      ADD COLUMN IF NOT EXISTS password_reset_pending BOOLEAN NOT NULL DEFAULT FALSE
+  `);
+  await db().query(`
+    ALTER TABLE console_users
+      ADD COLUMN IF NOT EXISTS pending_password_hash TEXT NOT NULL DEFAULT ''
+  `);
+  await db().query(`
+    ALTER TABLE console_users
+      ADD COLUMN IF NOT EXISTS pending_salt TEXT NOT NULL DEFAULT ''
   `);
   await db().query(`
     CREATE TABLE IF NOT EXISTS account_switch_logs (
@@ -1468,6 +1483,9 @@ export async function getLatestClosedBillingCycle(memberId) {
  *   alias: string,
  *   guideCompleted: boolean,
  *   guideSeen: string[],
+ *   passwordResetPending: boolean,
+ *   pendingPasswordHash: string,
+ *   pendingSalt: string,
  * }} ConsoleUserRow
  */
 
@@ -1492,6 +1510,9 @@ function rowToConsoleUser(row) {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
+    passwordResetPending: Boolean(row.password_reset_pending),
+    pendingPasswordHash: String(row.pending_password_hash || ''),
+    pendingSalt: String(row.pending_salt || ''),
   };
 }
 
@@ -1515,8 +1536,8 @@ export async function createConsoleUser(user) {
   if (existing) throw new Error('用户名已存在');
   await db().query(
     `INSERT INTO console_users
-      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed, guide_seen)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed, guide_seen, password_reset_pending, pending_password_hash, pending_salt)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
     [
       user.username,
       user.passwordHash,
@@ -1529,6 +1550,9 @@ export async function createConsoleUser(user) {
       String(user.alias || ''),
       Boolean(user.guideCompleted),
       (user.guideSeen || []).join(','),
+      Boolean(user.passwordResetPending),
+      String(user.pendingPasswordHash || ''),
+      String(user.pendingSalt || ''),
     ],
   );
   if (user.username === 'admin') await saveConsoleAdminMirror(user);
@@ -1538,8 +1562,8 @@ export async function createConsoleUser(user) {
 export async function saveConsoleUser(user) {
   await db().query(
     `INSERT INTO console_users
-      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed, guide_seen)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+      (username, password_hash, salt, role, created_at, must_change_password, disabled, pending, alias, guide_completed, guide_seen, password_reset_pending, pending_password_hash, pending_salt)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
      ON CONFLICT (username) DO UPDATE SET
        password_hash = EXCLUDED.password_hash,
        salt = EXCLUDED.salt,
@@ -1550,7 +1574,10 @@ export async function saveConsoleUser(user) {
        pending = EXCLUDED.pending,
        alias = EXCLUDED.alias,
        guide_completed = EXCLUDED.guide_completed,
-       guide_seen = EXCLUDED.guide_seen`,
+       guide_seen = EXCLUDED.guide_seen,
+       password_reset_pending = EXCLUDED.password_reset_pending,
+       pending_password_hash = EXCLUDED.pending_password_hash,
+       pending_salt = EXCLUDED.pending_salt`,
     [
       user.username,
       user.passwordHash,
@@ -1563,6 +1590,9 @@ export async function saveConsoleUser(user) {
       String(user.alias || ''),
       Boolean(user.guideCompleted),
       (user.guideSeen || []).join(','),
+      Boolean(user.passwordResetPending),
+      String(user.pendingPasswordHash || ''),
+      String(user.pendingSalt || ''),
     ],
   );
   if (user.username === 'admin') await saveConsoleAdminMirror(user);

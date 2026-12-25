@@ -61,6 +61,18 @@ const els = {
   empty: document.getElementById('emptyState'),
   dialog: document.getElementById('memberDialog'),
   forcePasswordDialog: document.getElementById('forcePasswordDialog'),
+  changePasswordDialog: document.getElementById('changePasswordDialog'),
+  changeCurrentPassword: document.getElementById('changeCurrentPassword'),
+  changeNewPassword: document.getElementById('changeNewPassword'),
+  changeNewPassword2: document.getElementById('changeNewPassword2'),
+  changePasswordError: document.getElementById('changePasswordError'),
+  btnUserMenu: document.getElementById('btnUserMenu'),
+  userMenu: document.getElementById('userMenu'),
+  userAvatar: document.getElementById('userAvatar'),
+  btnChangePassword: document.getElementById('btnChangePassword'),
+  btnChangePasswordClose: document.getElementById('btnChangePasswordClose'),
+  btnChangePasswordCancel: document.getElementById('btnChangePasswordCancel'),
+  btnSavePassword: document.getElementById('btnSavePassword'),
   forcePluginGateDialog: document.getElementById('forcePluginGateDialog'),
   forcePluginGateLede: document.getElementById('forcePluginGateLede'),
   forcePluginGateReasons: document.getElementById('forcePluginGateReasons'),
@@ -438,6 +450,7 @@ function applyRoleUi() {
   if (els.currentUsername) {
     const name = currentUser?.username || '—';
     els.currentUsername.textContent = admin ? `${name} · 管理员` : name;
+    if (els.userAvatar) els.userAvatar.textContent = name === '—' ? '—' : name.slice(0, 1);
   }
   syncNotifyFab();
   void loadExtensionInstallState();
@@ -4656,7 +4669,100 @@ els.forcePluginGateDialog?.addEventListener('cancel', (e) => {
   if (pluginGateRequired) e.preventDefault();
 });
 
+/** 打开日常改密；强制改密未完成时不抢焦点。 */
+function openChangePasswordDialog() {
+  if (!els.changePasswordDialog || forcePasswordRequired) return;
+  if (els.changeCurrentPassword) els.changeCurrentPassword.value = '';
+  if (els.changeNewPassword) els.changeNewPassword.value = '';
+  if (els.changeNewPassword2) els.changeNewPassword2.value = '';
+  els.changePasswordError?.classList.add('hidden');
+  if (!els.changePasswordDialog.open) els.changePasswordDialog.showModal();
+  els.changeCurrentPassword?.focus();
+}
+
+function closeChangePasswordDialog() {
+  els.changePasswordDialog?.close();
+}
+
+/** 头像菜单：改密、退出；点外面或 Esc 关掉。 */
+function closeUserMenu() {
+  els.userMenu?.classList.add('hidden');
+  els.btnUserMenu?.setAttribute('aria-expanded', 'false');
+}
+
+function toggleUserMenu() {
+  if (!els.userMenu || !els.btnUserMenu) return;
+  const open = els.userMenu.classList.contains('hidden');
+  els.userMenu.classList.toggle('hidden', !open);
+  els.btnUserMenu.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+els.btnUserMenu?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleUserMenu();
+});
+document.addEventListener('click', () => closeUserMenu());
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeUserMenu();
+});
+
+els.btnChangePassword?.addEventListener('click', () => {
+  closeUserMenu();
+  openChangePasswordDialog();
+});
+els.btnChangePasswordClose?.addEventListener('click', () => closeChangePasswordDialog());
+els.btnChangePasswordCancel?.addEventListener('click', () => closeChangePasswordDialog());
+els.btnSavePassword?.addEventListener('click', async () => {
+  const current = els.changeCurrentPassword?.value || '';
+  const p1 = els.changeNewPassword?.value || '';
+  const p2 = els.changeNewPassword2?.value || '';
+  if (els.changePasswordError) {
+    els.changePasswordError.classList.add('hidden');
+    els.changePasswordError.textContent = '';
+  }
+  if (!current) {
+    if (els.changePasswordError) {
+      els.changePasswordError.textContent = '请填写当前密码';
+      els.changePasswordError.classList.remove('hidden');
+    }
+    return;
+  }
+  if (p1.length < 8) {
+    if (els.changePasswordError) {
+      els.changePasswordError.textContent = '密码至少 8 位';
+      els.changePasswordError.classList.remove('hidden');
+    }
+    return;
+  }
+  if (p1 !== p2) {
+    if (els.changePasswordError) {
+      els.changePasswordError.textContent = '两次输入不一致';
+      els.changePasswordError.classList.remove('hidden');
+    }
+    return;
+  }
+  setBusy(els.btnSavePassword, true, '保存中…');
+  try {
+    await api('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ password: p1, currentPassword: current }),
+    });
+    closeChangePasswordDialog();
+    toast('密码已更新');
+  } catch (e) {
+    if (els.changePasswordError) {
+      els.changePasswordError.textContent = e.message || String(e);
+      els.changePasswordError.classList.remove('hidden');
+    } else {
+      toast(e.message || String(e));
+    }
+  } finally {
+    setBusy(els.btnSavePassword, false);
+  }
+});
+
 els.btnLogout?.addEventListener('click', async () => {
+  closeUserMenu();
   try {
     await api('/api/auth/logout', { method: 'POST', body: '{}' });
   } catch {
