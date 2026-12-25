@@ -159,6 +159,7 @@ import {
   listPresenceByUsername,
   recordAccountPresence,
   reconcilePresenceFromActivity,
+  releaseLoggedOutPresence,
   removeMemberPresence,
   clearPresenceForMember,
   shouldApplyReportPresence,
@@ -2270,7 +2271,6 @@ const server = http.createServer(async (req, res) => {
       });
       // 号池 Token 只来自看板 OAuth：上报只认人续席位，旧插件带上来的 sessionToken / refreshToken 一律丢弃
       const userId = reportedUserId(body);
-      if (!userId) throw new Error('缺少 userId');
       await logAppStep('上报', '校验使用人', { 使用人: body?.operatorUsername || undefined });
       const { username: operatorUsername, reason: operatorReason } = await checkOperator(
         body?.operatorUsername,
@@ -2288,6 +2288,19 @@ const server = http.createServer(async (req, res) => {
           error: `插件使用人校验失败（${operatorReason}），请在看板重新安装插件`,
           code: 'OPERATOR_PROOF',
         });
+      }
+      // 旧插件未登录时根本不会请求；新插件不带 userId 表示本机已退出，席位必须让出
+      if (!userId) {
+        const host = await operatorBoundHostname(operatorUsername, body?.hostname);
+        const released = host ? await releaseLoggedOutPresence(host) : false;
+        await writeAppLog('上报', {
+          步骤: '完成',
+          操作: '未登录让出席位',
+          使用人: operatorUsername,
+          主机名: host || undefined,
+          结果: released ? '已让出' : '无需让出',
+        });
+        return sendJson(res, 200, { ok: true, left: true, released });
       }
       const pluginView = await recordPluginReport(operatorUsername, {
         version: body?.pluginVersion,
@@ -2445,6 +2458,11 @@ const server = http.createServer(async (req, res) => {
       });
       if (!view) {
         return sendJson(res, 400, { error: '校验结论无效或尚未安装插件' });
+      }
+      // 已装的 0.2.60 未登录只报 Hook 校验，不会走让出席位；这里补上，免得幽灵占座
+      if (body?.ok !== true && String(body?.reason || '').trim() === 'no_token') {
+        const host = await operatorBoundHostname(operatorUsername, body?.hostname);
+        if (host) await releaseLoggedOutPresence(host);
       }
       await writeAppLog('Hook校验', {
         使用人: operatorUsername,

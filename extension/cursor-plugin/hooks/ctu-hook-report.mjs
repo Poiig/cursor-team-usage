@@ -510,6 +510,36 @@ export function hookErrorReportDue(reason, lastReason, lastAt, now = Date.now())
 }
 
 /**
+ * 本机没有登录态时让出看板上的席位。失败不影响后面的校验上报。
+ * @param {any} build
+ */
+async function reportLoggedOut(build) {
+  if (!build) return;
+  try {
+    const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
+    const { ok, status, data } = await postJson(
+      `${apiBaseUrl}/api/agent/report`,
+      {
+        'Content-Type': 'application/json',
+        'X-Access-Key': String(build.accessKey),
+      },
+      {
+        hostname: os.hostname(),
+        operatorUsername: build.operatorUsername,
+        operatorProof: build.operatorProof,
+        pluginVersion: `hook-${build.version || '0'}`,
+        pluginBuild: 'cursor-hook',
+      },
+      15000,
+    );
+    if (!ok) log(`leave: HTTP ${status} ${data.error || data.code || ''}`);
+    else log('leave: 已通知看板让出席位');
+  } catch (e) {
+    log(`leave: ${e?.message || e}`);
+  }
+}
+
+/**
  * 真实 Hook 跑失败时报到看板。不写席位、不写自检结果文件，免得和每日检查抢同一份结论。
  * @param {string} reason
  * @param {string} [detail]
@@ -1134,6 +1164,8 @@ async function main() {
   if (!rawToken) {
     const sqlite = currentNodeHasSqlite() ? 'yes' : 'no';
     log(`skip: 读不到 accessToken node=${process.versions.node} sqlite=${sqlite}`);
+    // 未登录仍要告诉看板让出席位，否则旧号会一直占着并显示满员
+    if (!VERIFYING) await reportLoggedOut(build);
     await finishVerify(
       false,
       'no_token',

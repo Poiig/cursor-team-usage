@@ -328,7 +328,14 @@ export function switchBlockReason(member, opts = {}) {
   const used = usageTotalPercentOf(member);
   if (used == null) return '该账号尚无额度数据，请先刷新后再切换';
   if (used >= 100) return '该账号额度已用完，不能切换';
+  const alreadyHere = (member.activeUsers || []).some(
+    (user) =>
+      String(user?.username || '').toLowerCase() === String(opts.username || '').toLowerCase() &&
+      Boolean(opts.username),
+  );
+  // 人还挂在席位上时不算新人，满员也要能切回来，否则自己占着的坑会把自己挡住
   if (
+    !alreadyHere &&
     member.maxUsers != null &&
     Number(member.activeUserCount || 0) >= Number(member.maxUsers)
   ) {

@@ -368,7 +368,9 @@ function switchBlockReason(member) {
   const used = usedPercent(member);
   if (used == null) return '尚无额度数据，请先刷新';
   if (used >= 100) return '额度已用完';
+  const alreadyHere = (member.activeUsers || []).some((user) => isMe(user.username));
   if (
+    !alreadyHere &&
     member.maxUsers != null &&
     Number(member.activeUserCount || 0) >= Number(member.maxUsers)
   ) {

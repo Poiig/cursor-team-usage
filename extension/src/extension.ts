@@ -35,6 +35,7 @@ import {
   OperatorProofError,
   readReporterConfig,
   reportRestoreResult,
+  reportLoggedOut,
   reportSession,
   reportSwitchResult,
   sendHeartbeat,
@@ -156,9 +157,14 @@ async function doReport(
   try {
     const session = await resolveLocalCursorSession();
     if (!session) {
-      // logout / 未登录：不上报；成员端只记状态，不弹窗
+      // 未登录说明人已经不在原账号上，要让出席位，否则看板会一直显示占座并把账号判满
       ctuInfo('extension', '上报跳过：本机未登录');
       updateStatus('本机未登录，已跳过上报');
+      try {
+        await reportLoggedOut(config);
+      } catch (e) {
+        ctuWarn('extension', `未登录让出席位失败 ${e instanceof Error ? e.message : e}`);
+      }
       return;
     }
     ctuInfo('extension', `上报读到本机会话 ${session.email || session.userId}`);

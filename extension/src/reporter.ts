@@ -165,6 +165,31 @@ export type ReportSessionResult = {
 };
 
 /**
+ * 本机已退出登录时通知看板让出席位。失败只记日志，不能挡住后续心跳。
+ */
+export async function reportLoggedOut(config: ReporterConfig): Promise<void> {
+  assertReporterConfig(config);
+  const res = await fetch(`${config.apiBaseUrl}/api/agent/report`, {
+    signal: AbortSignal.timeout(15_000),
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Access-Key': config.accessKey,
+    },
+    body: JSON.stringify({
+      hostname: os.hostname(),
+      operatorUsername: config.operatorUsername,
+      operatorProof: config.operatorProof,
+      pluginVersion: String(vscode.extensions.getExtension(EXTENSION_ID)?.packageJSON?.version || ''),
+    }),
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || `让出席位失败 HTTP ${res.status}`);
+  }
+}
+
+/**
  * 调用看板 /api/agent/report；clientStartedAt 供服务端丢弃「切换前开读」的席位覆盖。
  * 业务拒收（如 MEMBER_NOT_IN_POOL 未入池）不抛错；仅通信失败 / 5xx 抛错。
  */

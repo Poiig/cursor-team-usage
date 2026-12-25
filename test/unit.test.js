@@ -2288,6 +2288,67 @@ test('使用人席位：上报粘性占有，不因断报清空；可手动移�
   }
 });
 
+test('未登录让出席位；刚切换成功的重启窗口内不让出', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-logout-seat-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const presence = await import('../src/account-presence.js');
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    presence.resetPresenceCacheForTests();
+
+    const member = { id: 'm1', planName: 'Pro', displayName: '甲' };
+    await presence.recordAccountPresence({
+      memberId: 'm1',
+      memberDisplayName: '甲',
+      hostname: 'PC-OUT',
+      username: 'janehao',
+    });
+    assert.equal(await presence.releaseLoggedOutPresence('PC-OUT'), true);
+    presence.resetPresenceCacheForTests();
+    assert.equal((await presence.getMemberCapacity(member)).activeUserCount, 0);
+
+    await presence.recordAccountPresence({
+      memberId: 'm1',
+      memberDisplayName: '甲',
+      hostname: 'PC-SW',
+      username: 'janehao',
+    });
+    const now = new Date().toISOString();
+    await store.insertSwitchLog({
+      id: 'sw-grace',
+      operatorUsername: 'janehao',
+      memberId: 'm1',
+      hostname: 'PC-SW',
+      status: 'success',
+      createdAt: now,
+      finishedAt: now,
+    });
+    assert.equal(await presence.releaseLoggedOutPresence('PC-SW'), false);
+    presence.resetPresenceCacheForTests();
+    assert.equal((await presence.getMemberCapacity(member)).activeUserCount, 1);
+  } finally {
+    presence.resetPresenceCacheForTests();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('reconcile 不复活已删除席位；仅纠正库内错误归属', async () => {
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
@@ -4796,6 +4857,7 @@ test('Hook 启动脚本优先 helper Node，PATH Node 要能读库', async () =>
   assert.match(mjs, /stdio: 'inherit'/);
   assert.match(mjs, /source: 'hook'/);
   assert.match(mjs, /fail-report:/);
+  assert.match(mjs, /leave: 已通知看板让出席位/);
 });
 
 test('Hook 批处理入口必须 CRLF，否则 cmd.exe 解析错乱、上报不触发', async () => {
@@ -4994,6 +5056,19 @@ test('switchBlockReason：人数未满仍要有空闲票据，人数满了普通
       switchableIdle: 2,
     }),
     /人数已满/,
+  );
+  assert.equal(
+    switchBlockReason(
+      {
+        ...base,
+        activeUserCount: 2,
+        activeUsers: [{ username: 'janehao' }, { username: 'bob' }],
+        switchableTotal: 4,
+        switchableIdle: 2,
+      },
+      { username: 'janehao' },
+    ),
+    null,
   );
 });
 

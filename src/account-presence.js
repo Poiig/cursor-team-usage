@@ -1,7 +1,7 @@
 /**
  * 账号使用人席位：以数据库为准。
- * 写入路径：插件上报 / 切换成功 / 管理员移除；关 Cursor、断报都不清席位。
- * 同一主机名只属于当前账号，下次上报或切换成功才会挪走。
+ * 写入路径：插件上报 / 切换成功 / 管理员移除 / 本机未登录让出。
+ * 关 Cursor、断报都不清席位。同一主机名只属于当前账号。
  * 启动纠正只修「库里已有但归属错了」的行，不把已删除席位从旧审计里复活。
  */
 
@@ -18,6 +18,7 @@ import {
   loadAccountPresenceMap,
   upsertAccountPresence,
 } from './store.js';
+import { recycleSeatsForHostname } from './member-sessions.js';
 import { PRESENCE_HYDRATE_MS } from './store-side-data.js';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -322,6 +323,30 @@ export async function clearPresenceForMember(memberId) {
   }
   if (n) await persistDeleteMember(id);
   return n;
+}
+
+/** 切换后 Cursor 会重启，这几分钟里读不到票不能当成已经离开。 */
+const LOGOUT_SWITCH_GRACE_MS = 5 * 60 * 1000;
+
+/**
+ * 本机确认没有登录态时清掉该主机席位并回收票据。
+ * 关 Cursor、断报仍保留席位；只有读不到登录才算人已经不在这个号上。
+ * @param {string} hostname
+ * @returns {Promise<boolean>} 是否清掉了席位
+ */
+export async function releaseLoggedOutPresence(hostname) {
+  const host = String(hostname || '').trim();
+  const key = host.toLowerCase();
+  if (!key) return false;
+  const switchAt = latestSuccessfulSwitchFinishedAt(await listSwitchLogs({ limit: 200 }), host);
+  const switchedMs = Date.parse(String(switchAt || ''));
+  if (Number.isFinite(switchedMs) && Date.now() - switchedMs < LOGOUT_SWITCH_GRACE_MS) return false;
+  const rows = await load();
+  const row = rows[key];
+  if (!row?.memberId) return false;
+  await removeMemberPresence(row.memberId, row.hostname || host);
+  await recycleSeatsForHostname(row.hostname || host);
+  return true;
 }
 
 /** 席位按上报/切换粘性占有，不因断报消失。 @param {any} member */
