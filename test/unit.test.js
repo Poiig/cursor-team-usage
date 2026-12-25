@@ -2137,6 +2137,7 @@ test('人员详情：无痕迹时 404；有上报则返回聚合', async () => {
     assert.equal(detail.username, 'alice');
     assert.equal(detail.reports.length, 1);
     assert.equal(detail.reports[0].memberDisplayName, '甲');
+    await assert.rejects(() => getPersonDetail('alice', { includeReports: false }), /不存在/);
   } finally {
     const sqlite = await import('../src/store-sqlite.js');
     await sqlite.close().catch(() => {});

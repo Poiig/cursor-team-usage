@@ -1908,9 +1908,10 @@ const server = http.createServer(async (req, res) => {
     const peopleMatch = pathname.match(/^\/api\/people\/([^/]+)$/);
     if (method === 'GET' && peopleMatch) {
       const personUsername = decodeURIComponent(peopleMatch[1]);
-      const detail = await getPersonDetail(personUsername);
-      // 上报记录仅管理员可见；切换记录全员可见
-      if (!(await isAdminUsername(req.consoleUser))) detail.reports = null;
+      // 上报记录仅管理员可见，非管理员不必查上报。
+      const admin = await isAdminUsername(req.consoleUser);
+      const detail = await getPersonDetail(personUsername, { includeReports: admin });
+      if (!admin) detail.reports = null;
       return sendJson(res, 200, detail);
     }
 
@@ -3058,10 +3059,13 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET' && !suffix) {
         const member = await getMemberInternal(id);
         if (!member) throw new Error('成员不存在');
+        // 设备与切换记录只在「使用记录」页签展示，用量页不必等这两项。
+        const wantRecords =
+          url.searchParams.get('records') === '1' || url.searchParams.get('records') === 'true';
         const [publicUsers, computerUsage, switchLogs] = await Promise.all([
           listPublicUsers(),
-          loadComputerUsage(),
-          listAccountSwitchLogs({ limit: 500 }),
+          wantRecords ? loadComputerUsage() : Promise.resolve(null),
+          wantRecords ? listAccountSwitchLogs({ limit: 500 }) : Promise.resolve([]),
         ]);
         const publicMember = attachAddedByLabels(
           [await enrichMemberSessions(await enrichPublicMemberFromEvents(member))],
@@ -3071,11 +3075,7 @@ const server = http.createServer(async (req, res) => {
           publicUsers.map((u) => [u.username.toLowerCase(), u.alias || u.username]),
         );
         const labelOf = (name) => userLabel.get(String(name || '').toLowerCase()) || name;
-        const entry = computerUsage.get(id);
         const { activeUsers } = await getMemberCapacity(member);
-        const inUseHosts = new Set(
-          activeUsers.map((u) => String(u.hostname || '').trim().toLowerCase()),
-        );
         const namedUsers = applyPresenceDisplayNames(
           [{ ...publicMember, activeUsers }],
           new Map(
@@ -3084,19 +3084,25 @@ const server = http.createServer(async (req, res) => {
               .map((user) => [user.username.toLowerCase(), user.alias]),
           ),
         )[0].activeUsers;
-        Object.assign(publicMember, computerQuotaFields(entry), {
-          activeUsers: namedUsers,
-          maxComputers24h: getMaxComputers24h(),
-          computerNextSlotAt: computerNextSlotAt(entry),
-          computerDevices24h: computerUsageDevices(entry, { inUseHosts }).map((d) => ({
-            ...d,
-            users: d.users.map(labelOf),
-          })),
-          switchLogs: switchLogs
-            .filter((log) => log.memberId === id)
-            .slice(0, 50)
-            .map((log) => ({ ...log, operatorLabel: labelOf(log.operatorUsername) })),
-        });
+        publicMember.activeUsers = namedUsers;
+        if (wantRecords && computerUsage) {
+          const entry = computerUsage.get(id);
+          const inUseHosts = new Set(
+            activeUsers.map((u) => String(u.hostname || '').trim().toLowerCase()),
+          );
+          Object.assign(publicMember, computerQuotaFields(entry), {
+            maxComputers24h: getMaxComputers24h(),
+            computerNextSlotAt: computerNextSlotAt(entry),
+            computerDevices24h: computerUsageDevices(entry, { inUseHosts }).map((d) => ({
+              ...d,
+              users: d.users.map(labelOf),
+            })),
+            switchLogs: switchLogs
+              .filter((log) => log.memberId === id)
+              .slice(0, 50)
+              .map((log) => ({ ...log, operatorLabel: labelOf(log.operatorUsername) })),
+          });
+        }
         try {
           const rows = await listBillingCycles(id, { limit: 100 });
           publicMember.billingCycles = await resolveDetailBillingCycles(member, rows);

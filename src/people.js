@@ -31,7 +31,7 @@ export function relatedPoolMembersForPerson(user, members) {
 
 /**
  * @param {string} username
- * @param {{ switchLimit?: number, reportLimit?: number }} [opts]
+ * @param {{ switchLimit?: number, reportLimit?: number, includeReports?: boolean }} [opts]
  */
 export async function getPersonDetail(username, opts = {}) {
   const name = normalizeUsername(username);
@@ -43,13 +43,14 @@ export async function getPersonDetail(username, opts = {}) {
 
   const switchLimit = Math.min(200, Math.max(1, Number(opts.switchLimit) || 80));
   const reportLimit = Math.min(200, Math.max(1, Number(opts.reportLimit) || 80));
+  const includeReports = opts.includeReports !== false;
 
   const [user, plugins, presenceMap, switchLogs, reportLogs, members] = await Promise.all([
     getPublicUser(name),
     listPluginClientViews(),
     listPresenceByUsername(),
     listAccountSwitchLogs({ limit: 500 }),
-    listReportEvents(500),
+    includeReports ? listReportEvents(500) : Promise.resolve([]),
     listMembers(),
   ]);
 

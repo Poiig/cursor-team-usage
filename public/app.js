@@ -1719,7 +1719,11 @@ function showView(view) {
     b.classList.toggle('active', b.dataset.tab === next);
   });
   syncNotifyFab(next);
-  if (next === 'calendar') renderCalendar();
+  if (next === 'calendar') {
+    if (membersLoaded) renderCalendar();
+    else void load().catch((e) => toast(e.message || String(e)));
+  }
+  if (next === 'accounts' && !membersLoaded) void load().catch((e) => toast(e.message || String(e)));
   if (next === 'logs') void loadLogs();
   if (next === 'reports' && isAdmin()) void loadActiveReport();
   if (next === 'users' && isAdmin()) void loadUsers();
@@ -1770,17 +1774,29 @@ function setLogKind(kind) {
   });
 }
 
+/** 账号列表是否已经拉过；启动若落在其它页，先不挡那一页。 */
+let membersLoaded = false;
+/** @type {Promise<void> | null} */
+let membersLoadInflight = null;
+
 async function load() {
-  const [data] = await Promise.all([api('/api/members'), fetchApprovals()]);
-  membersCache = data.members || [];
-  summaryCache = data.summary || {};
-  recommendedSwitchId = data.recommendedSwitchId || null;
-  if (data.seatLimits) seatLimitsCache = data.seatLimits;
-  maxComputers24h = Number(data.maxComputers24h) || 0;
-  renderList();
-  renderApprovalPanel();
-  if (!els.tabCalendar?.classList.contains('hidden')) renderCalendar();
-  if (!currentCursorChecked) await detectCurrentCursorAccount();
+  if (membersLoadInflight) return membersLoadInflight;
+  membersLoadInflight = (async () => {
+    const [data] = await Promise.all([api('/api/members'), fetchApprovals()]);
+    membersCache = data.members || [];
+    summaryCache = data.summary || {};
+    recommendedSwitchId = data.recommendedSwitchId || null;
+    if (data.seatLimits) seatLimitsCache = data.seatLimits;
+    maxComputers24h = Number(data.maxComputers24h) || 0;
+    membersLoaded = true;
+    renderList();
+    renderApprovalPanel();
+    if (!els.tabCalendar?.classList.contains('hidden')) renderCalendar();
+    if (!currentCursorChecked) await detectCurrentCursorAccount();
+  })().finally(() => {
+    membersLoadInflight = null;
+  });
+  return membersLoadInflight;
 }
 
 async function refreshAll(silent = false) {
@@ -2321,32 +2337,29 @@ function renderSwitchLogRows(logs) {
     .join('');
 }
 
-/** 日志页：侧栏切换类型，表格固定高度便于浏览。 */
+/** 日志页：只拉当前侧栏这一类。第一次打开若等齐全部接口，空表会卡住半秒以上。 */
+let logsLoadSeq = 0;
+
 async function loadLogs() {
   setLogKind(activeLogKind);
+  const kind = activeLogKind;
+  const seq = ++logsLoadSeq;
   try {
-    const tasks = [api('/api/switch-logs?limit=200')];
-    if (isAdmin()) {
-      tasks.push(
-        api('/api/report-logs?limit=200'),
-        api('/api/upgrade-logs?limit=200'),
-        api('/api/login-logs?limit=100'),
-        api('/api/refresh-logs?limit=1000'),
-        api('/api/account-logs?limit=1000'),
-        api('/api/app-logs?limit=1000'),
-      );
+    if (kind === 'switches' || !isAdmin()) {
+      // 「切换后新增」最新一段要用账号当前用量，直接打开日志页时账号列表可能还没加载
+      const membersTask = membersCache.length ? null : api('/api/members').catch(() => null);
+      const switchData = await api('/api/switch-logs?limit=200');
+      const mem = await membersTask;
+      if (seq !== logsLoadSeq) return;
+      if (mem?.members) membersCache = mem.members;
+      switchLogsCache = switchData.logs || [];
+      renderSwitchLogRows(switchLogsCache);
+      return;
     }
-    // 「切换后新增」最新一段要用账号当前用量，直接打开日志页时账号列表可能还没加载
-    const membersTask = membersCache.length ? null : api('/api/members').catch(() => null);
-    const [switchData, reportData, upgradeData, loginData, refreshData, accountData, opsData] =
-      await Promise.all(tasks);
-    const mem = await membersTask;
-    if (mem?.members) membersCache = mem.members;
-    switchLogsCache = switchData.logs || [];
-    renderSwitchLogRows(switchLogsCache);
 
-    if (isAdmin() && els.reportLogBody) {
-      const logs = reportData?.logs || [];
+    if (kind === 'reports' && els.reportLogBody) {
+      const logs = (await api('/api/report-logs?limit=200'))?.logs || [];
+      if (seq !== logsLoadSeq) return;
       els.reportLogBody.innerHTML = logs.length
         ? logs
             .map(
@@ -2370,10 +2383,12 @@ async function loadLogs() {
             )
             .join('')
         : '<tr><td colspan="6" class="muted">暂无自动上报记录</td></tr>';
+      return;
     }
 
-    if (isAdmin() && els.upgradeLogBody) {
-      const logs = upgradeData?.logs || [];
+    if (kind === 'upgrades' && els.upgradeLogBody) {
+      const logs = (await api('/api/upgrade-logs?limit=200'))?.logs || [];
+      if (seq !== logsLoadSeq) return;
       const sourceLabel = (s) =>
         ({ hook: 'Hook', ide: 'IDE', manual: '手动', gate: '登录门禁' }[String(s || '')] ||
         s ||
@@ -2400,10 +2415,12 @@ async function loadLogs() {
             })
             .join('')
         : '<tr><td colspan="6" class="muted">暂无插件升级记录</td></tr>';
+      return;
     }
 
-    if (isAdmin() && els.loginLogBody) {
-      const logs = loginData?.logs || [];
+    if (kind === 'logins' && els.loginLogBody) {
+      const logs = (await api('/api/login-logs?limit=100'))?.logs || [];
+      if (seq !== logsLoadSeq) return;
       els.loginLogBody.innerHTML = logs.length
         ? logs
             .map(
@@ -2420,10 +2437,12 @@ async function loadLogs() {
             )
             .join('')
         : '<tr><td colspan="5" class="muted">暂无登录记录</td></tr>';
+      return;
     }
 
-    if (isAdmin() && els.refreshLogBody) {
-      const logs = refreshData?.logs || [];
+    if (kind === 'refreshes' && els.refreshLogBody) {
+      const logs = (await api('/api/refresh-logs?limit=1000'))?.logs || [];
+      if (seq !== logsLoadSeq) return;
       els.refreshLogBody.innerHTML = logs.length
         ? logs
             .map((log) => {
@@ -2463,10 +2482,12 @@ async function loadLogs() {
             })
             .join('')
         : '<tr><td colspan="6" class="muted">暂无刷新记录</td></tr>';
+      return;
     }
 
-    if (isAdmin() && els.accountLogBody) {
-      const logs = accountData?.logs || [];
+    if (kind === 'accounts' && els.accountLogBody) {
+      const logs = (await api('/api/account-logs?limit=1000'))?.logs || [];
+      if (seq !== logsLoadSeq) return;
       const fmt = (iso) => (iso ? formatDateTime(iso) || iso : '');
       els.accountLogBody.innerHTML = logs.length
         ? logs
@@ -2500,10 +2521,12 @@ async function loadLogs() {
             })
             .join('')
         : '<tr><td colspan="6" class="muted">暂无添加账号 / 续票记录</td></tr>';
+      return;
     }
 
-    if (isAdmin() && els.opsLogBody) {
-      const logs = opsData?.logs || [];
+    if (kind === 'ops' && els.opsLogBody) {
+      const logs = (await api('/api/app-logs?limit=1000'))?.logs || [];
+      if (seq !== logsLoadSeq) return;
       els.opsLogBody.innerHTML = logs.length
         ? logs
             .map((log) => {
@@ -2522,6 +2545,7 @@ async function loadLogs() {
         : '<tr><td colspan="4" class="muted">暂无操作记录</td></tr>';
     }
   } catch (e) {
+    if (seq !== logsLoadSeq) return;
     toast(e.message || String(e));
   }
 }
@@ -2530,11 +2554,12 @@ async function loadLogs() {
 async function loadReports() {
   if (!isAdmin()) return;
   try {
-    const [mem, data, switchData, subReport] = await Promise.all([
+    const [mem, data, switchData, subReport, todayModelData] = await Promise.all([
       api('/api/members'),
       api('/api/reports/switches?limit=500'),
       api('/api/switch-logs?limit=500'),
       api('/api/reports/subscriptions'),
+      api('/api/usage/today-models').catch(() => null),
     ]);
     membersCache = mem.members || [];
     // 概览报表不计 Free（列表缓存仍保留完整名单，供其它页用）
@@ -2711,22 +2736,20 @@ async function loadReports() {
     renderHorizontalBars(els.chartAccountTokensWeekly, tokensOf(weeklyMembers), '#38d6c7', tokensFmt);
 
     // 今日模型分布：点条下钻到该模型各账号用量
-    try {
-      const todayModelData = await api('/api/usage/today-models');
-      const todayModels = Array.isArray(todayModelData.models) ? todayModelData.models : [];
-      const modelTotal = todayModels.reduce((s, r) => s + (Number(r.tokens) || 0), 0);
-      const modelRows = todayModels.map((r) => ({
-        label: r.model,
-        value: Number(r.tokens) || 0,
-        drill: r.model,
-        tip: `${r.model} · ${formatTokens(r.tokens)} · ${modelTotal ? ((Number(r.tokens) / modelTotal) * 100).toFixed(1) : 0}% · 点击下钻账号`,
-      }));
-      renderHorizontalBars(els.chartTodayModels, modelRows, '#c38bff', (v) =>
-        `${formatTokens(v)} · ${modelTotal ? ((v / modelTotal) * 100).toFixed(1) : 0}%`,
-      );
-    } catch {
-      renderHorizontalBars(els.chartTodayModels, [], '#c38bff');
-    }
+    const todayModels = Array.isArray(todayModelData?.models) ? todayModelData.models : [];
+    const modelTotal = todayModels.reduce((s, r) => s + (Number(r.tokens) || 0), 0);
+    const modelRows = todayModels.map((r) => ({
+      label: r.model,
+      value: Number(r.tokens) || 0,
+      drill: r.model,
+      tip: `${r.model} · ${formatTokens(r.tokens)} · ${modelTotal ? ((Number(r.tokens) / modelTotal) * 100).toFixed(1) : 0}% · 点击下钻账号`,
+    }));
+    renderHorizontalBars(
+      els.chartTodayModels,
+      todayModelData ? modelRows : [],
+      '#c38bff',
+      (v) => `${formatTokens(v)} · ${modelTotal ? ((v / modelTotal) * 100).toFixed(1) : 0}%`,
+    );
 
     // 顶部指标
     const sum30 = dailyRows.reduce(
@@ -4935,7 +4958,10 @@ applySettingsToForm();
 ensurePasswordPolicy()
   .then(async () => {
     if (forcePasswordRequired) return;
-    await load();
+    // 账号/日历才需要全员名单；日志、报表、用户页各自拉自己的接口。
+    if (!els.tabAccounts?.classList.contains('hidden') || !els.tabCalendar?.classList.contains('hidden')) {
+      await load();
+    }
     maybeStartOnboarding();
     maybeStartCurrentFeatureTour();
     // 看板没有定时整页刷新；审批要让录入人和申请人都尽快看到对方的动作

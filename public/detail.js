@@ -880,6 +880,8 @@ document.querySelectorAll('[data-detail-tab]').forEach((btn) => {
     const tab = btn.dataset.detailTab;
     showDetailTab(tab);
     history.replaceState(null, '', tab === 'records' ? '#records' : location.pathname + location.search);
+    if (tab === 'records') void loadMemberRecords().catch((e) => toast(e.message || String(e)));
+    else void ensureUsagePane().catch((e) => toast(e.message || String(e)));
   });
 });
 if (location.hash === '#records') {
@@ -904,16 +906,41 @@ els.deviceBody?.addEventListener('click', async (event) => {
       method: 'DELETE',
     });
     toast('已删除使用记录');
-    await loadMember();
+    recordsLoaded = false;
+    await loadMemberRecords();
   } catch (e) {
     toast(e.message || String(e));
     btn.disabled = false;
   }
 });
 
+/** 用量页签要的账号快照、周期和指定使用人；不含设备/切换记录。 */
 async function loadMember() {
   const data = await api(`/api/members/${encodeURIComponent(memberId)}`);
+  const kept = recordsLoaded
+    ? {
+        computerDevices24h: member?.computerDevices24h,
+        switchLogs: member?.switchLogs,
+        computers24h: member?.computers24h,
+        maxComputers24h: member?.maxComputers24h,
+        computerNextSlotAt: member?.computerNextSlotAt,
+        hookReports24h: member?.hookReports24h,
+        ideReports24h: member?.ideReports24h,
+      }
+    : {};
+  member = { ...data.member, ...kept };
+  renderMember();
+}
+
+/** 使用记录页签才拉近 24 小时设备和该账号切换日志。 */
+let recordsLoaded = false;
+async function loadMemberRecords() {
+  if (recordsLoaded) return;
+  if (els.deviceBody) els.deviceBody.innerHTML = emptyRow(viewerIsAdmin ? 6 : 5, '加载中…');
+  if (els.accountSwitchBody) els.accountSwitchBody.innerHTML = emptyRow(4, '加载中…');
+  const data = await api(`/api/members/${encodeURIComponent(memberId)}?records=1`);
   member = data.member;
+  recordsLoaded = true;
   renderMember();
 }
 
@@ -1017,23 +1044,39 @@ if (!memberId) {
     .catch(() => {});
   loadMember()
     .then(async () => {
-      // 周订阅「今天」常无 Cursor 事件；默认拉近 30 天才有明细
-      const weekly =
-        member?.lastSnapshot?.plan?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY' ||
-        member?.lastSnapshot?.planMeters?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY';
-      if (weekly && els.eventsDays && Number(els.eventsDays.value) === 1) {
-        els.eventsDays.value = '30';
-      }
-      void applyCycleRangeView();
-      await loadEvents({ reset: true });
       maybeStartDetailTour(location.hash === '#records' ? 'records' : 'detail');
-      const syncedMs = Date.parse(eventsSyncedAt || '');
-      // 本地已有近 30 分钟内的落库结果时不再打 Cursor，打开详情先出表。
-      if (!Number.isFinite(syncedMs) || Date.now() - syncedMs >= 30 * 60 * 1000) {
-        await loadEvents({ reset: true, forceSync: true });
-      }
+      if (location.hash === '#records') await loadMemberRecords();
+      else await ensureUsagePane();
     })
     .catch((e) => toast(e.message || String(e)));
+}
+
+/** 用量页签才拉周期明细和请求表；使用记录页不跟着重查询。 */
+let usageEventsLoaded = false;
+async function ensureUsagePane() {
+  if (!member) return;
+  try {
+    // 周订阅「今天」常无 Cursor 事件；默认拉近 30 天才有明细
+    const weekly =
+      member?.lastSnapshot?.plan?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY' ||
+      member?.lastSnapshot?.planMeters?.includedUsagePeriod === 'INCLUDED_USAGE_PERIOD_WEEKLY';
+    if (weekly && els.eventsDays && Number(els.eventsDays.value) === 1) {
+      els.eventsDays.value = '30';
+    }
+    await applyCycleRangeView();
+    // 周期明细盖住请求表时先不拉事件，返回列表再补。
+    if (parseCycleRangeFromUrl() || usageEventsLoaded) return;
+    usageEventsLoaded = true;
+    await loadEvents({ reset: true });
+    const syncedMs = Date.parse(eventsSyncedAt || '');
+    // 本地已有近 30 分钟内的落库结果时不再打 Cursor，打开详情先出表。
+    if (!Number.isFinite(syncedMs) || Date.now() - syncedMs >= 30 * 60 * 1000) {
+      await loadEvents({ reset: true, forceSync: true });
+    }
+  } catch (e) {
+    usageEventsLoaded = false;
+    throw e;
+  }
 }
 
 els.btnRefresh?.addEventListener('click', async () => {
@@ -1043,8 +1086,11 @@ els.btnRefresh?.addEventListener('click', async () => {
       method: 'POST',
       body: '{}',
     });
+    recordsLoaded = false;
+    usageEventsLoaded = false;
     await loadMember();
-    await loadEvents({ reset: true });
+    if (location.hash === '#records') await loadMemberRecords();
+    else await ensureUsagePane();
     toast('已刷新');
   } catch (e) {
     toast(e.message || String(e));
@@ -1191,7 +1237,7 @@ function renderCycleDetail(d) {
   );
   document.getElementById('btnBackCycleList')?.addEventListener('click', () => {
     history.pushState(null, '', cycleRangeHref(null, null));
-    void applyCycleRangeView();
+    void applyCycleRangeView().then(() => ensureUsagePane().catch((e) => toast(e.message || String(e))));
   });
 }
 
@@ -1270,7 +1316,13 @@ async function applyCycleRangeView() {
   }
 }
 
-window.addEventListener('popstate', () => void applyCycleRangeView());
+window.addEventListener('popstate', () => {
+  void applyCycleRangeView().then(() => {
+    if (location.hash !== '#records' && !parseCycleRangeFromUrl()) {
+      void ensureUsagePane().catch((e) => toast(e.message || String(e)));
+    }
+  });
+});
 
 els.btnLoadEvents?.addEventListener('click', () => loadEvents({ reset: true, forceSync: true }));
 els.eventsDays?.addEventListener('change', () => loadEvents({ reset: true }));
