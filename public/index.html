@@ -80,7 +80,7 @@
                 归档 <span class="filter-count" data-count="archived">0</span>
               </button>
             </div>
-            <input type="search" id="searchInput" placeholder="搜索账号名称 / 邮箱…" />
+            <input type="search" id="searchInput" name="account-search" autocomplete="off" placeholder="搜索账号名称 / 邮箱…" />
             <select id="sortBy" aria-label="排序">
               <option value="remaining">按剩余额度</option>
               <option value="todayTokens">按今日 tokens</option>
@@ -566,8 +566,10 @@
         <div class="filter-tabs" id="todayRankMode" role="tablist" aria-label="排行维度">
           <button type="button" class="filter-tab active" data-mode="people">按账号</button>
           <button type="button" class="filter-tab" data-mode="model">按模型</button>
+          <button type="button" class="filter-tab" data-mode="overall">整体</button>
         </div>
-        <div class="rank-table-wrap rank-table-wrap-tall">
+        <div id="todayUsageOverview" class="today-usage-overview hidden"></div>
+        <div class="rank-table-wrap rank-table-wrap-tall" id="todayRankTableWrap">
           <table class="rank-table" id="todayRankTable" data-rank="people">
             <thead>
               <tr>

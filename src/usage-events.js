@@ -372,3 +372,134 @@ function localDayKeyFromMs(ms) {
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
 }
+
+const HOUR_MS = 3600000;
+
+/**
+ * 近 24 个本地整点小时（含当前未走完的这一小时），对照再往前的 24 小时。
+ * @param {number} [nowMs]
+ */
+export function usage24hHourWindow(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  d.setMinutes(0, 0, 0);
+  const startMs = d.getTime() - 23 * HOUR_MS;
+  return {
+    startMs,
+    endMs: nowMs,
+    prevStartMs: startMs - 24 * HOUR_MS,
+    prevEndMs: startMs,
+  };
+}
+
+/** @param {any} summary */
+function summaryTokens(summary) {
+  return Number(summary?.spendTokens ?? summary?.totalTokens) || 0;
+}
+
+/**
+ * 把窗口汇总和小时桶收成详情页近 24 小时报表。
+ * @param {{
+ *   summary?: any,
+ *   prevSummary?: any,
+ *   hourRows?: Array<{ hour_offset?: unknown, hourOffset?: unknown, tokens?: unknown, requests?: unknown }>,
+ *   startMs: number,
+ * }} input
+ */
+export function usage24hReportFromRows(input) {
+  const startMs = Number(input.startMs) || 0;
+  const summary = input.summary || {};
+  const prevSummary = input.prevSummary || {};
+  /** @type {Map<number, { tokens: number, requests: number }>} */
+  const byHour = new Map();
+  for (const row of input.hourRows || []) {
+    const offset = Number(row.hour_offset ?? row.hourOffset);
+    if (!Number.isFinite(offset) || offset < 0 || offset > 23) continue;
+    byHour.set(offset, {
+      tokens: Number(row.tokens) || 0,
+      requests: Number(row.requests) || 0,
+    });
+  }
+  const hourly = [];
+  /** @type {{ label: string, tokens: number, requests: number } | null} */
+  let peak = null;
+  for (let i = 0; i < 24; i++) {
+    const d = new Date(startMs + i * HOUR_MS);
+    const bucket = byHour.get(i) || { tokens: 0, requests: 0 };
+    const point = {
+      label: `${String(d.getHours()).padStart(2, '0')}:00`,
+      tokens: bucket.tokens,
+      requests: bucket.requests,
+    };
+    hourly.push(point);
+    if (point.tokens > 0 && (!peak || point.tokens > peak.tokens)) peak = point;
+  }
+  const tokens = summaryTokens(summary);
+  const topModels = (Array.isArray(summary.topModels) ? summary.topModels : [])
+    .map((m) => ({ model: String(m.model || 'unknown'), tokens: Number(m.tokens) || 0 }))
+    .filter((m) => m.tokens > 0)
+    .slice(0, 3);
+  const top = topModels[0] || null;
+  const cacheReadTokens = Number(summary.cacheReadTokens) || 0;
+  return {
+    tokens,
+    requests: Number(summary.requestCount) || 0,
+    dollars: Number(summary.spendDollars ?? summary.billedDollars) || 0,
+    prevTokens: summaryTokens(prevSummary),
+    prevRequests: Number(prevSummary.requestCount) || 0,
+    inputTokens: Number(summary.inputTokens) || 0,
+    outputTokens: Number(summary.outputTokens) || 0,
+    cacheReadTokens,
+    cacheWriteTokens: Number(summary.cacheWriteTokens) || 0,
+    topModels,
+    topModel: top ? top.model : null,
+    // 模型分项口径可能回退 total_tokens，占比封顶避免超过 100%
+    topModelShare: tokens > 0 && top ? Math.min(1, top.tokens / tokens) : 0,
+    cacheReadShare: tokens > 0 ? Math.min(1, cacheReadTokens / tokens) : 0,
+    peakHour: peak,
+    hourly,
+  };
+}
+
+/**
+ * 今日自然日用量：从本地 0 点画到当前小时，未到的小时不占位。
+ * @param {{
+ *   summary?: any,
+ *   hourRows?: Array<{ hour_offset?: unknown, hourOffset?: unknown, tokens?: unknown, requests?: unknown }>,
+ *   startMs: number,
+ *   nowMs?: number,
+ *   accounts?: unknown,
+ * }} input
+ */
+export function todayUsageReportFromRows(input) {
+  const startMs = Number(input.startMs) || 0;
+  const nowMs = Number(input.nowMs) || Date.now();
+  const base = usage24hReportFromRows({
+    summary: input.summary,
+    prevSummary: {},
+    hourRows: input.hourRows,
+    startMs,
+  });
+  const elapsed = Math.min(24, Math.max(1, Math.floor((nowMs - startMs) / HOUR_MS) + 1));
+  const hourly = base.hourly.slice(0, elapsed);
+  /** @type {{ label: string, tokens: number, requests: number } | null} */
+  let peak = null;
+  for (const point of hourly) {
+    if (point.tokens > 0 && (!peak || point.tokens > peak.tokens)) peak = point;
+  }
+  return {
+    tokens: base.tokens,
+    requests: base.requests,
+    dollars: base.dollars,
+    inputTokens: base.inputTokens,
+    outputTokens: base.outputTokens,
+    cacheReadTokens: base.cacheReadTokens,
+    cacheWriteTokens: base.cacheWriteTokens,
+    topModels: base.topModels,
+    topModel: base.topModel,
+    topModelShare: base.topModelShare,
+    cacheReadShare: base.cacheReadShare,
+    accounts: Number(input.accounts) || 0,
+    peakHour: peak,
+    hourly,
+  };
+}

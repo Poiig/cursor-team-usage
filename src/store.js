@@ -249,6 +249,21 @@ export async function aggregateMemberSpendDays(memberId, last30Start, endMs, tod
   return api().aggregateMemberSpendDays(memberId, last30Start, endMs, todayStart);
 }
 
+/** @param {string} memberId @param {number} startMs @param {number} endMs */
+export async function aggregateUsageHoursInRange(memberId, startMs, endMs) {
+  return api().aggregateUsageHoursInRange(memberId, startMs, endMs);
+}
+
+/** @param {number} startMs @param {number} endMs @param {string[]} [excludeMemberIds] */
+export async function summarizeTeamUsageEventsInRange(startMs, endMs, excludeMemberIds) {
+  return api().summarizeTeamUsageEventsInRange(startMs, endMs, excludeMemberIds);
+}
+
+/** @param {number} startMs @param {number} endMs @param {string[]} [excludeMemberIds] */
+export async function aggregateTeamUsageHoursInRange(startMs, endMs, excludeMemberIds) {
+  return api().aggregateTeamUsageHoursInRange(startMs, endMs, excludeMemberIds);
+}
+
 /** @param {number} startMs @param {number} endMs @param {string[]} [excludeMemberIds] */
 export async function aggregateUsageModelsInRange(startMs, endMs, excludeMemberIds) {
   return api().aggregateUsageModelsInRange(startMs, endMs, excludeMemberIds);

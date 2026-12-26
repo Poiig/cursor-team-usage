@@ -81,6 +81,8 @@ import {
 } from './session-auth.js';
 import {
   addMember,
+  aggregateTeamUsageHoursInRange,
+  aggregateUsageHoursInRange,
   aggregateUsageModelAccountsInRange,
   aggregateUsageModelsInRange,
   deleteHostActivitySince,
@@ -97,6 +99,8 @@ import {
   listMembers,
   listMemberSessions,
   listUsageEvents,
+  summarizeTeamUsageEventsInRange,
+  summarizeUsageEventsInRange,
   pruneOperationalData,
   listBillingCycles,
   savePlanProbe,
@@ -109,7 +113,7 @@ import {
 } from './store.js';
 import { resolveDetailBillingCycles } from './member-billing-cycles.js';
 import { attachAddedByLabels, backfillMemberAddedBy } from './member-added-by.js';
-import { localDayStartMs } from './usage-events.js';
+import { localDayStartMs, todayUsageReportFromRows, usage24hHourWindow, usage24hReportFromRows } from './usage-events.js';
 import {
   archiveYesterdayPercents,
   msUntilNextLocalMidnight,
@@ -1102,6 +1106,21 @@ function setupLogPruneSchedule() {
     },
     24 * 3600 * 1000,
   );
+}
+
+/**
+ * 详情页近 24 小时 token 报表：读落库事件，不打 Cursor。
+ * @param {string} memberId
+ * @param {number} [nowMs]
+ */
+async function loadMemberUsage24h(memberId, nowMs = Date.now()) {
+  const win = usage24hHourWindow(nowMs);
+  const [summary, prevSummary, hourRows] = await Promise.all([
+    summarizeUsageEventsInRange(memberId, win.startMs, win.endMs),
+    summarizeUsageEventsInRange(memberId, win.prevStartMs, win.prevEndMs),
+    aggregateUsageHoursInRange(memberId, win.startMs, win.endMs),
+  ]);
+  return usage24hReportFromRows({ summary, prevSummary, hourRows, startMs: win.startMs });
 }
 
 /**
@@ -2761,6 +2780,29 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, log });
     }
 
+    if (method === 'GET' && pathname === '/api/usage/today') {
+      const now = Date.now();
+      const startMs = localDayStartMs(now);
+      const endMs = now + 1;
+      const allMembers = await listMembers();
+      const freeIds = allMembers.filter((m) => isFreePlan(m) || isArchivedMember(m)).map((m) => m.id);
+      const [summary, hourRows] = await Promise.all([
+        summarizeTeamUsageEventsInRange(startMs, endMs, freeIds),
+        aggregateTeamUsageHoursInRange(startMs, endMs, freeIds),
+      ]);
+      return sendJson(res, 200, {
+        startMs,
+        endMs,
+        ...todayUsageReportFromRows({
+          summary,
+          hourRows,
+          startMs,
+          nowMs: now,
+          accounts: summary.accounts,
+        }),
+      });
+    }
+
     if (method === 'GET' && pathname === '/api/usage/today-models') {
       const now = Date.now();
       const startMs = localDayStartMs(now);
@@ -3215,6 +3257,11 @@ const server = http.createServer(async (req, res) => {
           publicMember.billingCycles = await resolveDetailBillingCycles(member, rows);
         } catch {
           publicMember.billingCycles = { current: null, previous: null, cycles: [] };
+        }
+        try {
+          publicMember.usage24h = await loadMemberUsage24h(id);
+        } catch {
+          publicMember.usage24h = null;
         }
         return sendJson(res, 200, { member: publicMember });
       }

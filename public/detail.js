@@ -50,6 +50,7 @@ const els = {
   sub: document.getElementById('detailSub'),
   meta: document.getElementById('detailMeta'),
   meters: document.getElementById('detailMeters'),
+  usage24h: document.getElementById('usage24h'),
   pace: document.getElementById('detailPace'),
   chartSpend: document.getElementById('chartSpend'),
   chartTokens: document.getElementById('chartTokens'),
@@ -189,17 +190,20 @@ function renderBarChart(el, points, color, formatValue = (v) => String(v)) {
     el.innerHTML = `<div class="chart-empty">No data</div>`;
     return;
   }
-  const w = 640;
   const h = 180;
-  const padL = 52;
+  const box = el.getBoundingClientRect();
+  // 宽卡片按实际宽高比铺满，固定 640 会在两侧留白
+  const w = box.width > 0 && box.height > 0 ? Math.max(320, Math.round((box.width / box.height) * h)) : 640;
   const padR = 16;
   const padT = 16;
   const padB = 28;
   const max = Math.max(...points.map((p) => p.value), 1);
+  const fmt = (v) => formatValue(Number(v) || 0);
+  // 中文单位比数字宽，左栏按最长刻度留空，避免压到柱子上
+  const padL = Math.max(52, 18 + fmt(max).length * 9);
   const plotH = h - padT - padB;
   const plotW = w - padL - padR;
   const bw = plotW / points.length;
-  const fmt = (v) => formatValue(Number(v) || 0);
   const yTicks = [0, 0.5, 1].map((t) => {
     const val = max * t;
     const y = padT + plotH * (1 - t);
@@ -222,7 +226,8 @@ function renderBarChart(el, points, color, formatValue = (v) => String(v)) {
     .map((p, i) => {
       if (points.length > 16 && i % 5 !== 0 && i !== points.length - 1) return '';
       const x = padL + i * bw + bw / 2;
-      const label = String(p.label || '').slice(5);
+      const raw = String(p.label || '');
+      const label = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw.slice(5) : raw;
       return `<text x="${x}" y="${h - 8}" text-anchor="middle" fill="currentColor" font-size="10" opacity="0.65">${escapeHtml(label)}</text>`;
     })
     .join('');
@@ -743,6 +748,83 @@ function renderAssignees(row) {
     .join('');
 }
 
+/** 0 也要显示成 0，避免 formatTokens 把空窗画成破折号。 */
+function tokensOrZero(n) {
+  const v = Number(n) || 0;
+  return v > 0 ? formatTokens(v) : '0';
+}
+
+/** 相对前 24 小时的 token 环比；前窗为 0 时无法比。 */
+function usage24hDeltaText(cur, prev) {
+  const a = Number(cur) || 0;
+  const b = Number(prev) || 0;
+  if (!a && !b) return '—';
+  if (!b) return '新增';
+  const pct = ((a - b) / b) * 100;
+  const sign = pct > 0 ? '+' : '';
+  return `${sign}${pct.toFixed(0)}%`;
+}
+
+/**
+ * 近 24 小时 token 报表：汇总行 + 按小时柱 + 一句构成分析。
+ * @param {any} report
+ */
+function renderUsage24h(report) {
+  if (!els.usage24h) return;
+  if (!report) {
+    els.usage24h.hidden = true;
+    els.usage24h.innerHTML = '';
+    return;
+  }
+  const tokens = Number(report.tokens) || 0;
+  const requests = Number(report.requests) || 0;
+  const prevTokens = Number(report.prevTokens) || 0;
+  const peak = report.peakHour;
+  const cell = (label, value, title) => `
+    <div class="spend-cell">
+      <span class="k">${escapeHtml(label)}</span>
+      <span class="v" title="${escapeHtml(title || value)}">${escapeHtml(value)}</span>
+    </div>`;
+  const peakText = peak ? `${peak.label} · ${tokensOrZero(peak.tokens)}` : '—';
+  const topShare = Math.round((Number(report.topModelShare) || 0) * 100);
+  const cacheShare = Math.round((Number(report.cacheReadShare) || 0) * 100);
+  const bits = [];
+  if (peak) bits.push(`峰值 ${peak.label}，${tokensOrZero(peak.tokens)} tokens`);
+  if (report.topModel) bits.push(`主力 ${report.topModel} 占 ${topShare}%`);
+  if (tokens > 0) {
+    bits.push(
+      `输入 ${tokensOrZero(report.inputTokens)} · 输出 ${tokensOrZero(report.outputTokens)} · 缓存读 ${tokensOrZero(report.cacheReadTokens)}（${cacheShare}%）`,
+    );
+  }
+  const analysis = tokens
+    ? bits.join('；') + '。'
+    : '近 24 小时暂无落库用量。打开本页会同步请求记录，稍后刷新即可。';
+  els.usage24h.hidden = false;
+  els.usage24h.innerHTML = `
+    <h3>近 24 小时 token</h3>
+    <div class="spend-row">
+      ${cell('近 24 小时', `${tokensOrZero(tokens)} · ${requests} 次 · ${money(report.dollars || 0)}`)}
+      ${cell('前 24 小时', `${tokensOrZero(prevTokens)} · ${Number(report.prevRequests) || 0} 次`)}
+      ${cell('环比', usage24hDeltaText(tokens, prevTokens), '相对前 24 小时 tokens')}
+      ${cell('峰值时段', peakText)}
+    </div>
+    <p class="muted usage-24h-analysis">${escapeHtml(analysis)}</p>
+    <div id="chartUsage24h" class="chart-box"></div>
+  `;
+  const chart = document.getElementById('chartUsage24h');
+  const hourly = Array.isArray(report.hourly) ? report.hourly : [];
+  if (!tokens) {
+    if (chart) chart.innerHTML = `<div class="chart-empty">No data</div>`;
+    return;
+  }
+  renderBarChart(
+    chart,
+    hourly.map((h) => ({ label: h.label, value: Number(h.tokens) || 0 })),
+    '#38bdf8',
+    (v) => (v <= 0 ? '0' : formatTokens(v)),
+  );
+}
+
 function renderMember() {
   if (!member) return;
   renderUsageRecords(member);
@@ -791,6 +873,7 @@ function renderMember() {
     progress.map((line) => renderProgressLine(line, history)).join('') +
     values.map((line) => renderValuesLine(line)).join('') +
     (spend ? renderSpendRow(spend) : '');
+  renderUsage24h(member.usage24h);
 
   const daily = snap?.spend?.daily || [];
   renderBarChart(
@@ -939,7 +1022,7 @@ async function loadMemberRecords() {
   if (els.deviceBody) els.deviceBody.innerHTML = emptyRow(viewerIsAdmin ? 6 : 5, '加载中…');
   if (els.accountSwitchBody) els.accountSwitchBody.innerHTML = emptyRow(4, '加载中…');
   const data = await api(`/api/members/${encodeURIComponent(memberId)}?records=1`);
-  member = data.member;
+  member = { ...data.member, usage24h: data.member?.usage24h ?? member?.usage24h };
   recordsLoaded = true;
   renderMember();
 }

@@ -1193,21 +1193,88 @@ function openDayRank(date) {
   els.todayRankDialog?.showModal();
 }
 
-/** 按人 / 按模型共用同一个表，切换时只重绘，不重新打开弹窗。 */
+/** 按人 / 按模型共用同一个表；整体页改画汇总，不重新打开弹窗。 */
 function renderDayRank() {
   const mode = todayRankDate ? 'people' : todayRankMode;
   const drilled = mode === 'model' && Boolean(todayRankModel);
+  const overall = mode === 'overall';
   const tabs = document.getElementById('todayRankMode');
   if (tabs) tabs.hidden = Boolean(todayRankDate);
   tabs?.querySelectorAll('[data-mode]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.mode === mode);
   });
   document.getElementById('btnTodayRankBack')?.classList.toggle('hidden', !drilled);
+  document.getElementById('todayRankTableWrap')?.classList.toggle('hidden', overall);
+  document.getElementById('todayUsageOverview')?.classList.toggle('hidden', !overall);
   const table = document.getElementById('todayRankTable');
   if (table) table.dataset.rank = drilled ? 'accounts' : mode === 'model' ? 'model' : 'people';
-  if (drilled) void renderModelAccountRank(todayRankModel);
+  if (overall) void renderTodayOverview();
+  else if (drilled) void renderModelAccountRank(todayRankModel);
   else if (mode === 'model') void renderModelRank();
   else renderPeopleRank(todayRankDate);
+}
+
+/** 丢掉过期的整体页请求，避免切走页签后旧数据盖上来。 */
+let todayOverviewSeq = 0;
+
+/** 今日 0 点到 24 点的全团队落库用量；未到的小时不画。 */
+async function renderTodayOverview() {
+  const seq = ++todayOverviewSeq;
+  const titleEl = document.getElementById('todayRankTitle');
+  const hintEl = document.getElementById('todayRankHint');
+  const box = document.getElementById('todayUsageOverview');
+  if (titleEl) titleEl.textContent = '今日用量';
+  if (hintEl) hintEl.textContent = '统计今日 00:00 至 24:00 的落库用量，截至当前时刻；不含 Free 和已归档账号。';
+  if (!box) return;
+  box.innerHTML = `<p class="muted">加载中…</p>`;
+  try {
+    const data = await api('/api/usage/today');
+    if (seq !== todayOverviewSeq || todayRankMode !== 'overall' || todayRankDate) return;
+    const tokens = Number(data.tokens) || 0;
+    const requests = Number(data.requests) || 0;
+    const peak = data.peakHour;
+    const topShare = Math.round((Number(data.topModelShare) || 0) * 100);
+    const cacheShare = Math.round((Number(data.cacheReadShare) || 0) * 100);
+    const bits = [];
+    if (peak) bits.push(`峰值 ${peak.label}，${formatTokens(peak.tokens) || '0'} tokens`);
+    if (data.topModel) bits.push(`主力 ${data.topModel} 占 ${topShare}%`);
+    if (tokens > 0) {
+      bits.push(
+        `输入 ${formatTokens(data.inputTokens) || '0'} · 输出 ${formatTokens(data.outputTokens) || '0'} · 缓存读 ${formatTokens(data.cacheReadTokens) || '0'}（${cacheShare}%）`,
+      );
+    }
+    const analysis = tokens ? `${bits.join('；')}。` : '今日暂无落库用量。';
+    const cell = (label, value) => `
+      <div class="spend-cell">
+        <span class="k">${escapeHtml(label)}</span>
+        <span class="v" title="${escapeHtml(value)}">${escapeHtml(value)}</span>
+      </div>`;
+    box.innerHTML = `
+      <div class="spend-row">
+        ${cell('今日 tokens', formatTokens(tokens) || '0')}
+        ${cell('调用次数', String(requests))}
+        ${cell('花费', money(data.dollars || 0))}
+        ${cell('有用量账号', String(Number(data.accounts) || 0))}
+      </div>
+      <p class="muted today-usage-analysis">${escapeHtml(analysis)}</p>
+      <div id="chartTodayOverview" class="chart-box"></div>
+    `;
+    const chart = document.getElementById('chartTodayOverview');
+    const hourly = Array.isArray(data.hourly) ? data.hourly : [];
+    if (!tokens) {
+      if (chart) chart.innerHTML = `<div class="chart-empty">暂无数据</div>`;
+      return;
+    }
+    renderBarChart(
+      chart,
+      hourly.map((h) => ({ label: h.label, value: Number(h.tokens) || 0 })),
+      '#38bdf8',
+      (v) => (v <= 0 ? '0' : formatTokens(v)),
+    );
+  } catch (e) {
+    if (seq !== todayOverviewSeq) return;
+    box.innerHTML = `<p class="muted">加载失败：${escapeHtml(e?.message || String(e))}</p>`;
+  }
 }
 
 /**
@@ -4550,7 +4617,7 @@ els.btnRulesCancel?.addEventListener('click', () => els.rulesDialog?.close());
 
 document.getElementById('todayRankMode')?.addEventListener('click', (e) => {
   const mode = e.target.closest('[data-mode]')?.dataset.mode;
-  if (mode !== 'people' && mode !== 'model') return;
+  if (mode !== 'people' && mode !== 'model' && mode !== 'overall') return;
   todayRankModel = '';
   if (mode !== todayRankMode) todayRankMode = mode;
   renderDayRank();

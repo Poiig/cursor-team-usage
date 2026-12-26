@@ -1115,6 +1115,102 @@ export async function aggregateMemberSpendDays(memberId, last30Start, endMs, tod
 }
 
 /**
+ * 窗口内按小时桶汇总 tokens / 次数，供详情页近 24 小时图。
+ * @param {string} memberId
+ * @param {number} startMs
+ * @param {number} endMs
+ */
+export async function aggregateUsageHoursInRange(memberId, startMs, endMs) {
+  if (!memberId) return [];
+  const { rows } = await db().query(
+    `SELECT FLOOR((ts_ms - $2)::numeric / 3600000)::int AS hour_offset,
+            COALESCE(SUM(${SQL_EVENT_TOKEN_PARTS}), 0)::bigint AS tokens,
+            COUNT(*)::int AS requests
+     FROM usage_events
+     WHERE member_id = $1 AND ts_ms >= $2 AND ts_ms < $3
+     GROUP BY 1
+     ORDER BY 1 ASC`,
+    [memberId, startMs, endMs],
+  );
+  return rows;
+}
+
+/** 报表排除名单拼成 NOT IN；空名单不加条件。 */
+function usageExcludeSql(excludeMemberIds, params) {
+  const excl = [...new Set((excludeMemberIds || []).map(String).filter(Boolean))];
+  if (!excl.length) return '';
+  const start = params.length + 1;
+  params.push(...excl);
+  return `AND member_id NOT IN (${excl.map((_, i) => `$${start + i}`).join(',')})`;
+}
+
+/**
+ * 全团队窗口汇总，口径与单账号 summarizeUsageEventsInRange 相同。
+ * @param {number} startMs
+ * @param {number} endMs
+ * @param {string[]} [excludeMemberIds]
+ */
+export async function summarizeTeamUsageEventsInRange(startMs, endMs, excludeMemberIds = []) {
+  const params = [startMs, endMs];
+  const notIn = usageExcludeSql(excludeMemberIds, params);
+  const { rows } = await db().query(
+    `SELECT COUNT(*)::int AS request_count,
+            COUNT(DISTINCT member_id)::int AS accounts,
+            COALESCE(SUM(${SQL_EVENT_BILLED_CENTS}), 0)::bigint AS billed_cents,
+            COALESCE(SUM(CASE WHEN token_cents IS NOT NULL THEN token_cents ELSE 0 END), 0)::bigint AS token_value_cents,
+            COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+            COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+            COALESCE(SUM(cache_write_tokens), 0)::bigint AS cache_write_tokens,
+            COALESCE(SUM(${SQL_EVENT_TOKEN_PARTS}), 0)::bigint AS spend_tokens
+     FROM usage_events
+     WHERE ts_ms >= $1 AND ts_ms < $2
+       ${notIn}`,
+    params,
+  );
+  const modelParams = [startMs, endMs];
+  const modelNotIn = usageExcludeSql(excludeMemberIds, modelParams);
+  const { rows: modelRows } = await db().query(
+    `SELECT COALESCE(NULLIF(model, ''), 'unknown') AS model,
+            COALESCE(SUM(${SQL_EVENT_MODEL_TOKENS}), 0)::bigint AS tokens
+     FROM usage_events
+     WHERE ts_ms >= $1 AND ts_ms < $2
+       ${modelNotIn}
+     GROUP BY 1
+     HAVING COALESCE(SUM(${SQL_EVENT_MODEL_TOKENS}), 0) > 0
+     ORDER BY tokens DESC, model ASC`,
+    modelParams,
+  );
+  return {
+    ...usageRangeSummaryFromSql(rows[0] || {}, modelRows),
+    accounts: Number(rows[0]?.accounts) || 0,
+  };
+}
+
+/**
+ * 全团队按小时汇总 tokens / 次数，小时从 startMs 起算。
+ * @param {number} startMs
+ * @param {number} endMs
+ * @param {string[]} [excludeMemberIds]
+ */
+export async function aggregateTeamUsageHoursInRange(startMs, endMs, excludeMemberIds = []) {
+  const params = [startMs, endMs];
+  const notIn = usageExcludeSql(excludeMemberIds, params);
+  const { rows } = await db().query(
+    `SELECT FLOOR((ts_ms - $1)::numeric / 3600000)::int AS hour_offset,
+            COALESCE(SUM(${SQL_EVENT_TOKEN_PARTS}), 0)::bigint AS tokens,
+            COUNT(*)::int AS requests
+     FROM usage_events
+     WHERE ts_ms >= $1 AND ts_ms < $2
+       ${notIn}
+     GROUP BY 1
+     ORDER BY 1 ASC`,
+    params,
+  );
+  return rows;
+}
+
+/**
  * 全团队按模型汇总 tokens（今日排行等报表用，直接读落库事件）。
  * @param {number} startMs
  * @param {number} endMs

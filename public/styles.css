@@ -902,6 +902,23 @@ button.chip {
   word-break: break-all;
 }
 
+.usage-24h {
+  margin-top: 14px;
+}
+
+.usage-24h .spend-row {
+  margin-top: 0;
+}
+
+.usage-24h-analysis {
+  margin: 8px 0 0;
+  font-size: 13px;
+}
+
+.usage-24h .chart-box {
+  margin-top: 8px;
+}
+
 .charts {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
@@ -2313,6 +2330,22 @@ code {
 .rank-table-wrap-tall {
   max-height: min(62vh, 560px);
   overflow: auto;
+}
+
+.today-usage-overview {
+  display: grid;
+  gap: 8px;
+  min-height: 0;
+  overflow: auto;
+}
+
+.today-usage-overview .spend-row {
+  margin-top: 0;
+}
+
+.today-usage-analysis {
+  margin: 0;
+  font-size: 13px;
 }
 
 /* 名称列封顶，数字列按比例铺开，避免长账号/模型把后面几列挤在一起 */

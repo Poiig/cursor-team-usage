@@ -1084,15 +1084,16 @@ export function renderBarChart(el, points, color, formatValue = (v) => String(v)
   }
   const h = 180;
   const w = chartViewWidth(el, h);
-  const padL = 44;
   const padR = 12;
   const padT = 14;
   const padB = 28;
   const max = Math.max(...points.map((p) => Number(p.value) || 0), 1);
+  const fmt = (v) => formatValue(Number(v) || 0);
+  // 中文单位比数字宽，左栏按最长刻度留空，避免压到柱子上
+  const padL = Math.max(44, 18 + fmt(max).length * 9);
   const plotH = h - padT - padB;
   const plotW = w - padL - padR;
   const bw = plotW / points.length;
-  const fmt = (v) => formatValue(Number(v) || 0);
   const yTicks = [0, 0.5, 1]
     .map((t) => {
       const val = max * t;
@@ -1102,7 +1103,8 @@ export function renderBarChart(el, points, color, formatValue = (v) => String(v)
       <text x="${padL - 6}" y="${y + 3}" text-anchor="end" fill="currentColor" font-size="10" opacity="0.65">${escapeHtml(fmt(val))}</text>`;
     })
     .join('');
-  const showValues = bw >= 30;
+  // 按小时的柱一多，柱顶数字会叠在一起，也容易顶到图外
+  const showValues = bw >= 30 && points.length <= 16;
   const bars = points
     .map((p, i) => {
       const value = Number(p.value) || 0;

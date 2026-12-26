@@ -100,6 +100,9 @@ import {
   usageEventsNeedSync,
   usageEventsRecentlySynced,
   spendPeriodsFromDayRows,
+  todayUsageReportFromRows,
+  usage24hHourWindow,
+  usage24hReportFromRows,
   usageEventFromStoreRow,
 } from '../src/usage-events.js';
 import { fillSnapshotSpendFromLocalEvents } from '../src/usage-events-sync.js';
@@ -3006,6 +3009,79 @@ test('usageEventsRangeStartMs 按本地自然日含今天', async () => {
   assert.equal(usageEventsRangeStartMs(7, now), todayStart - 6 * 86400000);
 });
 
+test('近 24 小时窗口按本地整点对齐，并带上前一段对照窗', () => {
+  const now = Date.parse('2026-10-14T12:12:00+08:00');
+  const win = usage24hHourWindow(now);
+  const hourStart = Date.parse('2026-10-14T12:00:00+08:00');
+  assert.equal(win.endMs, now);
+  assert.equal(win.startMs, hourStart - 23 * 3600000);
+  assert.equal(win.prevEndMs, win.startMs);
+  assert.equal(win.prevStartMs, win.startMs - 24 * 3600000);
+});
+
+test('今日整体报表只画到当前小时，并从 0 点起标峰值', () => {
+  const startMs = Date.parse('2026-10-14T00:00:00+08:00');
+  const nowMs = Date.parse('2026-10-14T02:12:00+08:00');
+  const report = todayUsageReportFromRows({
+    startMs,
+    nowMs,
+    accounts: 3,
+    summary: {
+      spendTokens: 900,
+      requestCount: 5,
+      spendDollars: 0,
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 750,
+      topModels: [{ model: 'auto', tokens: 900 }],
+    },
+    hourRows: [
+      { hour_offset: 0, tokens: 200, requests: 2 },
+      { hour_offset: 2, tokens: 700, requests: 3 },
+      { hour_offset: 8, tokens: 999, requests: 1 },
+    ],
+  });
+  assert.equal(report.hourly.length, 3);
+  assert.equal(report.hourly[0].label, '00:00');
+  assert.equal(report.hourly[2].label, '02:00');
+  assert.equal(report.hourly[2].tokens, 700);
+  assert.equal(report.peakHour?.label, '02:00');
+  assert.equal(report.accounts, 3);
+  assert.equal(report.tokens, 900);
+  assert.equal(report.topModel, 'auto');
+});
+
+test('近 24 小时报表填满 24 个小时桶并标出峰值', () => {
+  const startMs = Date.parse('2026-10-13T13:00:00+08:00');
+  const report = usage24hReportFromRows({
+    startMs,
+    summary: {
+      spendTokens: 3000,
+      requestCount: 4,
+      spendDollars: 1.2,
+      inputTokens: 400,
+      outputTokens: 200,
+      cacheReadTokens: 2400,
+      cacheWriteTokens: 0,
+      topModels: [{ model: 'claude', tokens: 2100 }, { model: 'gpt', tokens: 900 }],
+    },
+    prevSummary: { spendTokens: 1500, requestCount: 2 },
+    hourRows: [
+      { hour_offset: 2, tokens: 500, requests: 1 },
+      { hourOffset: 7, tokens: 2500, requests: 3 },
+    ],
+  });
+  assert.equal(report.hourly.length, 24);
+  assert.equal(report.hourly[2].tokens, 500);
+  assert.equal(report.hourly[7].tokens, 2500);
+  assert.equal(report.peakHour?.tokens, 2500);
+  assert.equal(report.tokens, 3000);
+  assert.equal(report.prevTokens, 1500);
+  assert.equal(report.topModel, 'claude');
+  assert.equal(report.topModelShare, 0.7);
+  assert.equal(report.cacheReadShare, 0.8);
+});
+
 test('sqlite usage_events upsert 去重、model 筛选与分页', async () => {
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
@@ -3113,6 +3189,26 @@ test('sqlite usage_events upsert 去重、model 筛选与分页', async () => {
     assert.ok(todayOnly.total >= 1);
     assert.ok(todayOnly.events.every((e) => e.timestamp >= dayStart));
     assert.ok(!todayOnly.events.some((e) => e.id === 'd'));
+
+    const hStart = now - 23 * 3600000;
+    const hours = await store.aggregateUsageHoursInRange(memberId, hStart, now + 1);
+    const hourTokens = hours.reduce((s, r) => s + (Number(r.tokens) || 0), 0);
+    const hourSum = await store.summarizeUsageEventsInRange(memberId, hStart, now + 1);
+    assert.equal(hourTokens, hourSum.spendTokens);
+    assert.ok(hours.length >= 3);
+
+    await store.upsertUsageEvents('m-other', [mk('z', 'auto', 1, 40)]);
+    const team = await store.summarizeTeamUsageEventsInRange(dayStart, now + 1);
+    const mine = await store.summarizeUsageEventsInRange(memberId, dayStart, now + 1);
+    const other = await store.summarizeUsageEventsInRange('m-other', dayStart, now + 1);
+    assert.equal(team.spendTokens, mine.spendTokens + other.spendTokens);
+    assert.equal(team.accounts, 2);
+    const excluded = await store.summarizeTeamUsageEventsInRange(dayStart, now + 1, ['m-other']);
+    assert.equal(excluded.spendTokens, mine.spendTokens);
+    assert.equal(excluded.accounts, 1);
+    const teamHours = await store.aggregateTeamUsageHoursInRange(dayStart, now + 1);
+    const teamHourTokens = teamHours.reduce((s, r) => s + (Number(r.tokens) || 0), 0);
+    assert.equal(teamHourTokens, team.spendTokens);
 
     await store.close();
   } finally {

@@ -491,6 +491,21 @@ export async function aggregateMemberSpendDays() {
   return { dayRows: [], todayModelRows: [] };
 }
 
+/** 文件存储不落用量事件。 */
+export async function aggregateUsageHoursInRange() {
+  return [];
+}
+
+/** 文件存储不落用量事件。 */
+export async function summarizeTeamUsageEventsInRange() {
+  return { ...(await summarizeUsageEventsInRange()), accounts: 0 };
+}
+
+/** 文件存储不落用量事件。 */
+export async function aggregateTeamUsageHoursInRange() {
+  return [];
+}
+
 /** @param {string} id */
 export async function getMemberInternal(id) {
   const store = await readStore();
