@@ -2603,12 +2603,11 @@ async function loadLogs() {
     if (kind === 'hookFires' && els.hookFireLogBody) {
       const logs = (await api('/api/hook-fire-logs?limit=200'))?.logs || [];
       if (seq !== logsLoadSeq) return;
-      const eventLabel = (event) =>
-        ({ sessionStart: '会话开始', workspaceOpen: '打开工作区', stop: '对话结束', manual: '手动' }[
-          String(event || '')
-        ] ||
-        event ||
-        '—');
+      const eventLabel = (event) => {
+        const key = String(event || '');
+        const zh = { sessionStart: '会话开始', workspaceOpen: '打开工作区', stop: '对话结束', manual: '手动' }[key];
+        return zh ? `${key}（${zh}）` : key || '—';
+      };
       els.hookFireLogBody.innerHTML = logs.length
         ? logs
             .map((log) => {
@@ -2617,7 +2616,7 @@ async function loadLogs() {
             <td>${escapeHtml(formatDateTime(log.createdAt) || log.createdAt || '—')}</td>
             <td>${escapeHtml(log.operatorLabel || f['使用人'] || '—')}</td>
             <td>${escapeHtml(f['主机名'] || '—')}</td>
-            <td>${escapeHtml(eventLabel(f['事件']))}</td>
+            <td class="hook-fire-event">${escapeHtml(eventLabel(f['事件']))}</td>
             <td>${escapeHtml(f['插件版本'] || '—')}</td>
             <td>${escapeHtml(f['Grok版本'] || '—')}</td>
             <td>${escapeHtml(f['邮箱'] || '—')}</td>

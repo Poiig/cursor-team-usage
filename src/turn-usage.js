@@ -256,11 +256,44 @@ export async function dailyUserUsage(date, nowMs = Date.now()) {
   };
 }
 
-/** 人员详情用的近 24 小时用量。 @param {string} username */
+/**
+ * 人员详情逐轮列出 Hook 用量。时间新的在前，账号尽量对上号池显示名。
+ * @param {Array<any>} rows
+ * @param {any[]} members
+ */
+function personTurnRecords(rows, members) {
+  const byId = new Map(members.map((m) => [m.id, m]));
+  const byAccount = new Map();
+  for (const m of members) {
+    if (m.userId) byAccount.set(m.userId, m);
+    if (memberEmail(m)) byAccount.set(memberEmail(m), m);
+  }
+  return [...rows]
+    .sort((a, b) => b.tsMs - a.tsMs)
+    .map((row) => {
+      const member = byId.get(row.memberId) || byAccount.get(row.account);
+      return {
+        at: new Date(row.tsMs).toISOString(),
+        hostname: row.hostname,
+        memberId: member?.id || null,
+        displayName: member
+          ? member.displayName || memberEmail(member) || member.id
+          : row.account || null,
+        outsidePool: !member && Boolean(row.account || row.memberId),
+        model: row.model,
+        inputTokens: row.inputTokens,
+        outputTokens: row.outputTokens,
+        cacheTokens: row.cacheReadTokens + row.cacheWriteTokens,
+        totalTokens: turnTotal(row),
+      };
+    });
+}
+
+/** 人员详情用的近 24 小时用量，含逐轮明细。 @param {string} username */
 export async function recentTurnUsage(username) {
   const [rows, members] = await Promise.all([
     listTurnUsage(username, Date.now() - WINDOW_MS),
     getAllMembersInternal(),
   ]);
-  return summarizeTurnUsage(rows, members);
+  return { ...summarizeTurnUsage(rows, members), records: personTurnRecords(rows, members) };
 }

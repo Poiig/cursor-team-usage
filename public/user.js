@@ -202,6 +202,24 @@ async function load() {
   els.usageBody.innerHTML = usage?.turns
     ? usage.models.map((row) => usageRow(row, escapeHtml(row.model))).join('')
     : emptyRow(5, '近 24 小时暂无记录');
+  const records = usage?.records || [];
+  document.getElementById('personUsageRecords')?.classList.toggle('hidden', !usage?.turns);
+  document.getElementById('personUsageRecordBody').innerHTML = records.length
+    ? records
+        .map(
+          (row) => `<tr>
+            <td>${escapeHtml(formatDateTime(row.at) || '—')}</td>
+            <td>${usageAccountHtml(row, loadSettings().privacyMode)}</td>
+            <td>${escapeHtml(row.hostname || '—')}</td>
+            <td>${escapeHtml(row.model)}</td>
+            <td>${escapeHtml(formatTokens(row.totalTokens))}</td>
+            <td>${escapeHtml(formatTokens(row.inputTokens))}</td>
+            <td>${escapeHtml(formatTokens(row.outputTokens))}</td>
+            <td>${escapeHtml(formatTokens(row.cacheTokens))}</td>
+          </tr>`,
+        )
+        .join('')
+    : emptyRow(8, '近 24 小时暂无记录');
 
   const switches = data.switches || [];
   els.switchBody.innerHTML = switches.length

@@ -1744,6 +1744,15 @@ a.user-slot-link:hover .user-slot-name {
   text-decoration: underline;
 }
 
+/* 账号详情把头栏底边距清掉了；人员详情下面紧挨事实卡片，徽章会压到第一张卡上 */
+.person-panel .panel-head {
+  margin-bottom: 12px;
+}
+
+.person-panel .detail-head > div {
+  min-width: max-content;
+}
+
 .person-facts {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
@@ -1818,9 +1827,18 @@ a.user-slot-link:hover .user-slot-name {
 }
 
 /* 账号表和模型表上下叠放，列宽固定后两张表的数字能对齐 */
-#personUsageCard .data-table {
+#personUsageAccounts .data-table,
+#personUsageModels .data-table {
   table-layout: fixed;
   min-width: 560px;
+}
+
+#personUsageRecords .data-table {
+  min-width: 720px;
+}
+
+.hook-fire-event {
+  white-space: nowrap;
 }
 
 .user-avatar {

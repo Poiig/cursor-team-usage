@@ -2154,6 +2154,9 @@ test('人员详情：无痕迹时 404；有上报则返回聚合', async () => {
     assert.equal(used.turns, 2);
     assert.equal(used.totalTokens, 240);
     assert.deepEqual(used.models.map((m) => m.model).sort(), ['auto', 'grok-4.7']);
+    assert.equal(used.records.length, 2);
+    assert.deepEqual(used.records.map((r) => r.model).sort(), ['auto', 'grok-4.7']);
+    assert.ok(used.records[0].at >= used.records[1].at);
 
     const { memberTurnUsage } = await import('../src/turn-usage.js');
     const jwt = `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ sub: 'auth0|user_turn' })).toString('base64url')}.x`;
