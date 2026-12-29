@@ -1279,6 +1279,11 @@ async function reportHookFire() {
     grokVersion: grokBuildVersion() || undefined,
     email: process.env.CTU_HOOK_FIRE_EMAIL || undefined,
   };
+  // Cursor 经常不带 user_email，尤其是 sessionStart 和部分 stop；本机缓存邮箱是明文
+  if (!fire.email) {
+    const dbPath = vscdbPath();
+    if (existsSync(dbPath)) fire.email = (await readAuthValue(dbPath, 'cursorAuth/cachedEmail')) || undefined;
+  }
   const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
   const { ok, status, data } = await postJson(
     `${apiBaseUrl}/api/agent/hook-fire`,
