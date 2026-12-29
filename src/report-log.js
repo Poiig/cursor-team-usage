@@ -25,6 +25,29 @@ export async function recordReportEvent(input) {
   await pruneReportEvents(REPORT_EVENTS_MAX);
 }
 
+const HOOK_FIRE_EVENTS = new Set(['sessionStart', 'workspaceOpen', 'stop', 'manual']);
+
+/**
+ * Hook 触发上报里只收这几项，非法事件直接丢掉。
+ * @param {any} body
+ */
+export function normalizeHookFire(body) {
+  const event = String(body?.event || '').trim();
+  if (!HOOK_FIRE_EVENTS.has(event)) return null;
+  const text = (v, max) =>
+    String(v ?? '')
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim()
+      .slice(0, max) || null;
+  return {
+    event,
+    hostname: text(body?.hostname, 120),
+    pluginVersion: text(body?.pluginVersion, 40),
+    grokVersion: text(body?.grokVersion, 40),
+    email: text(body?.email, 200),
+  };
+}
+
 /** @param {number} [limit] */
 export async function listReportEvents(limit = 200) {
   const n = Math.max(1, Math.min(1000, Number(limit) || 200));

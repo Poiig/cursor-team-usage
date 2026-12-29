@@ -3,7 +3,16 @@
  * 全员可读；管理员可移出席位 / 删除号池账号（不回收授权）。
  */
 
-import { api, createToast, escapeHtml, formatDateTime, formatOperatorLabel } from './shared.js';
+import {
+  api,
+  createToast,
+  escapeHtml,
+  formatDateTime,
+  formatOperatorLabel,
+  formatTokens,
+  loadSettings,
+  usageAccountHtml,
+} from './shared.js';
 import { maybeStartFeatureTour } from './guide.js';
 
 const params = new URLSearchParams(location.search);
@@ -19,6 +28,9 @@ const els = {
   poolMembers: document.getElementById('personPoolMembers'),
   switchBody: document.getElementById('personSwitchBody'),
   reportBody: document.getElementById('personReportBody'),
+  usageCard: document.getElementById('personUsageCard'),
+  usageSummary: document.getElementById('personUsageSummary'),
+  usageBody: document.getElementById('personUsageBody'),
 };
 
 /** @type {{ username: string, role: string, guideCompleted?: boolean, guideSeen?: string[] } | null} */
@@ -166,6 +178,30 @@ async function load() {
 
   renderAccounts();
   renderPoolMembers();
+
+  const usage = data.recentUsage;
+  els.usageCard?.classList.toggle('hidden', !usage);
+  els.usageSummary.textContent = usage?.turns
+    ? `共 ${formatTokens(usage.totalTokens)} Tokens · ${usage.turns} 轮对话`
+    : '';
+  els.usageSummary.classList.toggle('hidden', !usage?.turns);
+  const usageRow = (row, labelHtml) => {
+    const share = usage.totalTokens ? ((row.tokens / usage.totalTokens) * 100).toFixed(1) : '0.0';
+    return `<tr>
+        <td>${labelHtml}</td>
+        <td>${escapeHtml(formatTokens(row.tokens))}</td>
+        <td>${escapeHtml(share)}%</td>
+        <td>${escapeHtml(String(row.turns))}</td>
+        <td>${escapeHtml(formatDateTime(row.lastAt) || '—')}</td>
+      </tr>`;
+  };
+  document.getElementById('personUsageAccounts').classList.toggle('hidden', !usage?.turns);
+  document.getElementById('personUsageAccountBody').innerHTML = (usage?.accounts || [])
+    .map((row) => usageRow(row, usageAccountHtml(row, loadSettings().privacyMode)))
+    .join('');
+  els.usageBody.innerHTML = usage?.turns
+    ? usage.models.map((row) => usageRow(row, escapeHtml(row.model))).join('')
+    : emptyRow(5, '近 24 小时暂无记录');
 
   const switches = data.switches || [];
   els.switchBody.innerHTML = switches.length

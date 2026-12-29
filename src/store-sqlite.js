@@ -823,6 +823,26 @@ export async function listSwitchApprovals(sinceIso) {
 export async function saveSwitchApproval(row) {
   return sideApi().saveSwitchApproval(row);
 }
+
+/** 个人每轮对话用量，重复的 (使用人, 轮次) 忽略，顺带清掉窗口外的数据。 @param {any[]} rows @param {number} keepSinceMs */
+export async function insertTurnUsage(rows, keepSinceMs) {
+  return sideApi().insertTurnUsage(rows, keepSinceMs);
+}
+
+/** 取某人滚动窗口内的每轮用量。 @param {string} username @param {number} sinceMs */
+export async function listTurnUsage(username, sinceMs) {
+  return sideApi().listTurnUsage(username, sinceMs);
+}
+
+/** 取某个 Cursor 账号窗口内各使用人的轮次用量，新的在前。 @param {string} memberId @param {number} sinceMs */
+export async function listTurnUsageForMember(memberId, sinceMs) {
+  return sideApi().listTurnUsageForMember(memberId, sinceMs);
+}
+
+/** 取某段时间内所有人的轮次用量，供按日排行。 @param {number} startMs @param {number} endMs */
+export async function listTurnUsageRange(startMs, endMs) {
+  return sideApi().listTurnUsageRange(startMs, endMs);
+}
 /** @param {any} row */
 export async function insertAppLog(row) {
   return sideApi().insertAppLog(row);

@@ -7,7 +7,7 @@
 1. 看板已启动；`ACCESS_KEY` 与扩展 `accessKey` 须一致（一键安装会自动注入）。
 2. 若扩展不在本机访问看板，看板需监听可达地址，并建议设置 `PUBLIC_BASE_URL`。
 3. 无需 Python：读写 `state.vscdb` 用 Grok Build 自带的 Node。
-4. IDE 开着时扩展会上报（启动约 8 秒后、之后每 10 分钟）；Agents 场景由内嵌 Hook（`sessionStart` / `workspaceOpen`）补报。两边共用 10 分钟节流，避免重复。切换账号或「立即上报」不受节流限制。
+4. IDE 开着时扩展会上报（启动约 8 秒后、之后每 10 分钟）；Agents 场景由内嵌 Hook（`sessionStart` / `workspaceOpen`）补报。两边共用 10 分钟节流，避免重复。切换账号或「立即上报」不受节流限制。另由 `stop` Hook 在每轮对话结束时上报模型与 Token 用量，供管理员查看个人近 24 小时用量。
 
 ## 安装（推荐）
 

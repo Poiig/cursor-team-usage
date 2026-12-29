@@ -177,7 +177,7 @@ export async function maybeVerifyHookDaily(
         ok: false,
         reason: 'hooks_unregistered',
         detail: script.ok
-          ? 'hooks.json 未挂上 sessionStart/workspaceOpen，脚本本身能跑'
+          ? 'hooks.json 未挂全 sessionStart/workspaceOpen/stop，脚本本身能跑'
           : `hooks.json 未挂上；脚本：${script.detail || script.reason}`,
       };
     } else {

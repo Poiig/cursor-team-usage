@@ -40,7 +40,7 @@ const params = new URLSearchParams(location.search);
 const memberId = params.get('id');
 const settings = loadSettings();
 const toast = createToast(document.getElementById('toast'));
-/** 删除使用记录仅管理员可见，接口同样校验。 */
+/** 删除设备记录仅管理员可见，接口同样校验。 */
 let viewerIsAdmin = false;
 /** @type {{ guideCompleted?: boolean, guideSeen?: string[], role?: string } | null} */
 let viewer = null;
@@ -934,15 +934,70 @@ function renderMember() {
   }
 }
 
-/** 用量与使用记录分页展示，hash=#records 可直达。 */
+/** 三个页签分页展示，#records 直达用户&切换，#turns 直达使用记录。 */
 function showDetailTab(tab) {
-  const records = tab === 'records';
-  document.getElementById('tabUsage')?.classList.toggle('hidden', records);
-  document.getElementById('tabRecords')?.classList.toggle('hidden', !records);
+  document.getElementById('tabUsage')?.classList.toggle('hidden', tab !== 'usage');
+  document.getElementById('tabRecords')?.classList.toggle('hidden', tab !== 'records');
+  document.getElementById('tabTurns')?.classList.toggle('hidden', tab !== 'turns');
   document.querySelectorAll('[data-detail-tab]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.detailTab === tab);
   });
-  maybeStartDetailTour(records ? 'records' : 'detail');
+  if (tab !== 'turns') maybeStartDetailTour(tab === 'records' ? 'records' : 'detail');
+}
+
+/** 按当前页签拉数据，其余页签不跟着查。 */
+async function loadActiveDetailTab() {
+  if (location.hash === '#records') return loadMemberRecords();
+  if (location.hash !== '#turns') return ensureUsagePane();
+  const body = document.getElementById('turnUsageBody');
+  const summary = document.getElementById('turnUsageSummary');
+  const userBody = document.getElementById('turnUserBody');
+  body.innerHTML = emptyRow(8, '加载中…');
+  userBody.innerHTML = emptyRow(5, '加载中…');
+  let records;
+  let todayUsers;
+  try {
+    const data = await api(`/api/members/${encodeURIComponent(memberId)}/turn-usage`);
+    records = data.records || [];
+    todayUsers = data.todayUsers || [];
+  } catch (e) {
+    body.innerHTML = emptyRow(8, `加载失败：${e.message || String(e)}`);
+    userBody.innerHTML = emptyRow(5, '加载失败');
+    throw e;
+  }
+  const todayTotal = todayUsers.reduce((sum, row) => sum + row.tokens, 0);
+  userBody.innerHTML = todayUsers.length
+    ? todayUsers
+        .map(
+          (row) => `<tr>
+            <td><a href="/user.html?u=${encodeURIComponent(row.username)}">${escapeHtml(row.operatorLabel || row.username)}</a></td>
+            <td>${escapeHtml(tokensOrZero(row.tokens))}</td>
+            <td>${escapeHtml((todayTotal ? (row.tokens / todayTotal) * 100 : 0).toFixed(1))}%</td>
+            <td>${escapeHtml(String(row.turns))}</td>
+            <td>${escapeHtml(formatDateTime(row.lastAt) || '—')}</td>
+          </tr>`,
+        )
+        .join('')
+    : emptyRow(5, '今天暂无使用记录');
+  const total = records.reduce((sum, row) => sum + row.totalTokens, 0);
+  summary.textContent = records.length ? `共 ${formatTokens(total)} Tokens · ${records.length} 轮对话` : '';
+  summary.classList.toggle('hidden', !records.length);
+  body.innerHTML = records.length
+    ? records
+        .map(
+          (row) => `<tr>
+            <td>${escapeHtml(formatDateTime(row.at) || '—')}</td>
+            <td><a href="/user.html?u=${encodeURIComponent(row.username)}">${escapeHtml(row.operatorLabel || row.username)}</a></td>
+            <td>${escapeHtml(row.hostname || '—')}</td>
+            <td>${escapeHtml(row.model)}</td>
+            <td>${escapeHtml(tokensOrZero(row.totalTokens))}</td>
+            <td>${escapeHtml(tokensOrZero(row.inputTokens))}</td>
+            <td>${escapeHtml(tokensOrZero(row.outputTokens))}</td>
+            <td>${escapeHtml(tokensOrZero(row.cacheTokens))}</td>
+          </tr>`,
+        )
+        .join('')
+    : emptyRow(8, '近 24 小时暂无使用记录');
 }
 
 function maybeStartDetailTour(feature) {
@@ -961,15 +1016,16 @@ function maybeStartDetailTour(feature) {
 document.querySelectorAll('[data-detail-tab]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const tab = btn.dataset.detailTab;
+    history.replaceState(null, '', tab === 'usage' ? location.pathname + location.search : `#${tab}`);
     showDetailTab(tab);
-    history.replaceState(null, '', tab === 'records' ? '#records' : location.pathname + location.search);
-    if (tab === 'records') void loadMemberRecords().catch((e) => toast(e.message || String(e)));
-    else void ensureUsagePane().catch((e) => toast(e.message || String(e)));
+    void loadActiveDetailTab().catch((e) => toast(e.message || String(e)));
   });
 });
 if (location.hash === '#records') {
   showDetailTab('records');
   document.getElementById('tabRecords')?.scrollIntoView({ block: 'start' });
+} else if (location.hash === '#turns') {
+  showDetailTab('turns');
 }
 
 els.deviceBody?.addEventListener('click', async (event) => {
@@ -978,7 +1034,7 @@ els.deviceBody?.addEventListener('click', async (event) => {
   const hostname = String(btn.dataset.hostname || '');
   if (
     !confirm(
-      `删除「${hostname}」近 24 小时在该账号上的使用记录？\n删除后它不再占设备名额；若该电脑仍在用，下次上报会重新计入。`,
+      `删除「${hostname}」近 24 小时在该账号上的设备记录？\n删除后它不再占设备名额；若该电脑仍在用，下次上报会重新计入。`,
     )
   ) {
     return;
@@ -988,7 +1044,7 @@ els.deviceBody?.addEventListener('click', async (event) => {
     await api(`/api/members/${encodeURIComponent(memberId)}/devices/${encodeURIComponent(hostname)}`, {
       method: 'DELETE',
     });
-    toast('已删除使用记录');
+    toast('已删除设备记录');
     recordsLoaded = false;
     await loadMemberRecords();
   } catch (e) {
@@ -1015,7 +1071,7 @@ async function loadMember() {
   renderMember();
 }
 
-/** 使用记录页签才拉近 24 小时设备和该账号切换日志。 */
+/** 用户&切换页签才拉近 24 小时设备和该账号切换日志。 */
 let recordsLoaded = false;
 async function loadMemberRecords() {
   if (recordsLoaded) return;
@@ -1119,22 +1175,26 @@ if (!memberId) {
       viewer = me || null;
       if (me?.role === 'admin') {
         els.btnRefresh?.classList.remove('hidden');
+        document.querySelector('[data-detail-tab="turns"]')?.classList.remove('hidden');
         viewerIsAdmin = true;
         if (member) renderUsageRecords(member);
+      } else if (location.hash === '#turns') {
+        history.replaceState(null, '', location.pathname + location.search);
+        showDetailTab('usage');
+        void ensureUsagePane().catch((e) => toast(e.message || String(e)));
       }
-      maybeStartDetailTour(location.hash === '#records' ? 'records' : 'detail');
+      if (location.hash !== '#turns') maybeStartDetailTour(location.hash === '#records' ? 'records' : 'detail');
     })
     .catch(() => {});
   loadMember()
     .then(async () => {
-      maybeStartDetailTour(location.hash === '#records' ? 'records' : 'detail');
-      if (location.hash === '#records') await loadMemberRecords();
-      else await ensureUsagePane();
+      if (location.hash !== '#turns') maybeStartDetailTour(location.hash === '#records' ? 'records' : 'detail');
+      await loadActiveDetailTab();
     })
     .catch((e) => toast(e.message || String(e)));
 }
 
-/** 用量页签才拉周期明细和请求表；使用记录页不跟着重查询。 */
+/** 用量页签才拉周期明细和请求表；其他页签不跟着重查询。 */
 let usageEventsLoaded = false;
 async function ensureUsagePane() {
   if (!member) return;
@@ -1172,8 +1232,7 @@ els.btnRefresh?.addEventListener('click', async () => {
     recordsLoaded = false;
     usageEventsLoaded = false;
     await loadMember();
-    if (location.hash === '#records') await loadMemberRecords();
-    else await ensureUsagePane();
+    await loadActiveDetailTab();
     toast('已刷新');
   } catch (e) {
     toast(e.message || String(e));
@@ -1401,7 +1460,7 @@ async function applyCycleRangeView() {
 
 window.addEventListener('popstate', () => {
   void applyCycleRangeView().then(() => {
-    if (location.hash !== '#records' && !parseCycleRangeFromUrl()) {
+    if (location.hash !== '#records' && location.hash !== '#turns' && !parseCycleRangeFromUrl()) {
       void ensureUsagePane().catch((e) => toast(e.message || String(e)));
     }
   });

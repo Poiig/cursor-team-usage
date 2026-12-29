@@ -146,6 +146,7 @@
         <div class="reports-layout">
           <nav class="reports-nav" aria-label="报表类型">
             <button type="button" class="reports-nav-item active" data-report="overview">当前概览</button>
+            <button type="button" class="reports-nav-item admin-only hidden" data-report="users">人员用量</button>
             <button type="button" class="reports-nav-item admin-only hidden" data-report="presence">上报</button>
             <button type="button" class="reports-nav-item" data-report="prev">上个周期</button>
           </nav>
@@ -220,6 +221,24 @@
                   <div id="chartSwitchByUser" class="chart-box chart-box--scroll"></div>
                 </article>
               </div>
+            </div>
+
+            <div class="reports-pane hidden" data-report-pane="users">
+              <article class="chart-card chart-card--wide">
+                <div class="prev-table-head">
+                  <h3>人员每日 Tokens 排行</h3>
+                  <div class="toolbar">
+                    <select id="userUsageDate" aria-label="日期"></select>
+                  </div>
+                </div>
+                <p class="chart-note" id="userUsageNote"></p>
+                <div class="table-wrap">
+                  <table class="rank-table user-usage-table">
+                    <thead id="userUsageHead"></thead>
+                    <tbody id="userUsageBody"></tbody>
+                  </table>
+                </div>
+              </article>
             </div>
 
             <div class="reports-pane hidden" data-report-pane="presence" id="presenceReport">
@@ -313,6 +332,7 @@
           <nav class="logs-nav" aria-label="日志类型">
             <button type="button" class="logs-nav-item active" data-log="switches">切换</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="reports">上报</button>
+            <button type="button" class="logs-nav-item admin-only hidden" data-log="hookFires">Hook 触发</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="hookChecks">Hook 检查</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="upgrades">插件升级</button>
             <button type="button" class="logs-nav-item admin-only hidden" data-log="refreshes">刷新用量</button>
@@ -356,6 +376,24 @@
                     </tr>
                   </thead>
                   <tbody id="reportLogBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="logs-pane hidden" data-log-pane="hookFires">
+              <div class="rank-table-wrap logs-table-wrap">
+                <table class="rank-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>使用人</th>
+                      <th>主机</th>
+                      <th>触发时机</th>
+                      <th>插件</th>
+                      <th>Grok Build 版本</th>
+                      <th>账号邮箱</th>
+                    </tr>
+                  </thead>
+                  <tbody id="hookFireLogBody"></tbody>
                 </table>
               </div>
             </div>
@@ -529,8 +567,9 @@
       </div>
     </dialog>
 
+    <!-- 密码框各自放进 form，否则浏览器会把同页的搜索框当成用户名自动填充 -->
     <dialog id="userDialog" class="sheet">
-      <div class="sheet-body">
+      <form class="sheet-body" autocomplete="off">
         <header>
           <h3 id="userDialogTitle">添加用户</h3>
           <button type="button" class="icon-close" id="btnUserDialogClose" aria-label="关闭">×</button>
@@ -557,7 +596,7 @@
             <button type="button" class="btn primary" id="btnSaveUser">创建</button>
           </div>
         </footer>
-      </div>
+      </form>
     </dialog>
 
     <dialog id="todayRankDialog" class="sheet sheet-xl">
@@ -569,6 +608,7 @@
         <p class="hint" id="todayRankHint">按今日 tokens 从高到低；点击行可进入账号详情。</p>
         <div class="filter-tabs" id="todayRankMode" role="tablist" aria-label="排行维度">
           <button type="button" class="filter-tab active" data-mode="people">按账号</button>
+          <button type="button" class="filter-tab admin-only hidden" data-mode="users">按用户</button>
           <button type="button" class="filter-tab" data-mode="model">按模型</button>
           <button type="button" class="filter-tab" data-mode="overall">整体</button>
         </div>
@@ -712,11 +752,12 @@
     </dialog>
 
     <dialog id="changePasswordDialog" class="sheet">
-      <div class="sheet-body">
+      <form class="sheet-body">
         <header>
           <h3>修改密码</h3>
           <button type="button" class="icon-close" id="btnChangePasswordClose" aria-label="关闭">×</button>
         </header>
+        <input id="changePasswordUser" class="hidden" name="username" autocomplete="username" tabindex="-1" aria-hidden="true" />
         <label>
           当前密码
           <input id="changeCurrentPassword" type="password" autocomplete="current-password" />
@@ -736,11 +777,11 @@
             <button type="button" class="btn primary" id="btnSavePassword">保存</button>
           </div>
         </footer>
-      </div>
+      </form>
     </dialog>
 
     <dialog id="forcePasswordDialog" class="sheet sheet-force" data-force="1">
-      <div class="sheet-body">
+      <form class="sheet-body">
         <header>
           <h3>请修改默认密码</h3>
         </header>
@@ -761,7 +802,7 @@
             <button type="button" class="btn primary" id="btnForceChangePassword">保存新密码</button>
           </div>
         </footer>
-      </div>
+      </form>
     </dialog>
 
     <dialog id="forcePluginGateDialog" class="sheet sheet-force" data-force="1">

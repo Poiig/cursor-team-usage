@@ -365,7 +365,7 @@ export function spendPeriodsFromDayRows(dayRows, todayModelRows, last30Start, no
 }
 
 /** @param {number} ms */
-function localDayKeyFromMs(ms) {
+export function localDayKeyFromMs(ms) {
   const d = new Date(ms);
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');

@@ -8,6 +8,7 @@ import { listPresenceByUsername } from './account-presence.js';
 import { listPluginClientViews } from './plugin-clients.js';
 import { listReportEvents } from './report-log.js';
 import { listMembers } from './store.js';
+import { recentTurnUsage } from './turn-usage.js';
 import { getPublicUser, normalizeUsername } from './users.js';
 
 /**
@@ -45,13 +46,15 @@ export async function getPersonDetail(username, opts = {}) {
   const reportLimit = Math.min(200, Math.max(1, Number(opts.reportLimit) || 80));
   const includeReports = opts.includeReports !== false;
 
-  const [user, plugins, presenceMap, switchLogs, reportLogs, members] = await Promise.all([
+  const [user, plugins, presenceMap, switchLogs, reportLogs, members, recentUsage] = await Promise.all([
     getPublicUser(name),
     listPluginClientViews(),
     listPresenceByUsername(),
     listAccountSwitchLogs({ limit: 500 }),
     includeReports ? listReportEvents(500) : Promise.resolve([]),
     listMembers(),
+    // 个人用量和上报记录一样只给管理员看
+    includeReports ? recentTurnUsage(name) : null,
   ]);
 
   const accounts = presenceMap[name] || [];
@@ -85,5 +88,6 @@ export async function getPersonDetail(username, opts = {}) {
     poolMembers,
     switches,
     reports,
+    recentUsage,
   };
 }

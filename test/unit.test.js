@@ -2142,7 +2142,69 @@ test('人员详情：无痕迹时 404；有上报则返回聚合', async () => {
     assert.equal(detail.username, 'alice');
     assert.equal(detail.reports.length, 1);
     assert.equal(detail.reports[0].memberDisplayName, '甲');
+    assert.equal(detail.recentUsage.turns, 0);
     await assert.rejects(() => getPersonDetail('alice', { includeReports: false }), /不存在/);
+
+    const { recordTurnUsage } = await import('../src/turn-usage.js');
+    const turn = { turnId: 'g1', at: new Date().toISOString(), model: 'default', inputTokens: 100, outputTokens: 20 };
+    assert.equal(await recordTurnUsage('alice', 'PC-A', [turn, turn]), true);
+    assert.equal(await recordTurnUsage('alice', 'PC-B', [{ ...turn, turnId: 'g2', model: 'grok-4.7' }]), true);
+    assert.equal(await recordTurnUsage('alice', 'PC-A', Array(201).fill(turn)), false);
+    const used = (await getPersonDetail('alice')).recentUsage;
+    assert.equal(used.turns, 2);
+    assert.equal(used.totalTokens, 240);
+    assert.deepEqual(used.models.map((m) => m.model).sort(), ['auto', 'grok-4.7']);
+
+    const { memberTurnUsage } = await import('../src/turn-usage.js');
+    const jwt = `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ sub: 'auth0|user_turn' })).toString('base64url')}.x`;
+    const added = await store.addMember({ displayName: '轮次测', sessionToken: buildCookieValue('user_turn', jwt) });
+    await store.saveSyncResult(added.id, { snapshot: { email: 'Turn@x.com', syncedAt: turn.at } });
+    await recordTurnUsage('alice', 'PC-A', [
+      { ...turn, turnId: 'g3', userId: added.userId || 'user_turn' },
+      { ...turn, turnId: 'g4', email: 'turn@X.com', at: new Date(Date.now() - 1000).toISOString() },
+    ]);
+    const bound = await memberTurnUsage(added.id);
+    assert.equal(bound.length, 2);
+    assert.equal(bound[0].username, 'alice');
+    assert.equal(bound[0].totalTokens, 120);
+
+    // 刚换号时本机缓存的账号 ID 可能还是旧的或已被新号覆盖，以事件邮箱为准
+    const jwt2 = `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ sub: 'auth0|user_other' })).toString('base64url')}.x`;
+    const other = await store.addMember({ displayName: '另一个', sessionToken: buildCookieValue('user_other', jwt2) });
+    await store.saveSyncResult(other.id, { snapshot: { email: 'other@x.com', syncedAt: turn.at } });
+    await recordTurnUsage('alice', 'PC-A', [
+      { ...turn, turnId: 'g5', userId: 'user_turn', email: 'other@x.com', inputTokens: 500 },
+      { ...turn, turnId: 'g6', userId: 'user_turn', email: 'outside@x.com' },
+    ]);
+    const accounts = (await getPersonDetail('alice')).recentUsage.accounts;
+    assert.deepEqual(
+      Object.fromEntries(accounts.map((a) => [a.displayName, [a.tokens, a.turns, a.outsidePool]])),
+      {
+        另一个: [520, 1, false],
+        轮次测: [240, 2, false],
+        null: [240, 2, false],
+        'outside@x.com': [120, 1, true],
+      },
+    );
+    assert.equal(accounts[0].memberId, other.id);
+
+    const { dailyUserUsage } = await import('../src/turn-usage.js');
+    const { localDayKeyFromMs, localDayStartMs } = await import('../src/usage-events.js');
+    await recordTurnUsage('bob', 'PC-C', [{ ...turn, turnId: 'b1', email: 'me@home.com', inputTokens: 5000 }]);
+    const today = await dailyUserUsage(null);
+    assert.deepEqual(today.users.map((u) => u.username), ['bob', 'alice']);
+    assert.equal(today.users[0].accounts[0].displayName, 'me@home.com');
+    assert.equal(today.users[0].accounts[0].outsidePool, true);
+    const yesterday = localDayKeyFromMs(localDayStartMs() - 86400000);
+    await store.insertTurnUsage(
+      [{ username: 'bob', turnId: 'y1', tsMs: localDayStartMs() - 1000, model: 'auto', inputTokens: 7, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }],
+      0,
+    );
+    // 写入新数据不会清掉保留期内的历史
+    await recordTurnUsage('bob', 'PC-C', [{ ...turn, turnId: 'b2' }]);
+    const past = await dailyUserUsage(yesterday);
+    assert.ok(past.users.some((u) => u.username === 'bob' && u.tokens === 7));
+    assert.equal((await dailyUserUsage('2000-01-01')).date, today.minDate);
   } finally {
     const sqlite = await import('../src/store-sqlite.js');
     await sqlite.close().catch(() => {});
@@ -4851,6 +4913,7 @@ test('安装插件时把 hook 合并进用户 hooks.json，升级换脚本且不
     assert.match(hooks.hooks.sessionStart[1].command, /run-report\.sh/);
     assert.match(hooks.hooks.sessionStart[1].command, /^bash /);
     assert.equal(hooks.hooks.workspaceOpen.length, 1);
+    assert.equal(hooks.hooks.stop.length, 1);
     assert.doesNotMatch(hooks.hooks.sessionStart[1].command, /run-report\.cmd/);
     assert.doesNotMatch(hooks.hooks.sessionStart[1].command, /CURSOR_PLUGIN_ROOT/);
     assert.equal(readFileSync(path.join(dest, 'ctu-hook-report.mjs'), 'utf8'), 'script-0.2.45');
@@ -4864,6 +4927,17 @@ test('安装插件时把 hook 合并进用户 hooks.json，升级换脚本且不
     assert.equal(syncPresenceUserHooksIfNewer({ home, platform: 'darwin' }), null);
     assert.equal(readFileSync(userHooksFile(home), 'utf8'), before);
     assert.equal(JSON.parse(before).hooks.sessionStart.length, 2);
+
+    // 旧版升级时只拷了新脚本，下次同步要补上 stop 并保留别人的条目
+    const legacyHooks = JSON.parse(before);
+    legacyHooks.hooks.stop = [{ command: '/keep/stop.js' }];
+    writeFileSync(userHooksFile(home), `${JSON.stringify(legacyHooks, null, 2)}\n`);
+    assert.equal(syncPresenceUserHooksIfNewer({ home, platform: 'darwin' }), null);
+    const upgraded = JSON.parse(readFileSync(userHooksFile(home), 'utf8'));
+    assert.equal(upgraded.hooks.stop.length, 2);
+    assert.equal(upgraded.hooks.stop[0].command, '/keep/stop.js');
+    assert.match(upgraded.hooks.stop[1].command, /run-report\.sh/);
+    writeFileSync(userHooksFile(home), before);
 
     mkdirSync(legacy, { recursive: true });
     const withLegacy = JSON.parse(before);
@@ -7185,6 +7259,76 @@ test('归档：只探测订阅，Free/票据失效恢复订阅才回池，重新
     if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
     else process.env.SQLITE_PATH = prevSqlite;
     await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Hook 触发：只接受已知事件并截断字段', async () => {
+  const { normalizeHookFire } = await import('../src/report-log.js');
+  assert.equal(normalizeHookFire({ event: 'beforeSubmit' }), null);
+  assert.deepEqual(
+    normalizeHookFire({
+      event: 'stop',
+      hostname: 'PC-A',
+      pluginVersion: '0.2.65',
+      grokVersion: '3.36',
+      email: 'a@x.com',
+    }),
+    {
+      event: 'stop',
+      hostname: 'PC-A',
+      pluginVersion: '0.2.65',
+      grokVersion: '3.36',
+      email: 'a@x.com',
+    },
+  );
+  assert.equal(normalizeHookFire({ event: 'sessionStart', hostname: 'x'.repeat(200) }).hostname.length, 120);
+});
+
+test('个人用量：stop 事件拆出缓存 token、去重并按模型汇总', async () => {
+  const { turnUsageFromHook } = await import('../extension/cursor-plugin/hooks/ctu-hook-report.mjs');
+  const { normalizeTurnUsage, summarizeTurnUsage, todayUsageByUser } = await import('../src/turn-usage.js');
+  const { createSideDataApi } = await import('../src/store-side-data.js');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const now = Date.parse('2026-12-29T02:00:00.000Z');
+
+  assert.equal(turnUsageFromHook({ status: 'aborted' }, now), null);
+  const turn = turnUsageFromHook(
+    { generation_id: 'g1', model: 'unknown', model_id: 'default', input_tokens: 32021, output_tokens: 526, cache_read_tokens: 6912 },
+    now,
+  );
+  assert.equal(turn.model, 'default');
+  const stale = { ...turn, turnId: 'old', at: new Date(now - 25 * 3600e3).toISOString() };
+  const bad = { ...turn, turnId: 'bad', inputTokens: -1 };
+  const [row, ...rest] = normalizeTurnUsage('alice', 'PC', [turn, stale, bad], now);
+  assert.equal(rest.length, 0);
+  assert.equal(row.model, 'auto');
+  assert.equal(row.inputTokens, 25109);
+
+  const other = normalizeTurnUsage('alice', 'PC', [{ ...turn, turnId: 'g2', model: 'grok-4.7', inputTokens: 10, cacheReadTokens: 0 }], now)[0];
+  const summary = summarizeTurnUsage([other, row]);
+  assert.equal(summary.totalTokens, 32547 + 536);
+  assert.equal(summary.models[0].model, 'auto');
+
+  const noon = new Date(2026, 11, 29, 12).getTime();
+  const rec = (username, totalTokens, offsetH) => ({ username, totalTokens, at: new Date(noon - offsetH * 3600e3).toISOString() });
+  const users = todayUsageByUser([rec('a', 10, 1), rec('b', 50, 2), rec('a', 5, 3), rec('c', 99, 13)], noon);
+  assert.deepEqual(users.map((u) => [u.username, u.tokens, u.turns]), [['b', 50, 1], ['a', 15, 2]]);
+  assert.equal(users[1].lastAt, rec('a', 0, 1).at);
+
+  const dir = await mkdtemp(path.join(tmpdir(), 'ctu-turn-'));
+  try {
+    const store = createSideDataApi({ kind: 'file', dataDir: dir });
+    const saved = { ...row, memberId: 'm1' };
+    await store.insertTurnUsage([saved, saved, { ...other, tsMs: now - 25 * 3600e3 }], now - 24 * 3600e3);
+    await store.insertTurnUsage([saved], now - 24 * 3600e3);
+    assert.deepEqual(await store.listTurnUsage('alice', now - 24 * 3600e3), [saved]);
+    assert.deepEqual(await store.listTurnUsageForMember('m1', now - 24 * 3600e3), [saved]);
+    assert.deepEqual(await store.listTurnUsageRange(now, now + 1), [saved]);
+    assert.deepEqual(await store.listTurnUsageRange(now - 1, now), []);
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

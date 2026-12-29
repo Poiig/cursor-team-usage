@@ -863,6 +863,14 @@ export function accountIdentity(member, privacyMode) {
   return { title: member.userId || member.id || '账号', subtitle: '' };
 }
 
+/** 用量拆分里的账号：号池内可点进使用记录，号池外单独标出。 */
+export function usageAccountHtml(row, privacyMode) {
+  if (!row.displayName) return `<span class="muted">${row.outsidePool ? '已删除账号' : '未识别账号'}</span>`;
+  const name = escapeHtml(accountIdentity({ displayName: row.displayName }, privacyMode).title);
+  if (row.memberId) return `<a href="/detail.html?id=${encodeURIComponent(row.memberId)}#turns">${name}</a>`;
+  return `${name} <span class="badge warn usage-outside-pool">号池外</span>`;
+}
+
 /** sessionStorage 键：账号列表最近一次的 hash（页签、排序、搜索）。 */
 export const ACCOUNTS_HASH_KEY = 'accountsListHash';
 

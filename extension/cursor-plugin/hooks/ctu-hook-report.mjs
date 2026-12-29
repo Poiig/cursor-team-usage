@@ -2,6 +2,7 @@
 /**
  * Cursor Hook：读本机登录态 → POST 看板 /api/agent/report。
  * 打开即报（sessionStart / workspaceOpen）；不节流，每次触发都 POST。
+ * 每轮对话结束（stop）暂存模型与 Token 用量，后台补发到 /api/agent/turn-usage。
  * 上报成功后可后台检查看板插件版本，经 cursor CLI 安装（Win/mac/Linux），
  * 装完把新扩展里的 hook 脚本覆盖到 ~/.cursor/ctu-presence，下次打开用新脚本。
  * 与扩展共用 ~/.cursor/ctu-presence/report.state.json，供 IDE 备份上报让路。
@@ -18,6 +19,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   writeFileSync,
   unlinkSync,
   statSync,
@@ -57,13 +59,17 @@ const {
   resolveWindowsCursorCli,
   shouldSkipByLastOk,
 } = skip;
-const { syncPresenceUserHooks, syncPresenceUserHooksIfNewer } = userHooks;
+const { findNewestReporterExtensionRoot, syncPresenceUserHooks, syncPresenceUserHooksIfNewer } = userHooks;
 
 const HOOK_DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = fileURLToPath(import.meta.url);
 const DATA_DIR = CTU_DATA_DIR;
 const STATE = path.join(DATA_DIR, 'report.state.json');
 const VERIFY_RESULT = path.join(DATA_DIR, 'hook-verify.json');
+const TURN_USAGE_DIR = path.join(DATA_DIR, 'turn-usage');
+const TURN_USAGE_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** 须不超过服务端单批上限。 */
+const TURN_USAGE_BATCH = 100;
 /** IDE 每日首次上报时拉起本脚本做自检，不写席位。 */
 const VERIFYING = process.env.CTU_HOOK_VERIFY === '1';
 /** 同一失败原因 10 分钟内不重复上报，避免 sessionStart/workspaceOpen 刷屏。 */
@@ -1094,7 +1100,7 @@ async function runExtensionUpdate() {
       toVersion: remoteVer,
     });
     log(`update: 已安装 ${remoteVer}（CLI=${cli}）`);
-    refreshInstalledHookScripts(remoteVer);
+    await refreshInstalledHookScripts(remoteVer);
   } finally {
     releaseUpdateLock();
   }
@@ -1142,11 +1148,17 @@ async function reportUpgradeToBoard(build, input) {
  * 扩展目录里已经有更新的 hook 时先换上。失败只记日志，不挡这次上报。
  * @param {string} [extensionRoot]
  */
-function refreshLocalHookScripts(extensionRoot) {
+async function refreshLocalHookScripts(extensionRoot) {
   try {
-    const dest = extensionRoot
+    let dest = extensionRoot
       ? syncPresenceUserHooks(extensionRoot)
       : syncPresenceUserHooksIfNewer();
+    // 当前进程里是旧版事件清单，换成新版再登记一次，新加的事件升级后立刻生效
+    if (dest) {
+      const root = extensionRoot || findNewestReporterExtensionRoot();
+      const fresh = await import(pathToFileURL(path.join(root, 'presence-user-hooks.mjs')).href);
+      dest = fresh.syncPresenceUserHooks(root);
+    }
     if (dest) log(`update: 已更新本机 hook 脚本 ${dest}`);
   } catch (e) {
     log(`update: hook 脚本更新失败 ${e?.message || e}`);
@@ -1157,7 +1169,7 @@ function refreshLocalHookScripts(extensionRoot) {
  * CLI 装完后脚本在新版本目录里，覆盖固定 hook 目录，下次打开不再跑旧脚本。
  * @param {string} remoteVer
  */
-function refreshInstalledHookScripts(remoteVer) {
+async function refreshInstalledHookScripts(remoteVer) {
   const installedRoot = path.join(
     os.homedir(),
     '.cursor',
@@ -1168,7 +1180,161 @@ function refreshInstalledHookScripts(remoteVer) {
     log(`update: 扩展目录尚未就绪 ${installedRoot}，下次打开再更新 hook 脚本`);
     return;
   }
-  refreshLocalHookScripts(installedRoot);
+  await refreshLocalHookScripts(installedRoot);
+}
+
+/**
+ * 从 stop 事件取出本轮用量。中断等没有 token 的轮次不记。
+ * @param {any} hook
+ * @param {number} [nowMs]
+ */
+export function turnUsageFromHook(hook, nowMs = Date.now()) {
+  const inputTokens = Number(hook?.input_tokens) || 0;
+  const outputTokens = Number(hook?.output_tokens) || 0;
+  if (inputTokens + outputTokens <= 0) return null;
+  const at = new Date(nowMs).toISOString();
+  const slug = String(hook.model || '').trim();
+  return {
+    turnId: String(hook.generation_id || '') || `${hook.conversation_id || 'turn'}-${nowMs}`,
+    at,
+    model: slug && slug !== 'unknown' ? slug : String(hook.model_id || slug || 'unknown'),
+    inputTokens,
+    outputTokens,
+    cacheReadTokens: Number(hook.cache_read_tokens) || 0,
+    cacheWriteTokens: Number(hook.cache_write_tokens) || 0,
+    email: String(hook.user_email || ''),
+  };
+}
+
+/** 记下本轮用的 Cursor 账号。只读明文标识，不解密 Token，免得拖慢对话结束。 */
+async function attachTurnAccount(turn) {
+  const dbPath = vscdbPath();
+  if (!currentNodeHasSqlite() || !existsSync(dbPath)) return turn;
+  const sub = await readAuthValue(dbPath, 'cursorAuth/stripeMembershipAuthId');
+  const cachedEmail = (await readAuthValue(dbPath, 'cursorAuth/cachedEmail')) || '';
+  const email = turn.email || cachedEmail;
+  if (!sub) return { ...turn, email };
+  // 切换账号时磁盘先写入新号、应用稍后才重启，此时旧对话结束只能信事件里的邮箱
+  if (cachedEmail && cachedEmail.toLowerCase() !== email.toLowerCase()) return turn;
+  return { ...turn, email, userId: userIdFromSub(sub) };
+}
+
+/** 待发轮次，顺手删掉坏文件和超出 24 小时窗口的。 */
+function pendingTurnUsage() {
+  let names = [];
+  try {
+    names = readdirSync(TURN_USAGE_DIR);
+  } catch {
+    return [];
+  }
+  const rows = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const file = path.join(TURN_USAGE_DIR, name);
+    try {
+      const turn = JSON.parse(readFileSync(file, 'utf8'));
+      if (Date.now() - Date.parse(turn.at) <= TURN_USAGE_WINDOW_MS) {
+        rows.push({ file, turn });
+        continue;
+      }
+    } catch {
+      /* 坏文件或已被别的进程发走 */
+    }
+    try {
+      unlinkSync(file);
+    } catch {
+      /* ignore */
+    }
+  }
+  return rows;
+}
+
+/** 触发记录后台发送，失败不影响本次 Hook。 */
+function scheduleHookFire(event, email) {
+  const child = spawn(process.execPath, [HOOK_SCRIPT], {
+    detached: true,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      CTU_HOOK_FIRE: String(event || ''),
+      CTU_HOOK_FIRE_EMAIL: String(email || ''),
+      CTU_HOOK_REEXEC: '1',
+    },
+    windowsHide: true,
+  });
+  child.unref();
+}
+
+/** 把这次 Hook 触发报到看板日志。自检不算真正触发。 */
+async function reportHookFire() {
+  if (VERIFYING) return;
+  const build = findBuildInfo();
+  if (!build) return;
+  const fire = {
+    event: process.env.CTU_HOOK_FIRE || '',
+    hostname: os.hostname(),
+    operatorUsername: build.operatorUsername,
+    operatorProof: build.operatorProof,
+    pluginVersion: build.version || undefined,
+    grokVersion: grokBuildVersion() || undefined,
+    email: process.env.CTU_HOOK_FIRE_EMAIL || undefined,
+  };
+  const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
+  const { ok, status, data } = await postJson(
+    `${apiBaseUrl}/api/agent/hook-fire`,
+    { 'X-Access-Key': String(build.accessKey) },
+    fire,
+    8000,
+  );
+  if (!ok) log(`fire: HTTP ${status} ${data.error || data.code || ''}`);
+}
+
+/** 后台上报，不让每轮对话结束时等网络。 */
+function scheduleTurnUsageFlush() {
+  const child = spawn(process.execPath, [HOOK_SCRIPT], {
+    detached: true,
+    stdio: 'ignore',
+    env: { ...process.env, CTU_TURN_USAGE_FLUSH: '1', CTU_HOOK_REEXEC: '1' },
+    windowsHide: true,
+  });
+  child.unref();
+}
+
+/** 分批补发暂存的轮次，失败就留到下一次，看板按轮次 ID 去重。 */
+async function flushTurnUsage() {
+  const build = findBuildInfo();
+  if (!build) {
+    log('usage: 跳过（无 build-info）');
+    return;
+  }
+  const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
+  const rows = pendingTurnUsage();
+  for (let i = 0; i < rows.length; i += TURN_USAGE_BATCH) {
+    const batch = rows.slice(i, i + TURN_USAGE_BATCH);
+    const { ok, status, data } = await postJson(
+      `${apiBaseUrl}/api/agent/turn-usage`,
+      { 'X-Access-Key': String(build.accessKey) },
+      {
+        hostname: os.hostname(),
+        operatorUsername: build.operatorUsername,
+        operatorProof: build.operatorProof,
+        turns: batch.map((row) => row.turn),
+      },
+      15000,
+    );
+    if (!ok) {
+      log(`usage: HTTP ${status} ${data.error || data.code || ''}`);
+      return;
+    }
+    for (const row of batch) {
+      try {
+        unlinkSync(row.file);
+      } catch {
+        /* ignore */
+      }
+    }
+    log(`usage: 已上报 ${batch.length} 轮`);
+  }
 }
 
 async function main() {
@@ -1188,8 +1354,26 @@ async function main() {
   const hook = VERIFYING ? null : await readStdin();
   const event = hook?.hook_event_name || process.env.CTU_HOOK_EVENT || 'manual';
   currentHookEvent = String(event);
+  if (!VERIFYING) scheduleHookFire(event, hook?.user_email);
+  if (event === 'stop') {
+    const turn = turnUsageFromHook(hook);
+    if (!turn) {
+      log(`usage: 本轮无 token status=${hook?.status || ''}`);
+      return;
+    }
+    mkdirSync(TURN_USAGE_DIR, { recursive: true });
+    const name = crypto.createHash('sha1').update(turn.turnId).digest('hex');
+    const file = path.join(TURN_USAGE_DIR, `${name}.json`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(await attachTurnAccount(turn)), 'utf8');
+    renameSync(tmp, file);
+    scheduleTurnUsageFlush();
+    return;
+  }
   log(`start event=${event} email=${hook?.user_email || ''} node=${process.versions.node} platform=${process.platform}`);
-  refreshLocalHookScripts();
+  await refreshLocalHookScripts();
+  // 上次断网没发完的用量，下次打开时补上
+  if (!VERIFYING && pendingTurnUsage().length) scheduleTurnUsageFlush();
 
   const build = findBuildInfo();
   if (!build) {
@@ -1324,8 +1508,11 @@ function isExecutedDirectly() {
 
 if (isExecutedDirectly()) {
   reexecIfNoSqlite();
-  const run =
-    process.env.CTU_HOOK_UPDATE === '1'
+  const run = process.env.CTU_HOOK_FIRE
+    ? reportHookFire().catch((e) => log(`fire: ${e?.message || e}`))
+    : process.env.CTU_TURN_USAGE_FLUSH === '1'
+    ? flushTurnUsage().catch((e) => log(`usage: ${e?.message || e}`))
+    : process.env.CTU_HOOK_UPDATE === '1'
       ? runExtensionUpdate().catch((e) => log(`update error ${e?.message || e}`))
       : main().catch(async (e) => {
           log(`error ${e?.message || e}`);

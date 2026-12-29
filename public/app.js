@@ -36,6 +36,7 @@ import {
   money,
   TOKEN_EXPIRY_WARN_DAYS,
   todayUsagePercent,
+  usageAccountHtml,
   formatOperatorLabel,
   switchStatusClass,
   switchStatusLabel,
@@ -173,6 +174,7 @@ const els = {
   btnSettingsCancel: document.getElementById('btnSettingsCancel'),
   switchLogBody: document.getElementById('switchLogBody'),
   reportLogBody: document.getElementById('reportLogBody'),
+  hookFireLogBody: document.getElementById('hookFireLogBody'),
   hookCheckLogBody: document.getElementById('hookCheckLogBody'),
   hookCheckFilter: document.getElementById('hookCheckFilter'),
   upgradeLogBody: document.getElementById('upgradeLogBody'),
@@ -267,7 +269,7 @@ let currentUser = null;
 let switchLogsCache = [];
 /** @type {object[]} */
 let usersCache = [];
-/** @type {'switches' | 'reports' | 'hookChecks' | 'upgrades' | 'refreshes' | 'accounts' | 'logins' | 'ops'} */
+/** @type {'switches' | 'reports' | 'hookFires' | 'hookChecks' | 'upgrades' | 'refreshes' | 'accounts' | 'logins' | 'ops'} */
 let activeLogKind = 'switches';
 /** @type {'all' | 'ok' | 'fail'} */
 let hookCheckResultFilter = 'all';
@@ -1209,8 +1211,9 @@ function renderDayRank() {
   document.getElementById('todayRankTableWrap')?.classList.toggle('hidden', overall);
   document.getElementById('todayUsageOverview')?.classList.toggle('hidden', !overall);
   const table = document.getElementById('todayRankTable');
-  if (table) table.dataset.rank = drilled ? 'accounts' : mode === 'model' ? 'model' : 'people';
+  if (table) table.dataset.rank = drilled ? 'accounts' : mode === 'model' || mode === 'users' ? mode : 'people';
   if (overall) void renderTodayOverview();
+  else if (mode === 'users') void renderUserRank();
   else if (drilled) void renderModelAccountRank(todayRankModel);
   else if (mode === 'model') void renderModelRank();
   else renderPeopleRank(todayRankDate);
@@ -1335,6 +1338,45 @@ function renderPeopleRank(date) {
         `;
       })
       .join('');
+  }
+}
+
+const USER_USAGE_HEAD = `<tr><th>#</th><th>使用人</th><th class="num">Tokens</th><th class="num">占比</th><th class="num">轮次</th><th>账号用量</th></tr>`;
+
+/** 报表和今日用量共用的按人排行，附带每人用在了哪些账号上。 */
+function userUsageRowsHtml(report) {
+  if (!report.users.length) return `<tr><td colspan="6" class="muted">当天暂无人员用量</td></tr>`;
+  return report.users
+    .map((row, i) => {
+      const pct = report.totalTokens ? ((row.tokens / report.totalTokens) * 100).toFixed(1) : '0.0';
+      const accounts = row.accounts
+        .map((a) => `<div class="user-usage-account"><span>${usageAccountHtml(a, settings.privacyMode)}</span><span class="muted">${escapeHtml(formatTokens(a.tokens))}</span></div>`)
+        .join('');
+      return `<tr>
+        <td class="rank-num">${i + 1}</td>
+        <td><a class="rank-name" href="/user.html?u=${encodeURIComponent(row.username)}">${escapeHtml(row.operatorLabel)}</a></td>
+        <td class="num">${escapeHtml(formatTokens(row.tokens))}</td>
+        <td class="num">${pct}%</td>
+        <td class="num">${row.turns}</td>
+        <td>${accounts}</td>
+      </tr>`;
+    })
+    .join('');
+}
+
+/** 今日各使用人的用量，来自插件 Hook 上报。 */
+async function renderUserRank() {
+  document.getElementById('todayRankTitle').textContent = '今日用量排行';
+  document.getElementById('todayRankHint').textContent =
+    '按今日各使用人的 tokens 从高到低，由插件 Hook 上报，含号池外账号；子代理用量可能未计入。';
+  document.querySelector('#todayRankTable thead').innerHTML = USER_USAGE_HEAD;
+  els.todayRankBody.innerHTML = `<tr><td colspan="6" class="muted">加载中…</td></tr>`;
+  const stale = () => todayRankMode !== 'users' || todayRankDate;
+  try {
+    const report = await api('/api/reports/user-usage');
+    if (!stale()) els.todayRankBody.innerHTML = userUsageRowsHtml(report);
+  } catch (e) {
+    if (!stale()) els.todayRankBody.innerHTML = `<tr><td colspan="6" class="muted">加载失败：${escapeHtml(e?.message || String(e))}</td></tr>`;
   }
 }
 
@@ -1628,9 +1670,9 @@ function setAccountStatusFilter(next) {
  * #/accounts[/ok|speeding|expiring|error|token][?sort=&q=] · #/reports[/presence|prev] · #/logs/<kind> · #/users · #/help
  */
 const ACCOUNT_FILTERS = new Set(['ok', 'speeding', 'expiring', 'error', 'token', 'archived']);
-const LOG_KINDS = new Set(['switches', 'reports', 'hookChecks', 'upgrades', 'refreshes', 'accounts', 'logins', 'ops']);
-const REPORT_KINDS = new Set(['overview', 'presence', 'prev']);
-/** @type {'overview' | 'presence' | 'prev'} */
+const LOG_KINDS = new Set(['switches', 'reports', 'hookFires', 'hookChecks', 'upgrades', 'refreshes', 'accounts', 'logins', 'ops']);
+const REPORT_KINDS = new Set(['overview', 'users', 'presence', 'prev']);
+/** @type {'overview' | 'users' | 'presence' | 'prev'} */
 let activeReportKind = 'overview';
 
 function parseRoute() {
@@ -1821,12 +1863,12 @@ function showView(view) {
 }
 
 /**
- * 报表子页：当前概览 / 上报 / 上个周期。
- * @param {'overview' | 'presence' | 'prev'} kind
+ * 报表子页：当前概览 / 人员用量 / 上报 / 上个周期。
+ * @param {'overview' | 'users' | 'presence' | 'prev'} kind
  * @param {{ silent?: boolean }} [opts] silent=true 只切 UI，不改 hash（由 applyRoute 调用）
  */
 function setReportKind(kind, opts = {}) {
-  const next = isAdmin() && (kind === 'prev' || kind === 'presence') ? kind : 'overview';
+  const next = isAdmin() && REPORT_KINDS.has(kind) ? kind : 'overview';
   activeReportKind = next;
   document.querySelectorAll('.reports-nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.report === next);
@@ -1842,12 +1884,13 @@ function setReportKind(kind, opts = {}) {
 
 /** 按当前报表子页加载数据。 */
 function loadActiveReport() {
+  if (activeReportKind === 'users') return loadUserUsageReport();
   if (activeReportKind === 'prev') return loadPreviousCycleReportPage();
   if (activeReportKind === 'presence') return loadPresenceReportPage();
   return loadReports();
 }
 
-/** @param {'switches' | 'reports' | 'hookChecks' | 'upgrades' | 'refreshes' | 'accounts' | 'logins' | 'ops'} kind */
+/** @param {'switches' | 'reports' | 'hookFires' | 'hookChecks' | 'upgrades' | 'refreshes' | 'accounts' | 'logins' | 'ops'} kind */
 function setLogKind(kind) {
   const next =
     kind !== 'switches' && LOG_KINDS.has(kind)
@@ -2327,6 +2370,8 @@ async function ensurePasswordPolicy() {
       guideCompleted: Boolean(me.guideCompleted),
       guideSeen: Array.isArray(me.guideSeen) ? me.guideSeen : [],
     };
+    const passwordUser = document.getElementById('changePasswordUser');
+    if (passwordUser) passwordUser.value = me.username || '';
     const days = Number(me.expiringWithinDays);
     if (Number.isFinite(days) && days >= 0) EXPIRING_WITHIN_DAYS = Math.floor(days);
     const weeklyDays = Number(me.expiringWithinDaysWeekly);
@@ -2548,6 +2593,34 @@ async function loadLogs() {
             )
             .join('')
         : '<tr><td colspan="7" class="muted">暂无自动上报记录</td></tr>';
+      return;
+    }
+
+    if (kind === 'hookFires' && els.hookFireLogBody) {
+      const logs = (await api('/api/hook-fire-logs?limit=200'))?.logs || [];
+      if (seq !== logsLoadSeq) return;
+      const eventLabel = (event) =>
+        ({ sessionStart: '会话开始', workspaceOpen: '打开工作区', stop: '对话结束', manual: '手动' }[
+          String(event || '')
+        ] ||
+        event ||
+        '—');
+      els.hookFireLogBody.innerHTML = logs.length
+        ? logs
+            .map((log) => {
+              const f = log.fields || {};
+              return `<tr>
+            <td>${escapeHtml(formatDateTime(log.createdAt) || log.createdAt || '—')}</td>
+            <td>${escapeHtml(log.operatorLabel || f['使用人'] || '—')}</td>
+            <td>${escapeHtml(f['主机名'] || '—')}</td>
+            <td>${escapeHtml(eventLabel(f['事件']))}</td>
+            <td>${escapeHtml(f['插件版本'] || '—')}</td>
+            <td>${escapeHtml(f['Grok版本'] || '—')}</td>
+            <td>${escapeHtml(f['邮箱'] || '—')}</td>
+          </tr>`;
+            })
+            .join('')
+        : '<tr><td colspan="7" class="muted">暂无 Hook 触发记录</td></tr>';
       return;
     }
 
@@ -3019,6 +3092,40 @@ function renderSubscriptionReport(report) {
 }
 
 /** 上报报表页专用加载。 */
+/** 丢掉过期的请求，快速切换日期时不让旧日期的数据盖上来。 */
+let userUsageSeq = 0;
+
+/** 人员用量报表：按选定日期看每个人的排行和账号拆分。 */
+async function loadUserUsageReport() {
+  if (!isAdmin()) return;
+  const seq = ++userUsageSeq;
+  const select = document.getElementById('userUsageDate');
+  const note = document.getElementById('userUsageNote');
+  const body = document.getElementById('userUsageBody');
+  document.getElementById('userUsageHead').innerHTML = USER_USAGE_HEAD;
+  body.innerHTML = `<tr><td colspan="6" class="muted">加载中…</td></tr>`;
+  try {
+    const report = await api(`/api/reports/user-usage?date=${encodeURIComponent(select.value)}`);
+    if (seq !== userUsageSeq) return;
+    const days = [];
+    // 用 UTC 逐日回退，避免本地时区换算把日期挪一天
+    const min = Date.parse(report.minDate);
+    for (let t = Date.parse(report.maxDate); t >= min; t -= 86400000) {
+      const day = new Date(t).toISOString().slice(0, 10);
+      days.push(`<option value="${day}">${day === report.maxDate ? `${day}（今天）` : day}</option>`);
+    }
+    select.innerHTML = days.join('');
+    select.value = report.date;
+    note.textContent = `当日合计 ${formatTokens(report.totalTokens) || '0'} Tokens。由插件 Hook 上报，保留近 30 日，含号池外账号；子代理用量可能未计入。`;
+    body.innerHTML = userUsageRowsHtml(report);
+  } catch (e) {
+    if (seq !== userUsageSeq) return;
+    body.innerHTML = `<tr><td colspan="6" class="muted">加载失败：${escapeHtml(e?.message || String(e))}</td></tr>`;
+  }
+}
+
+document.getElementById('userUsageDate')?.addEventListener('change', loadUserUsageReport);
+
 async function loadPresenceReportPage() {
   if (!isAdmin()) return;
   try {
@@ -4406,7 +4513,7 @@ els.btnPreloadPrevCycle?.addEventListener('click', async () => {
 document.querySelector('.reports-nav')?.addEventListener('click', (event) => {
   const btn = event.target.closest('button[data-report]');
   if (!btn) return;
-  setReportKind(/** @type {'overview' | 'presence' | 'prev'} */ (btn.dataset.report || 'overview'));
+  setReportKind(/** @type {'overview' | 'users' | 'presence' | 'prev'} */ (btn.dataset.report || 'overview'));
 });
 document.querySelector('.logs-nav')?.addEventListener('click', (event) => {
   const btn = event.target.closest('button[data-log]');
@@ -4627,7 +4734,7 @@ els.btnRulesCancel?.addEventListener('click', () => els.rulesDialog?.close());
 
 document.getElementById('todayRankMode')?.addEventListener('click', (e) => {
   const mode = e.target.closest('[data-mode]')?.dataset.mode;
-  if (mode !== 'people' && mode !== 'model' && mode !== 'overall') return;
+  if (!['people', 'users', 'model', 'overall'].includes(mode)) return;
   todayRankModel = '';
   if (mode !== todayRankMode) todayRankMode = mode;
   renderDayRank();
@@ -5021,7 +5128,7 @@ els.list.addEventListener('click', async (event) => {
       return;
     }
 
-    // 点 24h 设备进详情的使用记录，避免整卡跳转停在用量页。
+    // 点 24h 设备进详情的用户&切换，避免整卡跳转停在用量页。
     if (action === 'devices') {
       location.href = `/detail.html?id=${encodeURIComponent(id)}#records`;
       return;

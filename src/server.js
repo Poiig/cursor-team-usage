@@ -184,11 +184,12 @@ import {
   recordPluginReport,
 } from './plugin-clients.js';
 import { recordPluginUpgrade } from './plugin-upgrade.js';
-import { listReportEvents, listReportEventsForStats, recordReportEvent } from './report-log.js';
+import { listReportEvents, listReportEventsForStats, normalizeHookFire, recordReportEvent } from './report-log.js';
 import { buildPresenceReport, PRESENCE_REPORT_DAYS } from './presence-report.js';
 import { REPORT_EVENTS_MAX } from './store-side-data.js';
 import { pushSwitchApprovalNotice, runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
 import { getPersonDetail } from './people.js';
+import { dailyUserUsage, memberTurnUsage, recordTurnUsage, todayUsageByUser } from './turn-usage.js';
 import {
   approveUser,
   authenticateUser,
@@ -1374,6 +1375,7 @@ function requiresAdmin(pathname, method) {
   if (pathname === '/api/report-logs') return true;
   if (pathname === '/api/upgrade-logs') return true;
   if (pathname === '/api/hook-verify-logs') return true;
+  if (pathname === '/api/hook-fire-logs') return true;
   if (pathname === '/api/account-logs') return true;
   if (pathname === '/api/app-logs') return true;
   if (pathname === '/api/refresh-all' && method === 'POST') return true;
@@ -2133,6 +2135,17 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { logs });
     }
 
+    if (method === 'GET' && pathname === '/api/hook-fire-logs') {
+      await assertAdmin(req);
+      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
+      const aliasByUser = await operatorAliasByUser();
+      const logs = (await listAppLogs(limit, ['Hook触发'])).map((log) => ({
+        ...log,
+        operatorLabel: formatLogOperatorLabel(log.fields?.['使用人'], aliasByUser) || null,
+      }));
+      return sendJson(res, 200, { logs });
+    }
+
     if (method === 'GET' && pathname === '/api/hook-verify-logs') {
       await assertAdmin(req);
       const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
@@ -2200,6 +2213,19 @@ const server = http.createServer(async (req, res) => {
         preload: result,
         report: buildPreviousCycleReport(members),
       });
+    }
+
+    if (method === 'GET' && pathname === '/api/reports/user-usage') {
+      await assertAdmin(req);
+      const [report, aliasByUser] = await Promise.all([
+        dailyUserUsage(url.searchParams.get('date')),
+        operatorAliasByUser(),
+      ]);
+      report.users = report.users.map((row) => ({
+        ...row,
+        operatorLabel: aliasByUser.get(row.username.toLowerCase()) || row.username,
+      }));
+      return sendJson(res, 200, report);
     }
 
     if (method === 'GET' && pathname === '/api/reports/presence') {
@@ -2539,6 +2565,52 @@ const server = http.createServer(async (req, res) => {
         Grok版本: String(body?.grokVersion || '').trim().slice(0, 40) || undefined,
       });
       return sendJson(res, 200, { ok: true, hookVerify: view.hookVerify });
+    }
+
+    // Hook 每次触发都记一条，和上报、用量分开，方便看谁在什么时机跑了哪个版本
+    if (method === 'POST' && pathname === '/api/agent/hook-fire') {
+      assertAccessKey(req);
+      const body = await readBody(req);
+      const { username: operatorUsername, reason } = await checkOperator(
+        body?.operatorUsername,
+        body?.operatorProof,
+      );
+      if (!operatorUsername) {
+        return sendJson(res, 401, {
+          error: `插件使用人校验失败（${reason}），请在看板重新安装插件`,
+          code: 'OPERATOR_PROOF',
+        });
+      }
+      const fire = normalizeHookFire(body);
+      if (!fire) return sendJson(res, 400, { error: 'Hook 事件无效' });
+      await writeAppLog('Hook触发', {
+        使用人: operatorUsername,
+        主机名: fire.hostname || undefined,
+        事件: fire.event,
+        插件版本: fire.pluginVersion || undefined,
+        Grok版本: fire.grokVersion || undefined,
+        邮箱: fire.email || undefined,
+      });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && pathname === '/api/agent/turn-usage') {
+      assertAccessKey(req);
+      const body = await readBody(req);
+      const { username: operatorUsername, reason } = await checkOperator(
+        body?.operatorUsername,
+        body?.operatorProof,
+      );
+      if (!operatorUsername) {
+        return sendJson(res, 401, {
+          error: `插件使用人校验失败（${reason}），请在看板重新安装插件`,
+          code: 'OPERATOR_PROOF',
+        });
+      }
+      if (!(await recordTurnUsage(operatorUsername, body?.hostname, body?.turns))) {
+        return sendJson(res, 400, { error: '用量数据无效' });
+      }
+      return sendJson(res, 200, { ok: true });
     }
 
     // 无本地 home 备份时：按成员表首次上报 hostname 找回本机原账号
@@ -3187,7 +3259,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const memberMatch = pathname.match(
-      /^\/api\/members\/([^/]+)(\/refresh|\/usage-events|\/previous-cycle|\/cycle-range|\/user-rules|\/switch|\/presence|\/approval|\/assigned-users|\/archive)?$/,
+      /^\/api\/members\/([^/]+)(\/refresh|\/usage-events|\/turn-usage|\/previous-cycle|\/cycle-range|\/user-rules|\/switch|\/presence|\/approval|\/assigned-users|\/archive)?$/,
     );
     if (memberMatch) {
       const id = decodeURIComponent(memberMatch[1]);
@@ -3222,7 +3294,7 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET' && !suffix) {
         const member = await getMemberInternal(id);
         if (!member) throw new Error('成员不存在');
-        // 设备与切换记录只在「使用记录」页签展示，用量页不必等这两项。
+        // 设备与切换记录只在「用户&切换」页签展示，用量页不必等这两项。
         const wantRecords =
           url.searchParams.get('records') === '1' || url.searchParams.get('records') === 'true';
         const [publicUsers, computerUsage, switchLogs] = await Promise.all([
@@ -3278,6 +3350,17 @@ const server = http.createServer(async (req, res) => {
           publicMember.usage24h = null;
         }
         return sendJson(res, 200, { member: publicMember });
+      }
+
+      if (method === 'GET' && suffix === '/turn-usage') {
+        await assertAdmin(req);
+        const aliasByUser = await operatorAliasByUser();
+        const label = (row) => ({ ...row, operatorLabel: aliasByUser.get(row.username.toLowerCase()) || row.username });
+        const turns = await memberTurnUsage(id);
+        return sendJson(res, 200, {
+          records: turns.map(label),
+          todayUsers: todayUsageByUser(turns).map(label),
+        });
       }
 
       if (method === 'GET' && suffix === '/usage-events') {

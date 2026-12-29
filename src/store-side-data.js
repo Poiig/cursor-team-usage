@@ -155,6 +155,29 @@ function createSqliteApi(ctx) {
       )
     `);
     run('CREATE INDEX IF NOT EXISTS idx_switch_approvals_created ON switch_approvals (created_at DESC)');
+    run(`
+      CREATE TABLE IF NOT EXISTS turn_usage (
+        username TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        ts_ms INTEGER NOT NULL,
+        hostname TEXT,
+        member_id TEXT,
+        account TEXT,
+        model TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (username, turn_id)
+      )
+    `);
+    const turnCols = getAll('PRAGMA table_info(turn_usage)').map((c) => c.name);
+    for (const col of ['member_id', 'account']) {
+      if (!turnCols.includes(col)) run(`ALTER TABLE turn_usage ADD COLUMN ${col} TEXT`);
+    }
+    run('CREATE INDEX IF NOT EXISTS idx_turn_usage_ts ON turn_usage (ts_ms)');
+    run('CREATE INDEX IF NOT EXISTS idx_turn_usage_user_ts ON turn_usage (username, ts_ms)');
+    run('CREATE INDEX IF NOT EXISTS idx_turn_usage_member_ts ON turn_usage (member_id, ts_ms)');
     ensureIndexes(run);
   }
 
@@ -542,6 +565,31 @@ function createSqliteApi(ctx) {
       run('DELETE FROM switch_approvals WHERE created_at < ?', [approvalKeepSince()]);
       await persist();
     },
+
+    async insertTurnUsage(rows, keepSinceMs) {
+      for (const row of rows) {
+        run(`${TURN_USAGE_INSERT} VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (username, turn_id) DO NOTHING`, turnUsageParams(row));
+      }
+      run('DELETE FROM turn_usage WHERE ts_ms < ?', [keepSinceMs]);
+      await persist();
+    },
+
+    async listTurnUsage(username, sinceMs) {
+      return getAll('SELECT * FROM turn_usage WHERE username = ? AND ts_ms >= ?', [username, sinceMs]).map(
+        turnUsageFromDb,
+      );
+    },
+
+    async listTurnUsageForMember(memberId, sinceMs) {
+      return getAll('SELECT * FROM turn_usage WHERE member_id = ? AND ts_ms >= ? ORDER BY ts_ms DESC', [
+        memberId,
+        sinceMs,
+      ]).map(turnUsageFromDb);
+    },
+
+    async listTurnUsageRange(startMs, endMs) {
+      return getAll('SELECT * FROM turn_usage WHERE ts_ms >= ? AND ts_ms < ?', [startMs, endMs]).map(turnUsageFromDb);
+    },
   };
 }
 
@@ -650,6 +698,27 @@ function createPgApi(ctx) {
     await query(
       'CREATE INDEX IF NOT EXISTS idx_switch_approvals_created ON switch_approvals (created_at DESC)',
     );
+    await query(`
+      CREATE TABLE IF NOT EXISTS turn_usage (
+        username TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        ts_ms BIGINT NOT NULL,
+        hostname TEXT,
+        member_id TEXT,
+        account TEXT,
+        model TEXT NOT NULL,
+        input_tokens BIGINT NOT NULL DEFAULT 0,
+        output_tokens BIGINT NOT NULL DEFAULT 0,
+        cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+        cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (username, turn_id)
+      )
+    `);
+    await query('ALTER TABLE turn_usage ADD COLUMN IF NOT EXISTS member_id TEXT');
+    await query('ALTER TABLE turn_usage ADD COLUMN IF NOT EXISTS account TEXT');
+    await query('CREATE INDEX IF NOT EXISTS idx_turn_usage_ts ON turn_usage (ts_ms)');
+    await query('CREATE INDEX IF NOT EXISTS idx_turn_usage_user_ts ON turn_usage (username, ts_ms)');
+    await query('CREATE INDEX IF NOT EXISTS idx_turn_usage_member_ts ON turn_usage (member_id, ts_ms)');
     await ensureIndexesPg(query);
   }
 
@@ -1016,6 +1085,40 @@ function createPgApi(ctx) {
       );
       await query('DELETE FROM switch_approvals WHERE created_at < $1', [approvalKeepSince()]);
     },
+
+    async insertTurnUsage(rows, keepSinceMs) {
+      if (rows.length) {
+        const values = rows
+          .map((_, i) => `(${Array.from({ length: 11 }, (__, j) => `$${i * 11 + j + 1}`).join(',')})`)
+          .join(',');
+        await query(
+          `${TURN_USAGE_INSERT} VALUES ${values} ON CONFLICT (username, turn_id) DO NOTHING`,
+          rows.flatMap(turnUsageParams),
+        );
+      }
+      await query('DELETE FROM turn_usage WHERE ts_ms < $1', [keepSinceMs]);
+    },
+
+    async listTurnUsage(username, sinceMs) {
+      const { rows } = await query('SELECT * FROM turn_usage WHERE username = $1 AND ts_ms >= $2', [
+        username,
+        sinceMs,
+      ]);
+      return rows.map(turnUsageFromDb);
+    },
+
+    async listTurnUsageForMember(memberId, sinceMs) {
+      const { rows } = await query(
+        'SELECT * FROM turn_usage WHERE member_id = $1 AND ts_ms >= $2 ORDER BY ts_ms DESC',
+        [memberId, sinceMs],
+      );
+      return rows.map(turnUsageFromDb);
+    },
+
+    async listTurnUsageRange(startMs, endMs) {
+      const { rows } = await query('SELECT * FROM turn_usage WHERE ts_ms >= $1 AND ts_ms < $2', [startMs, endMs]);
+      return rows.map(turnUsageFromDb);
+    },
   };
 }
 
@@ -1033,6 +1136,7 @@ function createFileApi(ctx) {
     switchLogs: path.join(dataDir, 'switch-logs.json'),
     sessions: path.join(dataDir, 'member-sessions.json'),
     approvals: path.join(dataDir, 'switch-approvals.json'),
+    turnUsage: path.join(dataDir, 'turn-usage.json'),
   };
 
   /** @param {string} file @param {any} fallback */
@@ -1297,6 +1401,70 @@ function createFileApi(ctx) {
       rows.unshift(row);
       await writeJson(paths.approvals, rows);
     },
+
+    async insertTurnUsage(rows, keepSinceMs) {
+      const prev = await readJson(paths.turnUsage, []);
+      const merged = new Map();
+      for (const row of [...(Array.isArray(prev) ? prev : []), ...rows]) {
+        const key = `${row.username}\n${row.turnId}`;
+        if (row.tsMs >= keepSinceMs && !merged.has(key)) merged.set(key, row);
+      }
+      await writeJson(paths.turnUsage, [...merged.values()]);
+    },
+
+    async listTurnUsage(username, sinceMs) {
+      const rows = await readJson(paths.turnUsage, []);
+      return (Array.isArray(rows) ? rows : []).filter((r) => r.username === username && r.tsMs >= sinceMs);
+    },
+
+    async listTurnUsageForMember(memberId, sinceMs) {
+      const rows = await readJson(paths.turnUsage, []);
+      return (Array.isArray(rows) ? rows : [])
+        .filter((r) => r.memberId === memberId && r.tsMs >= sinceMs)
+        .sort((x, y) => y.tsMs - x.tsMs);
+    },
+
+    async listTurnUsageRange(startMs, endMs) {
+      const rows = await readJson(paths.turnUsage, []);
+      return (Array.isArray(rows) ? rows : []).filter((r) => r.tsMs >= startMs && r.tsMs < endMs);
+    },
+  };
+}
+
+const TURN_USAGE_INSERT = `INSERT INTO turn_usage (username, turn_id, ts_ms, hostname, member_id, account, model,
+  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)`;
+
+/** 列顺序须与 TURN_USAGE_INSERT 一致。 @param {any} row */
+function turnUsageParams(row) {
+  return [
+    row.username,
+    row.turnId,
+    row.tsMs,
+    row.hostname ?? null,
+    row.memberId ?? null,
+    row.account ?? null,
+    row.model,
+    row.inputTokens,
+    row.outputTokens,
+    row.cacheReadTokens,
+    row.cacheWriteTokens,
+  ];
+}
+
+/** PG 的 BIGINT 回来是字符串，汇总前统一成数字。 @param {any} row */
+function turnUsageFromDb(row) {
+  return {
+    username: String(row.username),
+    turnId: String(row.turn_id),
+    tsMs: Number(row.ts_ms),
+    hostname: row.hostname ?? null,
+    memberId: row.member_id ?? null,
+    account: row.account ?? null,
+    model: String(row.model),
+    inputTokens: Number(row.input_tokens) || 0,
+    outputTokens: Number(row.output_tokens) || 0,
+    cacheReadTokens: Number(row.cache_read_tokens) || 0,
+    cacheWriteTokens: Number(row.cache_write_tokens) || 0,
   };
 }
 

@@ -48,6 +48,41 @@
             <p class="muted person-hint">别名与号池显示名相同的账号。人已在用别人号时，可从号池删掉多余账号。</p>
             <div id="personPoolMembers" class="person-block"></div>
           </article>
+          <article class="chart-card hidden" id="personUsageCard">
+            <h3>近 24 小时用量</h3>
+            <p class="muted person-hint">由插件在每轮对话结束时上报，模型为所选模型；子代理用量可能未计入。</p>
+            <p id="personUsageSummary"></p>
+            <div class="person-sections">
+              <div class="table-wrap hidden" id="personUsageAccounts">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>账号</th>
+                      <th>Tokens</th>
+                      <th>占比</th>
+                      <th>轮次</th>
+                      <th>最近使用</th>
+                    </tr>
+                  </thead>
+                  <tbody id="personUsageAccountBody"></tbody>
+                </table>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>模型</th>
+                      <th>Tokens</th>
+                      <th>占比</th>
+                      <th>轮次</th>
+                      <th>最近使用</th>
+                    </tr>
+                  </thead>
+                  <tbody id="personUsageBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </article>
           <article class="chart-card">
             <h3>切换记录</h3>
             <div class="table-wrap">

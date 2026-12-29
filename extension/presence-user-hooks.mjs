@@ -29,7 +29,7 @@ const HELPER_FILES = [
 ];
 
 const REPORTER_DIR_PREFIX = 'poiig.cursor-team-usage-reporter-';
-const USER_HOOK_STEPS = ['sessionStart', 'workspaceOpen'];
+const USER_HOOK_STEPS = ['sessionStart', 'workspaceOpen', 'stop'];
 
 /**
  * 固定目录。命令写绝对路径后，扩展升级不用改 hooks.json 里的路径。

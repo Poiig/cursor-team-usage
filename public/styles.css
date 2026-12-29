@@ -1817,6 +1817,12 @@ a.user-slot-link:hover .user-slot-name {
   overflow-x: auto;
 }
 
+/* 账号表和模型表上下叠放，列宽固定后两张表的数字能对齐 */
+#personUsageCard .data-table {
+  table-layout: fixed;
+  min-width: 560px;
+}
+
 .user-avatar {
   width: 27px;
   height: 27px;
@@ -2420,6 +2426,32 @@ code {
 #todayRankTable[data-rank='accounts'] th:nth-child(5),
 #todayRankTable[data-rank='accounts'] td:nth-child(5) {
   width: 18%;
+}
+
+#todayRankTable[data-rank='users'] th:nth-child(2) {
+  width: 18%;
+}
+#todayRankTable[data-rank='users'] th:nth-child(n + 3):nth-child(-n + 5) {
+  width: 12%;
+}
+#todayRankTable[data-rank='users'] td,
+.user-usage-table td {
+  vertical-align: top;
+}
+.user-usage-account {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: 420px;
+  line-height: 1.9;
+}
+.usage-outside-pool {
+  padding: 0 6px;
+  font-size: 11px;
+}
+.user-usage-table tr > :last-child,
+#todayRankTable[data-rank='users'] tr > :last-child {
+  padding-left: 24px;
 }
 
 /* 用户规则弹窗：Markdown 阅读视图 */
