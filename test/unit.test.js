@@ -7403,17 +7403,22 @@ test('stop Hook 本机落盘后由一个后台进程补发触发日志和用量'
       child.on('close', resolve);
     });
     assert.equal(code, 0);
+    const pendingDir = path.join(home, '.cursor', 'ctu-presence', 'turn-usage');
+    const pendingLeft = () =>
+      existsSync(pendingDir) ? readdirSync(pendingDir).filter((n) => n.endsWith('.json')) : [];
     const deadline = Date.now() + 8000;
-    while (Date.now() < deadline && seen.length < 2) {
+    // 服务端先记下请求再回 200，补发进程要等响应后才删本机文件
+    while (
+      Date.now() < deadline &&
+      (seen.length < 2 || pendingLeft().length)
+    ) {
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.equal(seen.some((row) => row.url === '/api/agent/hook-fire' && row.body.event === 'stop'), true);
     const usage = seen.find((row) => row.url === '/api/agent/turn-usage');
     assert.equal(usage?.body.turns?.[0]?.turnId, 'g-stop-1');
     assert.equal(usage?.body.turns?.[0]?.email, 'alice@x.com');
-    const pendingDir = path.join(home, '.cursor', 'ctu-presence', 'turn-usage');
-    const left = existsSync(pendingDir) ? readdirSync(pendingDir).filter((n) => n.endsWith('.json')) : [];
-    assert.deepEqual(left, []);
+    assert.deepEqual(pendingLeft(), []);
   } finally {
     server.close();
     rmSync(home, { recursive: true, force: true });
