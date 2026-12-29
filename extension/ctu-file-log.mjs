@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -137,4 +138,40 @@ export function pruneCtuLogs(
 export function writeCtuLogLineForTest(logDir, dateKey, line) {
   if (!existsSync(logDir)) mkdirSync(logDir, { recursive: true });
   writeFileSync(path.join(logDir, `${dateKey}.log`), `${line}\n`, { flag: 'a' });
+}
+
+/** Hook 把 skip/fail 记成 info，上报时仍要当错误日志带走。 */
+const ERROR_LOG_LINE =
+  /\[(warn|error)\]|上报跳过|\[hook\] skip:|\[hook\] fail|\[hook\] leave: HTTP|\[hook\] leave: (?!已通知)/;
+
+/**
+ * 取今天和昨天的错误/跳过日志，供上报附带排查。
+ * @param {Date} [now]
+ * @param {string} [logDir]
+ * @param {number} [maxLines]
+ * @param {number} [maxChars]
+ */
+export function recentCtuErrorLogs(
+  now = new Date(),
+  logDir = CTU_LOG_DIR,
+  maxLines = 40,
+  maxChars = 8000,
+) {
+  const days = [new Date(now.getTime() - 24 * 60 * 60 * 1000), now];
+  /** @type {string[]} */
+  const lines = [];
+  for (const day of days) {
+    const file = path.join(logDir, `${ctuLogDateKey(day)}.log`);
+    if (!existsSync(file)) continue;
+    try {
+      for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
+        if (line && ERROR_LOG_LINE.test(line)) lines.push(line);
+      }
+    } catch {
+      /* 读失败不影响上报 */
+    }
+  }
+  let text = lines.slice(-maxLines).join('\n');
+  if (text.length > maxChars) text = text.slice(text.length - maxChars);
+  return text;
 }

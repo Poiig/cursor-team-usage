@@ -725,8 +725,10 @@ function slotOccupantLabel(member, session) {
     (u) => host && String(u.hostname || '').toLowerCase() === host.toLowerCase(),
   );
   const name = String(user?.label || username || '').trim();
-  if (name && host && name !== host) return `${name} · ${host}`;
-  return name || host || '—';
+  const label = name && host && name !== host ? `${name} · ${host}` : name || host || '—';
+  // 空闲票留下上次使用人，只作回席对照，不能显示成还在占用
+  if (session.status === 'idle' && label !== '—') return `上次 ${label}`;
+  return label;
 }
 
 /** @type {string | null} */
@@ -2463,10 +2465,11 @@ function renderHookCheckLogs() {
             <td><span class="badge ${ok ? 'ok' : 'danger'}">${escapeHtml(conclusion)}</span></td>
             <td class="muted">${escapeHtml(detail)}</td>
             <td>${escapeHtml(f['插件版本'] || '—')}</td>
+            <td>${escapeHtml(f['Grok版本'] || '—')}</td>
           </tr>`;
         })
         .join('')
-    : `<tr><td colspan="7" class="muted">${
+    : `<tr><td colspan="8" class="muted">${
         hookCheckLogsCache.length ? '当前筛选下无记录' : '暂无 Hook 检查记录'
       }</td></tr>`;
 }
@@ -2533,13 +2536,18 @@ async function loadLogs() {
             <td>${escapeHtml(
               [log.pluginVersion, log.pluginBuild].filter(Boolean).join(' · ') || '旧版',
             )}</td>
+            <td>${escapeHtml(log.grokVersion || '—')}</td>
             <td><span class="badge ${log.ok ? 'ok' : 'danger'}">${
               log.ok ? '成功' : '失败'
-            }</span>${log.error ? ` <span class="muted">${escapeHtml(log.error)}</span>` : ''}</td>
+            }</span>${log.error ? ` <span class="muted">${escapeHtml(log.error)}</span>` : ''}${
+              log.errorLogs
+                ? `<details class="muted"><summary>错误日志</summary><pre>${escapeHtml(log.errorLogs)}</pre></details>`
+                : ''
+            }</td>
           </tr>`,
             )
             .join('')
-        : '<tr><td colspan="6" class="muted">暂无自动上报记录</td></tr>';
+        : '<tr><td colspan="7" class="muted">暂无自动上报记录</td></tr>';
       return;
     }
 
@@ -2570,6 +2578,7 @@ async function loadLogs() {
             <td>${escapeHtml(log.operatorLabel || f['操作者'] || '—')}</td>
             <td>${escapeHtml(sourceLabel(f['来源']))}</td>
             <td>${escapeHtml(ver)}</td>
+            <td>${escapeHtml(f['Grok版本'] || '—')}</td>
             <td>${escapeHtml(f['主机名'] || '—')}</td>
             <td><span class="badge ${ok ? 'ok' : 'danger'}">${escapeHtml(
               f['结果'] || '—',
@@ -2579,7 +2588,7 @@ async function loadLogs() {
           </tr>`;
             })
             .join('')
-        : '<tr><td colspan="6" class="muted">暂无插件升级记录</td></tr>';
+        : '<tr><td colspan="7" class="muted">暂无插件升级记录</td></tr>';
       return;
     }
 
@@ -3601,6 +3610,7 @@ async function loadUsers() {
             }">${escapeHtml(status)}</span></td>
             <td>${escapeHtml(activeAccounts || '—')}</td>
             <td>${pluginCell(u.plugin, latestVersion)}</td>
+            <td>${escapeHtml(u.plugin?.grokVersion || '—')}</td>
             <td class="cell-time">${escapeHtml(created)}</td>
             <td class="user-actions">${actions}</td>
           </tr>

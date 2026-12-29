@@ -2507,6 +2507,13 @@ test('插件使用人签名与版本展示', async () => {
   });
   assert.equal(reported.state, 'reported');
   assert.equal(reported.hostname, 'PC-HB');
+  const grokReported = await recordPluginReport(name, {
+    version: '0.2.8',
+    grokVersion: '3.36.17',
+  });
+  assert.equal(grokReported?.grokVersion, '3.36.17');
+  const grokKept = await recordPluginHeartbeat(name, { version: '0.2.8' });
+  assert.equal(grokKept?.grokVersion, '3.36.17');
   const spoofed = await recordPluginHeartbeat(name, { version: '0.2.8', hostname: 'PC-VICTIM' });
   assert.equal(spoofed?.hostname, 'PC-HB');
   await recordPluginInstall(name, { version: '0.2.8', build: 'abc' });
@@ -2595,11 +2602,13 @@ test('插件升级日志字段：成功写版本，失败写错误，剥 hook- �
     fromVersion: 'hook-0.2.40',
     toVersion: '0.2.41',
     hostname: 'MacBook-Pro',
+    grokVersion: '3.36.17',
   });
   assert.equal(ok['结果'], '成功');
   assert.equal(ok['来源'], 'hook');
   assert.equal(ok['旧版本'], '0.2.40');
   assert.equal(ok['新版本'], '0.2.41');
+  assert.equal(ok['Grok版本'], '3.36.17');
   assert.equal(ok['错误'], undefined);
 
   const fail = pluginUpgradeLogFields({
@@ -2822,6 +2831,17 @@ test('本机按日日志：日期键与过期清理', async () => {
   assert.equal(removed, 1);
   const left = (await readdir(dir)).sort();
   assert.deepEqual(left, ['2026-12-10.log', '2026-12-15.log']);
+
+  const { recentCtuErrorLogs } = await import('../extension/ctu-file-log.mjs');
+  writeCtuLogLineForTest(dir, '2026-12-14', '[2026-12-14 23:00:00] [warn] [extension] 心跳失败 fetch failed');
+  writeCtuLogLineForTest(dir, '2026-12-15', '[2026-12-15 01:00:00] [info] [extension] 上报完成 已更新');
+  writeCtuLogLineForTest(dir, '2026-12-15', '[2026-12-15 01:01:00] [info] [hook] skip: Token 解不开 DPAPI');
+  writeCtuLogLineForTest(dir, '2026-12-15', '[2026-12-15 01:02:00] [info] [extension] 上报跳过：Token 解不开，席位保留');
+  const recent = recentCtuErrorLogs(now, dir);
+  assert.match(recent, /心跳失败 fetch failed/);
+  assert.match(recent, /skip: Token 解不开 DPAPI/);
+  assert.match(recent, /上报跳过：Token 解不开/);
+  assert.doesNotMatch(recent, /上报完成 已更新/);
 });
 
 test('注册申请状态：通过、拒绝、删除后的展示', async () => {
@@ -4757,6 +4777,10 @@ test('presence Hook 与扩展同口径：Windows v10 / 明文 / Linux peanuts', 
   const linuxBody = Buffer.concat([linuxCipher.update(linuxPlain, 'utf8'), linuxCipher.final()]);
   const linuxPayload = Buffer.concat([Buffer.from('v10'), linuxBody]);
   assert.equal(decryptLinuxPeanutsV10(linuxPayload), linuxPlain);
+
+  const { grokBuildVersion } = await import('../extension/cursor-plugin/hooks/ctu-hook-report.mjs');
+  const grokVer = grokBuildVersion();
+  if (grokVer) assert.match(grokVer, /^\d+\.\d+/);
 });
 
 test('presence Hook 按平台写绝对路径', async () => {
@@ -4954,6 +4978,7 @@ test('Hook 启动脚本优先 helper Node，PATH Node 要能读库', async () =>
   assert.match(mjs, /reexecIfNoSqlite/);
   assert.match(mjs, /stdio: 'inherit'/);
   assert.match(mjs, /source: 'hook'/);
+  assert.match(mjs, /grokVersion: grokBuildVersion\(\) \|\| undefined/);
   assert.match(mjs, /fail-report:/);
   assert.match(mjs, /leave: 已通知看板让出席位/);
 });
@@ -5220,7 +5245,9 @@ test('主机上报离开后回收席位：活票回空闲，死票留待补，�
     };
     const { recycleSeatsForHostname } = await import('../src/member-sessions.js');
     await recycleSeatsForHostname('host-a', { exceptMemberId: 'm-new' });
-    assert.equal((await store.getMemberSession('s-leave')).status, 'idle');
+    const left = await store.getMemberSession('s-leave');
+    assert.equal(left.status, 'idle');
+    assert.equal(left.occupiedHostname, 'Host-A');
     assert.equal((await store.getMemberSession('s-stay')).status, 'occupied');
 
     await store.saveMemberSession(seat('s-dead', 'm-old'));
@@ -5235,7 +5262,7 @@ test('主机上报离开后回收席位：活票回空闲，死票留待补，�
     assert.equal((await store.getMemberSession('s-dead'))?.status, 'dead');
     assert.equal((await store.getMemberSession('s-old-dead'))?.status, 'dead');
 
-    // 探活网络失败：不能删票，但人已离开，占用必须放掉
+    // 探活网络失败：不能删票，人已离开所以放回空闲，上次主机留下
     await store.saveMemberSession(seat('s-net', 'm-old'));
     globalThis.fetch = async (url) => {
       if (String(url).includes('/api/auth/me')) throw new Error('connect ETIMEDOUT');
@@ -5244,12 +5271,87 @@ test('主机上报离开后回收席位：活票回空闲，死票留待补，�
     await recycleSeatsForHostname('host-a', { exceptMemberId: 'm-new' });
     const net = await store.getMemberSession('s-net');
     assert.equal(net.status, 'idle');
-    assert.equal(net.occupiedHostname, null);
+    assert.equal(net.occupiedHostname, 'Host-A');
     assert.match(net.lastError, /ETIMEDOUT/);
     await store.deleteMemberSessions('m-old');
     await store.deleteMemberSessions('m-new');
   } finally {
     globalThis.fetch = realFetch;
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('上报回席位时挂回本机原先那路票，不另领空闲票', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-reoccupy-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  const liveJwt =
+    'eyJhbGciOiJub25lIn0.' +
+    Buffer.from(JSON.stringify({ sub: 'auth0|u1', exp: Math.floor(Date.now() / 1000) + 86400 })).toString(
+      'base64url',
+    ) +
+    '.x';
+  const liveCookie = buildCookieValue('u1', liveJwt);
+  try {
+    await loadAppConfig();
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    const store = await import('../src/store.js');
+    await store.initStore();
+    const now = new Date().toISOString();
+    const idleSeat = (id, host, user) => ({
+      id,
+      memberId: 'm-reoccupy',
+      role: 'seat',
+      cookieValue: liveCookie,
+      refreshToken: null,
+      tokenExpiresAt: now,
+      status: 'idle',
+      lastError: null,
+      occupiedHostname: host,
+      occupiedUsername: user,
+      reservedUntil: null,
+      ticketId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await store.saveMemberSession(idleSeat('s-other', null, null));
+    await store.saveMemberSession(idleSeat('s-prev', 'jim', 'jasonsong'));
+    const { occupySeatForReportedHost } = await import('../src/member-sessions.js');
+    const occupied = await occupySeatForReportedHost('m-reoccupy', {
+      hostname: 'jim',
+      username: 'jasonsong',
+    });
+    assert.equal(occupied?.id, 's-prev');
+    assert.equal(occupied?.status, 'occupied');
+    assert.equal(occupied?.occupiedHostname, 'jim');
+    assert.equal(occupied?.occupiedUsername, 'jasonsong');
+    assert.equal((await store.getMemberSession('s-other'))?.status, 'idle');
+    const again = await occupySeatForReportedHost('m-reoccupy', {
+      hostname: 'jim',
+      username: 'jasonsong',
+    });
+    assert.equal(again?.id, 's-prev');
+    const stranger = await occupySeatForReportedHost('m-reoccupy', {
+      hostname: 'other-pc',
+      username: 'nobody',
+    });
+    assert.equal(stranger, null);
+    assert.equal((await store.getMemberSession('s-other'))?.status, 'idle');
+    await store.deleteMemberSessions('m-reoccupy');
+  } finally {
     const sqlite = await import('../src/store-sqlite.js');
     await sqlite.close().catch(() => {});
     if (prevDriver === undefined) delete process.env.STORE_DRIVER;
@@ -5302,7 +5404,7 @@ test('按 ticketId 释放卡住的 reserved 席位', async () => {
     const seat = await store.getMemberSession('s-res');
     assert.equal(seat.status, 'idle');
     assert.equal(seat.ticketId, null);
-    assert.equal(seat.occupiedUsername, null);
+    assert.equal(seat.occupiedUsername, 'bob');
     await store.deleteMemberSessions('m1');
   } finally {
     const sqlite = await import('../src/store-sqlite.js');

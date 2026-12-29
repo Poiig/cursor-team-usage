@@ -125,6 +125,7 @@ import {
   probeMemberSeatTickets,
   recycleSeatForMemberHost,
   recycleSeatTicket,
+  occupySeatForReportedHost,
   recycleSeatsForHostname,
   releaseAllStaleReservations,
   syncConsoleSessionFromMember,
@@ -2284,6 +2285,7 @@ const server = http.createServer(async (req, res) => {
         version: body?.pluginVersion,
         build: body?.pluginBuild,
         hostname: body?.hostname,
+        grokVersion: body?.grokVersion,
       });
       if (!view) {
         await writeAppLog('心跳', {
@@ -2353,6 +2355,7 @@ const server = http.createServer(async (req, res) => {
         version: body?.pluginVersion,
         build: body?.pluginBuild,
         hostname: body?.hostname,
+        grokVersion: body?.grokVersion,
       });
       const droppedToken = body?.sessionToken || body?.refreshToken ? '已丢弃(旧插件)' : undefined;
       const host = String(pluginView?.hostname || body?.hostname || '').trim();
@@ -2411,6 +2414,13 @@ const server = http.createServer(async (req, res) => {
           username: operatorUsername,
           label: operatorUsername || body?.displayName || host,
         });
+        // 误让出后原票回空闲但仍记着本机，续席位时挂回原票，不能另领一路
+        if (host) {
+          await occupySeatForReportedHost(member.id, {
+            hostname: host,
+            username: operatorUsername,
+          });
+        }
       }
       await writeAppLog('上报', {
         步骤: '席位已处理',
@@ -2460,6 +2470,8 @@ const server = http.createServer(async (req, res) => {
         hostRemark: String(body?.displayName || '').trim() || null,
         pluginVersion: String(body?.pluginVersion || '').trim() || null,
         pluginBuild: String(body?.pluginBuild || '').trim() || null,
+        grokVersion: String(body?.grokVersion || '').trim() || null,
+        errorLogs: body?.errorLogs,
         ok: !refreshed?.lastError,
         error: refreshed?.lastError || null,
       });
@@ -2524,6 +2536,7 @@ const server = http.createServer(async (req, res) => {
         原因: body?.reason || undefined,
         详情: body?.detail || undefined,
         插件版本: body?.pluginVersion || undefined,
+        Grok版本: String(body?.grokVersion || '').trim().slice(0, 40) || undefined,
       });
       return sendJson(res, 200, { ok: true, hookVerify: view.hookVerify });
     }
@@ -2670,6 +2683,7 @@ const server = http.createServer(async (req, res) => {
         hostname: body?.hostname,
         error: body?.error,
         build: body?.build,
+        grokVersion: body?.grokVersion,
       });
       return sendJson(res, 200, { ok: true, fields });
     }

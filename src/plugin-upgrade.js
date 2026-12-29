@@ -16,6 +16,7 @@ import { normalizePluginVersion, recordPluginInstall } from './plugin-clients.js
  *   hostname?: string,
  *   error?: string,
  *   build?: string,
+ *   grokVersion?: string,
  * }} input
  */
 export function pluginUpgradeLogFields(input) {
@@ -27,6 +28,7 @@ export function pluginUpgradeLogFields(input) {
     结果: ok ? '成功' : '失败',
     旧版本: normalizePluginVersion(input.fromVersion) || undefined,
     新版本: normalizePluginVersion(input.toVersion) || undefined,
+    Grok版本: String(input.grokVersion || '').trim().slice(0, 40) || undefined,
     主机名: input.hostname ? String(input.hostname).trim().slice(0, 80) : undefined,
     错误: ok ? undefined : String(input.error || '升级失败').slice(0, 300),
   };
@@ -42,6 +44,7 @@ export function pluginUpgradeLogFields(input) {
  *   hostname?: string,
  *   error?: string,
  *   build?: string,
+ *   grokVersion?: string,
  * }} input
  */
 export async function recordPluginUpgrade(input) {

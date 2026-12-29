@@ -42,7 +42,7 @@ async function loadHookDep(name) {
 const fileLog = await loadHookDep('ctu-file-log.mjs');
 const skip = await loadHookDep('presence-skip.mjs');
 const userHooks = await loadHookDep('presence-user-hooks.mjs');
-const { CTU_DATA_DIR, CTU_LOG_RETENTION_DAYS, ctuLog, pruneCtuLogs } = fileLog;
+const { CTU_DATA_DIR, CTU_LOG_RETENTION_DAYS, ctuLog, pruneCtuLogs, recentCtuErrorLogs } = fileLog;
 const {
   HOOK_UPDATE_CHECK_MIN_INTERVAL_MS,
   cursorCliFromNodeExecPath,
@@ -304,6 +304,9 @@ export function decryptLinuxPeanutsV10(payload) {
   return Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
 }
 
+/** 最近一次解开失败原因，给检查详情；失败密钥也缓存，避免同进程反复打 DPAPI。 */
+let lastUnwrapError = null;
+
 function resolveOsCryptKey() {
   if (cachedOsCryptKey !== undefined) return cachedOsCryptKey;
   try {
@@ -311,11 +314,13 @@ function resolveOsCryptKey() {
       cachedOsCryptKey = loadWindowsOsCryptKey();
       return cachedOsCryptKey;
     }
-  } catch {
+  } catch (e) {
     cachedOsCryptKey = null;
+    lastUnwrapError = e?.message || String(e);
     return null;
   }
   cachedOsCryptKey = null;
+  lastUnwrapError = '当前平台读不到系统密钥';
   return null;
 }
 
@@ -325,6 +330,7 @@ function resolveOsCryptKey() {
  * @returns {string | null}
  */
 export function unwrapCursorAuthToken(raw) {
+  lastUnwrapError = null;
   if (!raw) return null;
   if (!raw.startsWith(SAFE_PREFIX)) return raw;
 
@@ -332,7 +338,10 @@ export function unwrapCursorAuthToken(raw) {
   try {
     if (process.platform === 'win32') {
       const key = resolveOsCryptKey();
-      if (!key) return null;
+      if (!key) {
+        lastUnwrapError = lastUnwrapError || '无法读取系统密钥';
+        return null;
+      }
       return decryptWindowsV10(payload, key);
     }
     if (process.platform === 'darwin') {
@@ -341,15 +350,47 @@ export function unwrapCursorAuthToken(raw) {
         ['find-generic-password', '-w', '-s', 'Cursor Safe Storage', '-a', 'Cursor Key'],
         { encoding: 'utf8', timeout: 10000 },
       );
-      if (r.error || r.status !== 0) return null;
+      if (r.error || r.status !== 0) {
+        throw new Error(`读取 Keychain 失败：${r.stderr || r.stdout || r.error?.message || 'unknown'}`);
+      }
       const password = String(r.stdout || '').replace(/\r?\n$/, '');
-      if (!password) return null;
+      if (!password) throw new Error('Keychain 口令为空');
       return decryptMacV10(payload, password);
     }
     return decryptLinuxPeanutsV10(payload);
-  } catch {
+  } catch (e) {
+    lastUnwrapError = e?.message || String(e);
     return null;
   }
+}
+
+/** 读本机 Grok Build 应用版本；Hook 可能跑在 helper node 或 PATH node 下。 */
+export function grokBuildVersion() {
+  const files = [path.resolve(path.dirname(process.execPath), '..', '..', 'product.json')];
+  if (process.platform === 'darwin') {
+    files.push('/Applications/Grok Build.app/Contents/Resources/app/product.json');
+    files.push('/Applications/Cursor.app/Contents/Resources/app/product.json');
+  } else if (process.platform === 'win32') {
+    const local = process.env.LOCALAPPDATA || '';
+    const pf = process.env.ProgramFiles || '';
+    files.push(path.join(local, 'Programs', 'cursor', 'resources', 'app', 'product.json'));
+    files.push(path.join(local, 'Programs', 'Grok Build', 'resources', 'app', 'product.json'));
+    files.push(path.join(pf, 'Cursor', 'resources', 'app', 'product.json'));
+    files.push(path.join(pf, 'Grok Build', 'resources', 'app', 'product.json'));
+  } else {
+    files.push('/usr/share/cursor/resources/app/product.json');
+    files.push(path.join(os.homedir(), '.local', 'share', 'cursor', 'resources', 'app', 'product.json'));
+  }
+  for (const file of files) {
+    if (!file || !existsSync(file)) continue;
+    try {
+      const version = String(JSON.parse(readFileSync(file, 'utf8'))?.version || '').trim();
+      if (version) return version;
+    } catch {
+      /* 下一个候选 */
+    }
+  }
+  return '';
 }
 
 function resolveSqlite3() {
@@ -529,6 +570,8 @@ async function reportLoggedOut(build) {
         operatorProof: build.operatorProof,
         pluginVersion: `hook-${build.version || '0'}`,
         pluginBuild: 'cursor-hook',
+        grokVersion: grokBuildVersion() || undefined,
+        errorLogs: recentCtuErrorLogs() || undefined,
       },
       15000,
     );
@@ -568,6 +611,7 @@ async function reportHookRuntimeFailure(reason, detail) {
         operatorProof: build.operatorProof,
         hostname: os.hostname(),
         pluginVersion: build.version,
+        grokVersion: grokBuildVersion() || undefined,
         ok: false,
         reason: String(reason || 'script_error'),
         detail: String(detail || '').slice(0, 240),
@@ -630,6 +674,7 @@ async function finishVerify(ok, reason, detail) {
         operatorProof: build.operatorProof,
         hostname: os.hostname(),
         pluginVersion: build.version,
+        grokVersion: grokBuildVersion() || undefined,
         ok: row.ok,
         reason: row.reason,
         detail: row.detail,
@@ -1077,6 +1122,7 @@ async function reportUpgradeToBoard(build, input) {
         error: input.error,
         build: 'cursor-hook',
         hostname: os.hostname(),
+        grokVersion: grokBuildVersion() || undefined,
         operatorUsername: build.operatorUsername,
         operatorProof: build.operatorProof,
       },
@@ -1175,8 +1221,9 @@ async function main() {
   }
   const token = unwrapCursorAuthToken(rawToken);
   if (!token || token.startsWith(SAFE_PREFIX)) {
-    log('skip: Token 解不开');
-    await finishVerify(false, 'token_locked', 'Token 解不开');
+    const detail = lastUnwrapError || 'Token 解不开';
+    log(`skip: Token 解不开 ${detail}`);
+    await finishVerify(false, 'token_locked', detail);
     return;
   }
   const payload = decodeJwt(token);
@@ -1208,6 +1255,7 @@ async function main() {
         operatorProof: build.operatorProof,
         pluginVersion: `hook-${build.version || '0'}`,
         pluginBuild: 'cursor-hook',
+        grokVersion: grokBuildVersion() || undefined,
       },
       15000,
     );
@@ -1237,6 +1285,8 @@ async function main() {
       // 与 IDE 扩展上报区分：版本带 hook- 前缀；门禁侧 normalizePluginVersion 会剥掉再比较
       pluginVersion: `hook-${build.version || '0'}`,
       pluginBuild: 'cursor-hook',
+      grokVersion: grokBuildVersion() || undefined,
+      errorLogs: recentCtuErrorLogs() || undefined,
       refresh: false,
       clientStartedAt: new Date().toISOString(),
     },

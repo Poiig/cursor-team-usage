@@ -9,7 +9,7 @@ import {
   writeHomeAuthBackup,
   type AuthBackupRecord,
 } from './authBackup';
-import { probeLocalSessionAuth, resolveLocalCursorSession } from './authReader';
+import { probeLocalSessionAuth, readLocalAuthSnapshot, resolveLocalCursorSession } from './authReader';
 import { scheduleCursorRestart, writeLocalCursorAuth } from './authWriter';
 import {
   fetchRemoteBuildMeta,
@@ -155,9 +155,9 @@ async function doReport(
   const config = readReporterConfig();
   ctuInfo('extension', `上报开始 force=${force} silent=${silent}`);
   try {
-    const session = await resolveLocalCursorSession();
-    if (!session) {
-      // 未登录说明人已经不在原账号上，要让出席位，否则看板会一直显示占座并把账号判满
+    const snap = await readLocalAuthSnapshot();
+    if (!snap?.auth.accessToken) {
+      // 库里没有 accessToken 才算退出；解不开或过期仍可能在用原账号，让出会把席位和票据一起收走
       ctuInfo('extension', '上报跳过：本机未登录');
       updateStatus('本机未登录，已跳过上报');
       try {
@@ -165,6 +165,17 @@ async function doReport(
       } catch (e) {
         ctuWarn('extension', `未登录让出席位失败 ${e instanceof Error ? e.message : e}`);
       }
+      return;
+    }
+    const session = await resolveLocalCursorSession();
+    if (!session) {
+      const why = snap.auth.accessToken.startsWith('cursor-safe-storage:')
+        ? 'Token 解不开'
+        : typeof snap.exp === 'number' && snap.exp * 1000 < Date.now()
+          ? 'Token 已过期'
+          : '会话读不全';
+      ctuInfo('extension', `上报跳过：${why}，席位保留`);
+      updateStatus(`${why}，已跳过上报`);
       return;
     }
     ctuInfo('extension', `上报读到本机会话 ${session.email || session.userId}`);

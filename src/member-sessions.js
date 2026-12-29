@@ -339,8 +339,6 @@ async function releaseStaleReservationRows(rows, nowMs) {
       status: 'idle',
       reservedUntil: null,
       ticketId: null,
-      occupiedHostname: null,
-      occupiedUsername: null,
       updatedAt: new Date().toISOString(),
     });
     Object.assign(row, saved);
@@ -443,6 +441,54 @@ export async function occupySeat(sessionId, who = {}) {
 }
 
 /**
+ * 上报把人写回席位时，只挂回本机原先那路票。空闲票上仍记着上次主机，不能另领一路。
+ * 上报很勤，这里不探活；本机已占/待补则留下。
+ * @param {string} memberId
+ * @param {{ hostname?: string | null, username?: string | null }} [who]
+ */
+export async function occupySeatForReportedHost(memberId, who = {}) {
+  const host = String(who.hostname || '').trim();
+  const user = String(who.username || '').trim() || null;
+  if (!memberId || !host) return null;
+  await releaseStaleReservations(memberId);
+  const rows = await listMemberSessions(memberId);
+  const hostKey = host.toLowerCase();
+  const userKey = String(user || '').toLowerCase();
+  const held = (r) =>
+    r.role === 'seat' &&
+    (r.status === 'occupied' || r.status === 'reserved' || r.status === 'dead' || r.status === 'idle');
+  const mine =
+    rows.find((r) => held(r) && String(r.occupiedHostname || '').toLowerCase() === hostKey) ||
+    rows.find(
+      (r) =>
+        held(r) &&
+        !String(r.occupiedHostname || '').trim() &&
+        Boolean(userKey) &&
+        String(r.occupiedUsername || '').toLowerCase() === userKey,
+    ) ||
+    null;
+  if (!mine) return null;
+  if (mine.status === 'occupied' && user && mine.occupiedUsername !== user) {
+    return saveMemberSession({
+      ...mine,
+      occupiedUsername: user,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  if (mine.status !== 'idle') return mine;
+  return saveMemberSession({
+    ...mine,
+    status: 'occupied',
+    lastError: null,
+    occupiedHostname: host,
+    occupiedUsername: user || mine.occupiedUsername,
+    reservedUntil: null,
+    ticketId: null,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+/**
  * @param {string} sessionId
  * @param {string | null} [ticketId] 传入时只释放仍挂着这张票的预留，避免旧票过期误放新切换
  */
@@ -456,8 +502,6 @@ export async function releaseSeatReservation(sessionId, ticketId = null) {
     status: 'idle',
     reservedUntil: null,
     ticketId: null,
-    occupiedHostname: null,
-    occupiedUsername: null,
     updatedAt: new Date().toISOString(),
   });
 }
@@ -507,7 +551,7 @@ export async function recycleSeatForMemberHost(memberId, hostname) {
 }
 
 /**
- * 主机已离开原账号：失效票标待补并留下占用，方便巡检写清是谁的票；仍可用的票临期先续签，再清空占用回空闲。
+ * 主机已离开原账号：失效票标待补并留下占用；仍可用的票回空闲，但留下上次主机，方便本人上报时挂回原票。
  * @param {MemberSession} seat
  */
 async function recycleSeat(seat) {
@@ -526,7 +570,7 @@ async function recycleSeat(seat) {
   try {
     verified = await verifySessionTicket(cookieValue, { refreshToken });
   } catch (e) {
-    // 网络失败不能断定票死了，但人已离开，占用必须放掉；领取前还会再探活一次
+    // 网络失败不能断定票死了；人已离开所以放回空闲，上次主机留下给本人回席
     return saveMemberSession({
       ...seat,
       cookieValue,
@@ -534,8 +578,6 @@ async function recycleSeat(seat) {
       tokenExpiresAt: tokenExpiresAtIso(cookieValue),
       status: 'idle',
       lastError: e?.message || String(e),
-      occupiedHostname: null,
-      occupiedUsername: null,
       reservedUntil: null,
       ticketId: null,
       updatedAt: new Date().toISOString(),
@@ -561,8 +603,6 @@ async function recycleSeat(seat) {
     tokenExpiresAt: verified.expiresAt,
     status: 'idle',
     lastError: null,
-    occupiedHostname: null,
-    occupiedUsername: null,
     reservedUntil: null,
     ticketId: null,
     updatedAt: new Date().toISOString(),

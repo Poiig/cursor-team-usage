@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { recentCtuErrorLogs } from '../ctu-file-log.mjs';
 import type { AuthBackupRecord } from './authBackup';
 import type { LocalSession } from './authReader';
 import type { LocalAuthPayload } from './authWriter';
@@ -16,6 +17,24 @@ export type ReporterConfig = {
 };
 
 const EXTENSION_ID = 'poiig.cursor-team-usage-reporter';
+
+/** 本机 Grok Build 应用版本，来自安装目录 product.json 的 version。 */
+export function grokBuildVersion(): string {
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(vscode.env.appRoot, 'product.json'), 'utf8')) as {
+      version?: unknown;
+    };
+    return String(parsed?.version || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+/** 上报附带近两天本机错误日志，方便看板事后排查。 */
+function reportErrorLogs(): string | undefined {
+  const text = recentCtuErrorLogs();
+  return text || undefined;
+}
 
 /**
  * 安装包内 build-info 为准：密钥/地址/使用人签名；settings 里旧默认值（如误装未注入包）不能盖过它。
@@ -95,6 +114,7 @@ export async function sendHeartbeat(
       operatorProof: config.operatorProof,
       pluginVersion: String(own?.packageJSON?.version || ''),
       pluginBuild: String(own?.packageJSON?.ctuBuild || ''),
+      grokVersion: grokBuildVersion() || undefined,
     }),
   });
   const data = (await res.json().catch(() => ({}))) as {
@@ -181,6 +201,8 @@ export async function reportLoggedOut(config: ReporterConfig): Promise<void> {
       operatorUsername: config.operatorUsername,
       operatorProof: config.operatorProof,
       pluginVersion: String(vscode.extensions.getExtension(EXTENSION_ID)?.packageJSON?.version || ''),
+      grokVersion: grokBuildVersion() || undefined,
+      errorLogs: reportErrorLogs(),
     }),
   });
   if (!res.ok) {
@@ -221,6 +243,8 @@ export async function reportSession(
         operatorProof: config.operatorProof,
         pluginVersion: String(own?.packageJSON?.version || ''),
         pluginBuild: String(own?.packageJSON?.ctuBuild || ''),
+        grokVersion: grokBuildVersion() || undefined,
+        errorLogs: reportErrorLogs(),
         refresh: config.refreshAfterReport,
         clientStartedAt: opts?.clientStartedAt || undefined,
       }),
@@ -378,6 +402,7 @@ export async function reportPluginUpgrade(
       error: input.error,
       build: input.build,
       hostname: os.hostname(),
+      grokVersion: grokBuildVersion() || undefined,
       operatorUsername: config.operatorUsername,
       operatorProof: config.operatorProof,
     }),

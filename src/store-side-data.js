@@ -60,7 +60,8 @@ function createSqliteApi(ctx) {
         reported_at TEXT,
         heartbeat_at TEXT,
         hostname TEXT,
-        hook_verify TEXT
+        hook_verify TEXT,
+        grok_version TEXT
       )
     `);
     // 旧库补心跳列：在线状态靠插件周期 ping，与完整上报分开
@@ -72,6 +73,9 @@ function createSqliteApi(ctx) {
     }
     if (!pluginCols.has('hook_verify')) {
       run('ALTER TABLE plugin_clients ADD COLUMN hook_verify TEXT');
+    }
+    if (!pluginCols.has('grok_version')) {
+      run('ALTER TABLE plugin_clients ADD COLUMN grok_version TEXT');
     }
     run(`
       CREATE TABLE IF NOT EXISTS login_events (
@@ -187,8 +191,8 @@ function createSqliteApi(ctx) {
   async function upsertPluginClientRow(username, row) {
     run(
       `INSERT INTO plugin_clients
-        (username, version, build, installed_at, report_version, report_build, reported_at, heartbeat_at, hostname, hook_verify)
-       VALUES (?,?,?,?,?,?,?,?,?,?)
+        (username, version, build, installed_at, report_version, report_build, reported_at, heartbeat_at, hostname, hook_verify, grok_version)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(username) DO UPDATE SET
          version=excluded.version,
          build=excluded.build,
@@ -198,7 +202,8 @@ function createSqliteApi(ctx) {
          reported_at=excluded.reported_at,
          heartbeat_at=excluded.heartbeat_at,
          hostname=excluded.hostname,
-         hook_verify=excluded.hook_verify`,
+         hook_verify=excluded.hook_verify,
+         grok_version=excluded.grok_version`,
       [
         username,
         row.version ?? null,
@@ -210,6 +215,7 @@ function createSqliteApi(ctx) {
         row.heartbeatAt ?? null,
         row.hostname ?? null,
         row.hookVerify ? JSON.stringify(row.hookVerify) : null,
+        row.grokVersion ?? null,
       ],
     );
   }
@@ -555,11 +561,13 @@ function createPgApi(ctx) {
         reported_at TIMESTAMPTZ,
         heartbeat_at TIMESTAMPTZ,
         hostname TEXT,
-        hook_verify TEXT
+        hook_verify TEXT,
+        grok_version TEXT
       )
     `);
     await query(`ALTER TABLE plugin_clients ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ`);
     await query(`ALTER TABLE plugin_clients ADD COLUMN IF NOT EXISTS hook_verify TEXT`);
+    await query(`ALTER TABLE plugin_clients ADD COLUMN IF NOT EXISTS grok_version TEXT`);
     await query(`
       CREATE TABLE IF NOT EXISTS login_events (
         id UUID PRIMARY KEY,
@@ -681,8 +689,8 @@ function createPgApi(ctx) {
   async function upsertPluginClientRow(username, row) {
     await query(
       `INSERT INTO plugin_clients
-        (username, version, build, installed_at, report_version, report_build, reported_at, heartbeat_at, hostname, hook_verify)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        (username, version, build, installed_at, report_version, report_build, reported_at, heartbeat_at, hostname, hook_verify, grok_version)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
        ON CONFLICT(username) DO UPDATE SET
          version=EXCLUDED.version,
          build=EXCLUDED.build,
@@ -692,7 +700,8 @@ function createPgApi(ctx) {
          reported_at=EXCLUDED.reported_at,
          heartbeat_at=EXCLUDED.heartbeat_at,
          hostname=EXCLUDED.hostname,
-         hook_verify=EXCLUDED.hook_verify`,
+         hook_verify=EXCLUDED.hook_verify,
+         grok_version=EXCLUDED.grok_version`,
       [
         username,
         row.version ?? null,
@@ -704,6 +713,7 @@ function createPgApi(ctx) {
         row.heartbeatAt ?? null,
         row.hostname ?? null,
         row.hookVerify ? JSON.stringify(row.hookVerify) : null,
+        row.grokVersion ?? null,
       ],
     );
   }
@@ -1471,6 +1481,7 @@ function pluginRowFromDb(row) {
     heartbeatAt: toIso(row.heartbeat_at),
     hostname: row.hostname ?? null,
     hookVerify: parseHookVerify(row.hook_verify),
+    grokVersion: row.grok_version ?? null,
   };
 }
 

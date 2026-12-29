@@ -152,6 +152,7 @@ async function load() {
         ? [plugin.version, plugin.build].filter(Boolean).join(' · ')
         : '—',
     ],
+    ['Grok Build 版本', plugin?.grokVersion || '—'],
     ['上报主机', plugin?.hostname || '—'],
   ];
   els.facts.innerHTML = facts
@@ -204,13 +205,18 @@ async function load() {
             <td>${memberHtml}</td>
             <td>${escapeHtml(host)}</td>
             <td>${escapeHtml(pluginText)}</td>
+            <td>${escapeHtml(log.grokVersion || '—')}</td>
             <td>${statusBadge(log.ok)}${
               log.error ? ` <span class="muted">${escapeHtml(log.error)}</span>` : ''
+            }${
+              log.errorLogs
+                ? `<details class="muted"><summary>错误日志</summary><pre>${escapeHtml(log.errorLogs)}</pre></details>`
+                : ''
             }</td>
           </tr>`;
         })
         .join('')
-    : emptyRow(5, '暂无上报记录');
+    : emptyRow(6, '暂无上报记录');
 
   if (me?.guideCompleted) {
     void maybeStartFeatureTour({

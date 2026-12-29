@@ -83,6 +83,7 @@ export function pluginClientView(row) {
     reportedAt,
     heartbeatAt,
     hostname: row.hostname || null,
+    grokVersion: row.grokVersion || null,
     state: reportedAt ? 'reported' : 'installed',
     online: isPluginOnline(heartbeatAt),
     hookVerify: row.hookVerify?.reason ? row.hookVerify : null,
@@ -114,7 +115,7 @@ export async function recordPluginInstall(username, info) {
 /**
  * 签名通过的上报（含首次注册账号）更新正在使用的版本，并顺带刷新心跳。
  * @param {string} username
- * @param {{ version?: string, build?: string, hostname?: string }} info
+ * @param {{ version?: string, build?: string, hostname?: string, grokVersion?: string }} info
  */
 export async function recordPluginReport(username, info) {
   const name = String(username || '').trim();
@@ -129,6 +130,7 @@ export async function recordPluginReport(username, info) {
     ...prev,
     reportVersion: version,
     reportBuild: cleanToken(info?.build, 64) || prev.reportBuild || null,
+    grokVersion: cleanToken(info?.grokVersion, 40) || prev.grokVersion || null,
     reportedAt: now,
     heartbeatAt: now,
     hostname: lockedHostname(prev.hostname, info?.hostname),
@@ -140,7 +142,7 @@ export async function recordPluginReport(username, info) {
 /**
  * IDE 开着时的轻量心跳：不读会话、不入上报日志，只刷新在线时间。
  * @param {string} username
- * @param {{ version?: string, build?: string, hostname?: string }} info
+ * @param {{ version?: string, build?: string, hostname?: string, grokVersion?: string }} info
  */
 export async function recordPluginHeartbeat(username, info) {
   const name = String(username || '').trim();
@@ -153,6 +155,7 @@ export async function recordPluginHeartbeat(username, info) {
   const next = {
     ...prev,
     version: prev.version || version,
+    grokVersion: cleanToken(info?.grokVersion, 40) || prev.grokVersion || null,
     heartbeatAt: new Date().toISOString(),
     hostname: lockedHostname(prev.hostname, info?.hostname),
   };

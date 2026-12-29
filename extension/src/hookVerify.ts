@@ -10,7 +10,7 @@ import path from 'node:path';
 import * as vscode from 'vscode';
 import { inspectPresenceUserHooks, presenceHookDir } from '../presence-user-hooks.mjs';
 import { ctuInfo, ctuWarn } from './ctuLog';
-import type { ReporterConfig } from './reporter';
+import { grokBuildVersion, type ReporterConfig } from './reporter';
 
 const DATA_DIR = path.join(os.homedir(), '.cursor', 'ctu-presence');
 const STATE_PATH = path.join(DATA_DIR, 'report.state.json');
@@ -125,6 +125,7 @@ async function postVerify(config: ReporterConfig, result: VerifyResult): Promise
       operatorProof: config.operatorProof,
       hostname: os.hostname(),
       pluginVersion: String(own?.packageJSON?.version || ''),
+      grokVersion: grokBuildVersion() || undefined,
       ok: result.ok,
       reason: result.reason,
       detail: result.detail,

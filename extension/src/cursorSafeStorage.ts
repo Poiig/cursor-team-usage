@@ -25,6 +25,8 @@ const MAC_IV = Buffer.alloc(16, 0x20);
 
 /** 进程内缓存 OSCrypt 主密钥，避免每次读 Token 都走 DPAPI / Keychain。 */
 let cachedOsCryptKey: Buffer | null | undefined;
+/** 最近一次解开失败的原因，给 Hook 检查详情用，不含密钥本身。 */
+let lastUnwrapError: string | null = null;
 
 function candidateLocalStatePaths(): string[] {
   const home = os.homedir();
@@ -146,11 +148,13 @@ function resolveOsCryptKey(): Buffer | null {
       cachedOsCryptKey = loadWindowsOsCryptKey();
       return cachedOsCryptKey;
     }
-  } catch {
+  } catch (e) {
     cachedOsCryptKey = null;
+    lastUnwrapError = e instanceof Error ? e.message : String(e);
     return null;
   }
   cachedOsCryptKey = null;
+  lastUnwrapError = '当前平台读不到系统密钥';
   return null;
 }
 
@@ -159,6 +163,7 @@ function resolveOsCryptKey(): Buffer | null {
  * 已是明文则原样返回；密文解不开时返回 null。
  */
 export function unwrapCursorAuthToken(raw: string | null | undefined): string | null {
+  lastUnwrapError = null;
   if (!raw) return null;
   if (!raw.startsWith(CURSOR_SAFE_STORAGE_PREFIX)) return raw;
 
@@ -166,7 +171,10 @@ export function unwrapCursorAuthToken(raw: string | null | undefined): string | 
   try {
     if (process.platform === 'win32') {
       const key = resolveOsCryptKey();
-      if (!key) return null;
+      if (!key) {
+        lastUnwrapError = lastUnwrapError || '无法读取系统密钥';
+        return null;
+      }
       return decryptWindowsV10(payload, key);
     }
     if (process.platform === 'darwin') {
@@ -174,12 +182,19 @@ export function unwrapCursorAuthToken(raw: string | null | undefined): string | 
       return decryptMacV10(payload, password);
     }
     return decryptLinuxPeanutsV10(payload);
-  } catch {
+  } catch (e) {
+    lastUnwrapError = e instanceof Error ? e.message : String(e);
     return null;
   }
+}
+
+/** Hook 检查失败时带上具体解密原因。 */
+export function cursorAuthUnwrapError(): string | null {
+  return lastUnwrapError;
 }
 
 /** 测试或密钥轮换后清缓存。 */
 export function resetCursorSafeStorageCacheForTests(): void {
   cachedOsCryptKey = undefined;
+  lastUnwrapError = null;
 }
