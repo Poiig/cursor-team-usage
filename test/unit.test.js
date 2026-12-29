@@ -5044,9 +5044,13 @@ test('Hook 启动脚本优先 helper Node，PATH Node 要能读库', async () =>
   assert.match(cmd, /Get-Process -Name Cursor/);
   assert.match(cmd, /require\('node:sqlite'\)/);
   assert.match(cmd, /resources\\app\\resources\\helpers\\node\.exe/);
+  assert.match(cmd, /hook-node\.txt/);
   assert.match(sh, /helpers\/node/);
   assert.match(sh, /has_sqlite/);
   assert.match(sh, /helpers\/node[\s\S]*command -v node/);
+  assert.match(sh, /hook-node/);
+  assert.match(mjs, /scheduleStopBackground/);
+  assert.match(mjs, /CTU_TURN_USAGE_FLUSH/);
   assert.match(mjs, /skip: 读不到 accessToken/);
   assert.match(mjs, /skip: Token 解不开/);
   assert.match(mjs, /reexecIfNoSqlite/);
@@ -7330,5 +7334,180 @@ test('个人用量：stop 事件拆出缓存 token、去重并按模型汇总', 
     assert.deepEqual(await store.listTurnUsageRange(now - 1, now), []);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('stop Hook 本机落盘后由一个后台进程补发触发日志和用量', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readdirSync, copyFileSync } =
+    await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const http = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+
+  const home = mkdtempSync(path.join(tmpdir(), 'ctu-stop-hook-'));
+  const hooks = path.join(home, '.cursor', 'ctu-presence', 'hooks');
+  const ext = path.join(home, '.cursor', 'extensions', 'poiig.cursor-team-usage-reporter-0.2.67');
+  mkdirSync(hooks, { recursive: true });
+  mkdirSync(ext, { recursive: true });
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'extension');
+  copyFileSync(path.join(root, 'cursor-plugin', 'hooks', 'ctu-hook-report.mjs'), path.join(hooks, 'ctu-hook-report.mjs'));
+  for (const name of ['presence-skip.mjs', 'ctu-file-log.mjs', 'presence-user-hooks.mjs', 'presence-hooks-config.mjs']) {
+    copyFileSync(path.join(root, name), path.join(home, '.cursor', 'ctu-presence', name));
+  }
+
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seen.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  writeFileSync(
+    path.join(ext, 'build-info.json'),
+    JSON.stringify({
+      version: '0.2.67',
+      apiBaseUrl: `http://127.0.0.1:${port}`,
+      accessKey: 'k',
+      operatorUsername: 'alice',
+      operatorProof: 'p',
+    }),
+  );
+
+  try {
+    const child = spawn(process.execPath, [path.join(hooks, 'ctu-hook-report.mjs')], {
+      env: { ...process.env, HOME: home, USERPROFILE: home, CTU_HOOK_SKIP_UPDATE: '1' },
+      stdio: ['pipe', 'ignore', 'pipe'],
+    });
+    child.stdin.end(
+      JSON.stringify({
+        hook_event_name: 'stop',
+        generation_id: 'g-stop-1',
+        model: 'default',
+        input_tokens: 12,
+        output_tokens: 3,
+        user_email: 'alice@x.com',
+      }),
+    );
+    const code = await new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', resolve);
+    });
+    assert.equal(code, 0);
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && seen.length < 2) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(seen.some((row) => row.url === '/api/agent/hook-fire' && row.body.event === 'stop'), true);
+    const usage = seen.find((row) => row.url === '/api/agent/turn-usage');
+    assert.equal(usage?.body.turns?.[0]?.turnId, 'g-stop-1');
+    assert.equal(usage?.body.turns?.[0]?.email, 'alice@x.com');
+    const pendingDir = path.join(home, '.cursor', 'ctu-presence', 'turn-usage');
+    const left = existsSync(pendingDir) ? readdirSync(pendingDir).filter((n) => n.endsWith('.json')) : [];
+    assert.deepEqual(left, []);
+  } finally {
+    server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('sessionStart 后台按登录票上报，缓存邮箱补上缺失的 hook 邮箱', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync, copyFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const http = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const { DatabaseSync } = await import('node:sqlite');
+
+  const home = mkdtempSync(path.join(tmpdir(), 'ctu-session-hook-'));
+  const hooks = path.join(home, '.cursor', 'ctu-presence', 'hooks');
+  const ext = path.join(home, '.cursor', 'extensions', 'poiig.cursor-team-usage-reporter-0.2.67');
+  const dbDir =
+    process.platform === 'darwin'
+      ? path.join(home, 'Library', 'Application Support', 'Cursor', 'User', 'globalStorage')
+      : process.platform === 'win32'
+        ? path.join(home, 'AppData', 'Roaming', 'Cursor', 'User', 'globalStorage')
+        : path.join(home, '.config', 'Cursor', 'User', 'globalStorage');
+  mkdirSync(hooks, { recursive: true });
+  mkdirSync(ext, { recursive: true });
+  mkdirSync(dbDir, { recursive: true });
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'extension');
+  copyFileSync(path.join(root, 'cursor-plugin', 'hooks', 'ctu-hook-report.mjs'), path.join(hooks, 'ctu-hook-report.mjs'));
+  for (const name of ['presence-skip.mjs', 'ctu-file-log.mjs', 'presence-user-hooks.mjs', 'presence-hooks-config.mjs']) {
+    copyFileSync(path.join(root, name), path.join(home, '.cursor', 'ctu-presence', name));
+  }
+  const db = new DatabaseSync(path.join(dbDir, 'state.vscdb'));
+  db.exec('CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)');
+  const payload = Buffer.from(JSON.stringify({ sub: 'auth0|user_session', exp: Math.floor(Date.now() / 1000) + 3600 })).toString(
+    'base64url',
+  );
+  db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
+    'cursorAuth/accessToken',
+    `eyJhbGciOiJub25lIn0.${payload}.x`,
+  );
+  db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run('cursorAuth/cachedEmail', 'session@x.com');
+  db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run('cursorAuth/stripeMembershipAuthId', 'auth0|user_session');
+  db.close();
+
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seen.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true,"member":{"id":"m-session"}}');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  writeFileSync(
+    path.join(ext, 'build-info.json'),
+    JSON.stringify({
+      version: '0.2.67',
+      apiBaseUrl: `http://127.0.0.1:${port}`,
+      accessKey: 'k',
+      operatorUsername: 'alice',
+      operatorProof: 'p',
+    }),
+  );
+
+  try {
+    const child = spawn(process.execPath, [path.join(hooks, 'ctu-hook-report.mjs')], {
+      env: {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        APPDATA: path.join(home, 'AppData', 'Roaming'),
+        CTU_HOOK_SKIP_UPDATE: '1',
+      },
+      stdio: ['pipe', 'ignore', 'pipe'],
+    });
+    child.stdin.end(JSON.stringify({ hook_event_name: 'sessionStart', session_id: 's1' }));
+    const code = await new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', resolve);
+    });
+    assert.equal(code, 0);
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && seen.filter((row) => row.url === '/api/agent/report' || row.url === '/api/agent/hook-fire').length < 2) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const report = seen.find((row) => row.url === '/api/agent/report');
+    const fire = seen.find((row) => row.url === '/api/agent/hook-fire');
+    assert.equal(report?.body.userId, 'user_session');
+    assert.equal(report?.body.email, 'session@x.com');
+    assert.equal(fire?.body.event, 'sessionStart');
+    assert.equal(fire?.body.email, 'session@x.com');
+  } finally {
+    server.close();
+    rmSync(home, { recursive: true, force: true });
   }
 });

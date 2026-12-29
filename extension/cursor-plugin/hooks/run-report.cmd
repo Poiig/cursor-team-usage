@@ -1,12 +1,18 @@
 @echo off
 REM 优先 Cursor helper Node（自带 node:sqlite）；没有 helper 才用能读库的本机 Node。找不到则 exit 0。
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 set "DIR=%~dp0"
 set "SCRIPT=%DIR%ctu-hook-report.mjs"
 set "NODE="
 set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+set "NODE_CACHE=%USERPROFILE%\.cursor\ctu-presence\hook-node.txt"
 
 if defined CTU_HOOK_NODE if exist "%CTU_HOOK_NODE%" set "NODE=%CTU_HOOK_NODE%"
+
+if not defined NODE if exist "%NODE_CACHE%" (
+  set /p NODE=<"%NODE_CACHE%"
+  if defined NODE if not exist "!NODE!" set "NODE="
+)
 
 if not defined NODE if exist "%LOCALAPPDATA%\Programs\cursor\resources\app\resources\helpers\node.exe" set "NODE=%LOCALAPPDATA%\Programs\cursor\resources\app\resources\helpers\node.exe"
 if not defined NODE if exist "%LOCALAPPDATA%\Programs\Cursor\resources\app\resources\helpers\node.exe" set "NODE=%LOCALAPPDATA%\Programs\Cursor\resources\app\resources\helpers\node.exe"
@@ -52,5 +58,8 @@ if not defined NODE (
 :got_node
 if not defined NODE exit /b 0
 
-"%NODE%" "%SCRIPT%"
+if not exist "%USERPROFILE%\.cursor\ctu-presence" mkdir "%USERPROFILE%\.cursor\ctu-presence"
+>"%NODE_CACHE%" echo(!NODE!
+
+"!NODE!" "%SCRIPT%"
 exit /b 0

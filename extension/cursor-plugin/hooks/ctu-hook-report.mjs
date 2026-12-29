@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Cursor Hook：读本机登录态 → POST 看板 /api/agent/report。
- * 打开即报（sessionStart / workspaceOpen）；不节流，每次触发都 POST。
- * 每轮对话结束（stop）暂存模型与 Token 用量，后台补发到 /api/agent/turn-usage。
+ * 打开即报（sessionStart / workspaceOpen）；不节流，每次触发都交给后台立刻 POST。
+ * 每轮对话结束（stop）只在本机落盘，触发日志和用量由同一个后台进程补发。
  * 上报成功后可后台检查看板插件版本，经 cursor CLI 安装（Win/mac/Linux），
  * 装完把新扩展里的 hook 脚本覆盖到 ~/.cursor/ctu-presence，下次打开用新脚本。
  * 与扩展共用 ~/.cursor/ctu-presence/report.state.json，供 IDE 备份上报让路。
@@ -67,7 +67,14 @@ const DATA_DIR = CTU_DATA_DIR;
 const STATE = path.join(DATA_DIR, 'report.state.json');
 const VERIFY_RESULT = path.join(DATA_DIR, 'hook-verify.json');
 const TURN_USAGE_DIR = path.join(DATA_DIR, 'turn-usage');
+const TURN_USAGE_FLUSH_LOCK = path.join(DATA_DIR, 'turn-usage.flush.lock');
+const BUILD_INFO_CACHE = path.join(DATA_DIR, 'build-info.path');
 const TURN_USAGE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const FLUSH_LOCK_STALE_MS = 2 * 60 * 1000;
+/** 后台等上一轮补发结束的上限，避免新一轮用量空等下一次 Hook。 */
+const FLUSH_LOCK_WAIT_MS = 20_000;
+/** 对话结束不能为了读库卡住；锁冲突就只用事件里的邮箱。 */
+const TURN_ACCOUNT_BUSY_MS = 400;
 /** 须不超过服务端单批上限。 */
 const TURN_USAGE_BATCH = 100;
 /** IDE 每日首次上报时拉起本脚本做自检，不写席位。 */
@@ -145,7 +152,28 @@ function readStdin() {
   });
 }
 
+/** @param {string} p */
+function readBuildInfoFile(p) {
+  if (!p || !existsSync(p)) return null;
+  try {
+    const j = JSON.parse(readFileSync(p, 'utf8'));
+    if (j.apiBaseUrl && j.accessKey && j.operatorUsername && j.operatorProof) {
+      return { ...j, path: p };
+    }
+  } catch {
+    /* 坏文件当没找到 */
+  }
+  return null;
+}
+
 function findBuildInfo() {
+  try {
+    const cached = readBuildInfoFile(readFileSync(BUILD_INFO_CACHE, 'utf8').trim());
+    if (cached) return cached;
+  } catch {
+    /* 无缓存再扫 */
+  }
+
   const candidates = [];
   const pluginRoot = process.env.CURSOR_PLUGIN_ROOT || '';
   if (pluginRoot) {
@@ -156,42 +184,38 @@ function findBuildInfo() {
   candidates.push(path.join(HOOK_DIR, '..', '..', 'build-info.json'));
   candidates.push(path.join(HOOK_DIR, '..', 'build-info.json'));
 
+  let found = null;
   for (const p of candidates) {
-    if (!existsSync(p)) continue;
-    try {
-      const j = JSON.parse(readFileSync(p, 'utf8'));
-      if (j.apiBaseUrl && j.accessKey && j.operatorUsername && j.operatorProof) {
-        return { ...j, path: p };
-      }
-    } catch {
-      /* next */
-    }
+    found = readBuildInfoFile(p);
+    if (found) break;
   }
 
-  const roots = [
-    path.join(os.homedir(), '.cursor', 'extensions'),
-    path.join(os.homedir(), '.vscode', 'extensions'),
-  ];
-  for (const root of roots) {
-    if (!existsSync(root)) continue;
-    const dirs = readdirSync(root)
-      .filter((d) => d.startsWith('poiig.cursor-team-usage-reporter-'))
-      .sort()
-      .reverse();
-    for (const d of dirs) {
-      const p = path.join(root, d, 'build-info.json');
-      if (!existsSync(p)) continue;
-      try {
-        const j = JSON.parse(readFileSync(p, 'utf8'));
-        if (j.apiBaseUrl && j.accessKey && j.operatorUsername && j.operatorProof) {
-          return { ...j, path: p };
-        }
-      } catch {
-        /* next */
+  if (!found) {
+    const roots = [
+      path.join(os.homedir(), '.cursor', 'extensions'),
+      path.join(os.homedir(), '.vscode', 'extensions'),
+    ];
+    outer: for (const root of roots) {
+      if (!existsSync(root)) continue;
+      const dirs = readdirSync(root)
+        .filter((d) => d.startsWith('poiig.cursor-team-usage-reporter-'))
+        .sort()
+        .reverse();
+      for (const d of dirs) {
+        found = readBuildInfoFile(path.join(root, d, 'build-info.json'));
+        if (found) break outer;
       }
     }
   }
-  return null;
+  if (found) {
+    try {
+      ensureDataDir();
+      writeFileSync(BUILD_INFO_CACHE, `${found.path}\n`);
+    } catch {
+      /* 缓存失败下次再扫 */
+    }
+  }
+  return found;
 }
 
 function vscdbPath() {
@@ -431,8 +455,8 @@ function readAuthValueViaSqlite3(dbPath, key) {
   return line || null;
 }
 
-async function withBusyRetry(fn) {
-  const deadline = Date.now() + BUSY_RETRY_TOTAL_MS;
+async function withBusyRetry(fn, totalMs = BUSY_RETRY_TOTAL_MS) {
+  const deadline = Date.now() + totalMs;
   for (;;) {
     try {
       return await fn();
@@ -444,26 +468,36 @@ async function withBusyRetry(fn) {
   }
 }
 
+/** @type {Promise<{ DatabaseSync: new (path: string, opts?: object) => any } | null> | null} */
+let nodeSqliteLoad = null;
+
 /** @returns {Promise<{ DatabaseSync: new (path: string, opts?: object) => any } | null>} */
-async function loadNodeSqlite() {
-  try {
-    return await import('node:sqlite');
-  } catch {
-    return null;
+function loadNodeSqlite() {
+  if (!nodeSqliteLoad) {
+    nodeSqliteLoad = import('node:sqlite').catch(() => null);
   }
+  return nodeSqliteLoad;
 }
 
-function readAuthValueViaNodeSqlite(sqlite, dbPath, key) {
+/** @param {any} sqlite @param {string} dbPath @param {string[]} keys */
+function readAuthValuesViaNodeSqlite(sqlite, dbPath, keys) {
   const db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 200 });
   try {
-    const row = db.prepare('SELECT value FROM ItemTable WHERE key = ?').get(key);
-    return row?.value != null ? String(row.value) : null;
+    const stmt = db.prepare('SELECT value FROM ItemTable WHERE key = ?');
+    /** @type {Record<string, string | null>} */
+    const out = {};
+    for (const key of keys) {
+      const row = stmt.get(key);
+      out[key] = row?.value != null ? String(row.value) : null;
+    }
+    return out;
   } finally {
     db.close();
   }
 }
 
-async function readAuthValueViaSqlJs(dbPath, key) {
+/** sql.js 要把整个 vscdb 读进内存，同一轮只加载一次。 @param {string} dbPath @param {string[]} keys */
+async function readAuthValuesViaSqlJs(dbPath, keys) {
   const wasmPath = path.join(HOOK_DIR, '..', '..', 'dist', 'sql-wasm-inline.js');
   if (!existsSync(wasmPath)) return null;
   try {
@@ -473,15 +507,21 @@ async function readAuthValueViaSqlJs(dbPath, key) {
     const SQL = await initSqlJs();
     const db = new SQL.Database(new Uint8Array(readFileSync(dbPath)));
     try {
+      /** @type {Record<string, string | null>} */
+      const out = {};
       const stmt = db.prepare('SELECT value FROM ItemTable WHERE key = $k');
-      stmt.bind({ $k: key });
-      let value = null;
-      if (stmt.step()) {
-        const row = stmt.getAsObject();
-        if (row?.value != null) value = String(row.value);
+      for (const key of keys) {
+        stmt.bind({ $k: key });
+        let value = null;
+        if (stmt.step()) {
+          const row = stmt.getAsObject();
+          if (row?.value != null) value = String(row.value);
+        }
+        stmt.reset();
+        out[key] = value;
       }
       stmt.free();
-      return value;
+      return out;
     } finally {
       db.close();
     }
@@ -490,27 +530,41 @@ async function readAuthValueViaSqlJs(dbPath, key) {
   }
 }
 
-/** 优先 node:sqlite（Cursor helpers Node 自带），再 sql.js / sqlite3 CLI。 */
-async function readAuthValue(dbPath, key) {
+/**
+ * 优先 node:sqlite（Cursor helpers Node 自带），再 sql.js / sqlite3 CLI。
+ * @param {string} dbPath
+ * @param {string[]} keys
+ * @param {number} [busyMs]
+ */
+async function readAuthValues(dbPath, keys, busyMs = BUSY_RETRY_TOTAL_MS) {
+  /** @type {Record<string, string | null>} */
+  const empty = Object.fromEntries(keys.map((key) => [key, null]));
   const sqlite = await loadNodeSqlite();
   if (sqlite) {
     try {
-      return await withBusyRetry(() => readAuthValueViaNodeSqlite(sqlite, dbPath, key));
+      return await withBusyRetry(() => readAuthValuesViaNodeSqlite(sqlite, dbPath, keys), busyMs);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (!/locked|busy/i.test(msg)) {
         /* 非锁错误再试旁路 */
       } else {
         log(`warn: sqlite busy ${msg}`);
-        return null;
+        return empty;
       }
     }
   }
 
-  const viaSqlJs = await readAuthValueViaSqlJs(dbPath, key);
-  if (viaSqlJs != null) return viaSqlJs;
+  const viaSqlJs = await readAuthValuesViaSqlJs(dbPath, keys);
+  if (viaSqlJs) return viaSqlJs;
 
-  return readAuthValueViaSqlite3(dbPath, key);
+  const out = { ...empty };
+  for (const key of keys) out[key] = readAuthValueViaSqlite3(dbPath, key);
+  return out;
+}
+
+async function readAuthValue(dbPath, key) {
+  const values = await readAuthValues(dbPath, [key]);
+  return values[key];
 }
 
 function decodeJwt(token) {
@@ -534,6 +588,51 @@ function readState() {
     return JSON.parse(readFileSync(STATE, 'utf8'));
   } catch {
     return {};
+  }
+}
+
+/** @param {string} rawToken */
+function tokenFingerprint(rawToken) {
+  return crypto.createHash('sha256').update(String(rawToken)).digest('hex');
+}
+
+/**
+ * 同一枚登录票不必每次打开都解密。票变了或过期就重新解。
+ * @param {string} rawToken
+ */
+function cachedAuthIdentity(rawToken) {
+  const cached = readState().authIdentity;
+  if (!cached || cached.tokenHash !== tokenFingerprint(rawToken) || !cached.userId) return null;
+  if (typeof cached.exp === 'number' && cached.exp * 1000 < Date.now()) return null;
+  return cached;
+}
+
+/**
+ * @param {string} rawToken
+ * @param {string} userId
+ * @param {number} [exp]
+ */
+function rememberAuthIdentity(rawToken, userId, exp) {
+  writeState({
+    authIdentity: {
+      tokenHash: tokenFingerprint(rawToken),
+      userId,
+      exp: typeof exp === 'number' ? exp : 0,
+    },
+  });
+}
+
+/** 打开会话的上报丢到后台，Cursor 这边只负责把事件交出去。 */
+function schedulePresenceReport(hook) {
+  try {
+    ensureDataDir();
+    const file = path.join(DATA_DIR, `presence-${process.pid}-${Date.now()}.json`);
+    writeFileSync(file, JSON.stringify(hook || {}), 'utf8');
+    spawnHookChild({ CTU_PRESENCE_FILE: file });
+    return true;
+  } catch (e) {
+    log(`presence: 后台交接失败 ${e?.message || e}`);
+    return false;
   }
 }
 
@@ -1210,8 +1309,13 @@ export function turnUsageFromHook(hook, nowMs = Date.now()) {
 async function attachTurnAccount(turn) {
   const dbPath = vscdbPath();
   if (!currentNodeHasSqlite() || !existsSync(dbPath)) return turn;
-  const sub = await readAuthValue(dbPath, 'cursorAuth/stripeMembershipAuthId');
-  const cachedEmail = (await readAuthValue(dbPath, 'cursorAuth/cachedEmail')) || '';
+  const auth = await readAuthValues(
+    dbPath,
+    ['cursorAuth/stripeMembershipAuthId', 'cursorAuth/cachedEmail'],
+    TURN_ACCOUNT_BUSY_MS,
+  );
+  const sub = auth['cursorAuth/stripeMembershipAuthId'];
+  const cachedEmail = auth['cursorAuth/cachedEmail'] || '';
   const email = turn.email || cachedEmail;
   if (!sub) return { ...turn, email };
   // 切换账号时磁盘先写入新号、应用稍后才重启，此时旧对话结束只能信事件里的邮箱
@@ -1249,35 +1353,49 @@ function pendingTurnUsage() {
   return rows;
 }
 
-/** 触发记录后台发送，失败不影响本次 Hook。 */
-function scheduleHookFire(event, email) {
+/**
+ * @param {Record<string, string>} extra
+ */
+function spawnHookChild(extra) {
   const child = spawn(process.execPath, [HOOK_SCRIPT], {
     detached: true,
     stdio: 'ignore',
-    env: {
-      ...process.env,
-      CTU_HOOK_FIRE: String(event || ''),
-      CTU_HOOK_FIRE_EMAIL: String(email || ''),
-      CTU_HOOK_REEXEC: '1',
-    },
+    env: { ...process.env, CTU_HOOK_REEXEC: '1', ...extra },
     windowsHide: true,
   });
   child.unref();
 }
 
+/** 触发记录后台发送，失败不影响本次 Hook。 */
+function scheduleHookFire(event, email) {
+  spawnHookChild({
+    CTU_HOOK_FIRE: String(event || ''),
+    CTU_HOOK_FIRE_EMAIL: String(email || ''),
+  });
+}
+
+/** 对话结束只再拉起一个后台进程：触发日志和用量同时发，互不等待。 */
+function scheduleStopBackground(email) {
+  spawnHookChild({
+    CTU_HOOK_FIRE: 'stop',
+    CTU_HOOK_FIRE_EMAIL: String(email || ''),
+    CTU_TURN_USAGE_FLUSH: '1',
+  });
+}
+
 /** 把这次 Hook 触发报到看板日志。自检不算真正触发。 */
-async function reportHookFire() {
+async function reportHookFire(event, email) {
   if (VERIFYING) return;
   const build = findBuildInfo();
   if (!build) return;
   const fire = {
-    event: process.env.CTU_HOOK_FIRE || '',
+    event: event || process.env.CTU_HOOK_FIRE || '',
     hostname: os.hostname(),
     operatorUsername: build.operatorUsername,
     operatorProof: build.operatorProof,
     pluginVersion: build.version || undefined,
     grokVersion: grokBuildVersion() || undefined,
-    email: process.env.CTU_HOOK_FIRE_EMAIL || undefined,
+    email: email || process.env.CTU_HOOK_FIRE_EMAIL || undefined,
   };
   // Cursor 经常不带 user_email，尤其是 sessionStart 和部分 stop；本机缓存邮箱是明文
   if (!fire.email) {
@@ -1294,23 +1412,63 @@ async function reportHookFire() {
   if (!ok) log(`fire: HTTP ${status} ${data.error || data.code || ''}`);
 }
 
+function flushLockHeld() {
+  try {
+    if (!existsSync(TURN_USAGE_FLUSH_LOCK)) return false;
+    const raw = JSON.parse(readFileSync(TURN_USAGE_FLUSH_LOCK, 'utf8'));
+    const at = Date.parse(String(raw?.at || ''));
+    if (Number.isFinite(at) && Date.now() - at < FLUSH_LOCK_STALE_MS) return true;
+    unlinkSync(TURN_USAGE_FLUSH_LOCK);
+  } catch {
+    /* 坏锁当没有 */
+  }
+  return false;
+}
+
+function tryAcquireFlushLock() {
+  ensureDataDir();
+  try {
+    if (flushLockHeld()) return false;
+    writeFileSync(
+      TURN_USAGE_FLUSH_LOCK,
+      JSON.stringify({ at: new Date().toISOString(), pid: process.pid }) + '\n',
+      { flag: 'wx' },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 上一轮还在发时在后台等锁，新用量不用拖到下一次 Hook。 */
+async function acquireFlushLock() {
+  const deadline = Date.now() + FLUSH_LOCK_WAIT_MS;
+  for (;;) {
+    if (tryAcquireFlushLock()) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
+
+function releaseFlushLock() {
+  try {
+    unlinkSync(TURN_USAGE_FLUSH_LOCK);
+  } catch {
+    /* ignore */
+  }
+}
+
 /** 后台上报，不让每轮对话结束时等网络。 */
 function scheduleTurnUsageFlush() {
-  const child = spawn(process.execPath, [HOOK_SCRIPT], {
-    detached: true,
-    stdio: 'ignore',
-    env: { ...process.env, CTU_TURN_USAGE_FLUSH: '1', CTU_HOOK_REEXEC: '1' },
-    windowsHide: true,
-  });
-  child.unref();
+  spawnHookChild({ CTU_TURN_USAGE_FLUSH: '1' });
 }
 
 /** 分批补发暂存的轮次，失败就留到下一次，看板按轮次 ID 去重。 */
-async function flushTurnUsage() {
+async function flushTurnUsageOnce() {
   const build = findBuildInfo();
   if (!build) {
     log('usage: 跳过（无 build-info）');
-    return;
+    return false;
   }
   const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
   const rows = pendingTurnUsage();
@@ -1329,7 +1487,7 @@ async function flushTurnUsage() {
     );
     if (!ok) {
       log(`usage: HTTP ${status} ${data.error || data.code || ''}`);
-      return;
+      return false;
     }
     for (const row of batch) {
       try {
@@ -1340,6 +1498,30 @@ async function flushTurnUsage() {
     }
     log(`usage: 已上报 ${batch.length} 轮`);
   }
+  return true;
+}
+
+/**
+ * 同时结束的多轮只让一个进程补发。
+ * 成功放锁后再看一眼，避免刚写上的文件没人发。
+ */
+async function flushTurnUsage() {
+  if (!(await acquireFlushLock())) return;
+  let ok = false;
+  try {
+    for (;;) {
+      const before = pendingTurnUsage().length;
+      if (!before) {
+        ok = true;
+        break;
+      }
+      ok = await flushTurnUsageOnce();
+      if (!ok || pendingTurnUsage().length >= before) break;
+    }
+  } finally {
+    releaseFlushLock();
+  }
+  if (ok && pendingTurnUsage().length) scheduleTurnUsageFlush();
 }
 
 async function main() {
@@ -1349,30 +1531,55 @@ async function main() {
     return;
   }
 
-  try {
-    const n = pruneCtuLogs(CTU_LOG_RETENTION_DAYS);
-    if (n > 0) log(`已清理过期日志 ${n} 个（保留 ${CTU_LOG_RETENTION_DAYS} 天）`);
-  } catch {
-    /* ignore */
+  let hook = null;
+  if (!VERIFYING && process.env.CTU_PRESENCE_FILE) {
+    try {
+      hook = JSON.parse(readFileSync(process.env.CTU_PRESENCE_FILE, 'utf8'));
+    } catch {
+      hook = null;
+    }
+    try {
+      unlinkSync(process.env.CTU_PRESENCE_FILE);
+    } catch {
+      /* ignore */
+    }
+  } else if (!VERIFYING) {
+    hook = await readStdin();
   }
-
-  const hook = VERIFYING ? null : await readStdin();
   const event = hook?.hook_event_name || process.env.CTU_HOOK_EVENT || 'manual';
   currentHookEvent = String(event);
-  if (!VERIFYING) scheduleHookFire(event, hook?.user_email);
+  if (
+    !VERIFYING &&
+    !process.env.CTU_PRESENCE_FILE &&
+    (event === 'sessionStart' || event === 'workspaceOpen') &&
+    schedulePresenceReport(hook)
+  ) {
+    return;
+  }
+  // 对话结束很频繁，过期日志留给打开会话时再清
+  if (event !== 'stop') {
+    try {
+      const n = pruneCtuLogs(CTU_LOG_RETENTION_DAYS);
+      if (n > 0) log(`已清理过期日志 ${n} 个（保留 ${CTU_LOG_RETENTION_DAYS} 天）`);
+    } catch {
+      /* ignore */
+    }
+  }
   if (event === 'stop') {
     const turn = turnUsageFromHook(hook);
     if (!turn) {
       log(`usage: 本轮无 token status=${hook?.status || ''}`);
+      if (!VERIFYING) scheduleHookFire(event, hook?.user_email);
       return;
     }
     mkdirSync(TURN_USAGE_DIR, { recursive: true });
     const name = crypto.createHash('sha1').update(turn.turnId).digest('hex');
     const file = path.join(TURN_USAGE_DIR, `${name}.json`);
     const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(await attachTurnAccount(turn)), 'utf8');
+    const bound = await attachTurnAccount(turn);
+    writeFileSync(tmp, JSON.stringify(bound), 'utf8');
     renameSync(tmp, file);
-    scheduleTurnUsageFlush();
+    if (!VERIFYING) scheduleStopBackground(bound.email || hook?.user_email);
     return;
   }
   log(`start event=${event} email=${hook?.user_email || ''} node=${process.versions.node} platform=${process.platform}`);
@@ -1383,19 +1590,30 @@ async function main() {
   const build = findBuildInfo();
   if (!build) {
     log('skip: 未找到插件 build-info.json');
+    if (!VERIFYING) await reportHookFire(event, hook?.user_email).catch((e) => log(`fire: ${e?.message || e}`));
     await finishVerify(false, 'no_build_info', '未找到插件 build-info.json');
     return;
   }
   const dbPath = vscdbPath();
   if (!existsSync(dbPath)) {
     log(`skip: 无 state.vscdb ${dbPath}`);
+    if (!VERIFYING) await reportHookFire(event, hook?.user_email).catch((e) => log(`fire: ${e?.message || e}`));
     await finishVerify(false, 'no_db', dbPath);
     return;
   }
 
-  const rawToken = await readAuthValue(dbPath, 'cursorAuth/accessToken');
-  const email = (await readAuthValue(dbPath, 'cursorAuth/cachedEmail')) || hook?.user_email || '';
-  const membershipId = (await readAuthValue(dbPath, 'cursorAuth/stripeMembershipAuthId')) || '';
+  const auth = await readAuthValues(dbPath, [
+    'cursorAuth/accessToken',
+    'cursorAuth/cachedEmail',
+    'cursorAuth/stripeMembershipAuthId',
+  ]);
+  const rawToken = auth['cursorAuth/accessToken'];
+  // 席位认磁盘上的登录票；sessionStart 经常不带邮箱，缓存邮箱和票是一起写下的
+  const email = auth['cursorAuth/cachedEmail'] || hook?.user_email || '';
+  const membershipId = auth['cursorAuth/stripeMembershipAuthId'] || '';
+  const fireTask = VERIFYING
+    ? Promise.resolve()
+    : reportHookFire(event, email || hook?.user_email).catch((e) => log(`fire: ${e?.message || e}`));
   if (!rawToken) {
     const sqlite = currentNodeHasSqlite() ? 'yes' : 'no';
     log(`skip: 读不到 accessToken node=${process.versions.node} sqlite=${sqlite}`);
@@ -1406,28 +1624,37 @@ async function main() {
       'no_token',
       `读不到 accessToken node=${process.versions.node} sqlite=${sqlite}`,
     );
+    await fireTask;
     return;
   }
-  const token = unwrapCursorAuthToken(rawToken);
-  if (!token || token.startsWith(SAFE_PREFIX)) {
-    const detail = lastUnwrapError || 'Token 解不开';
-    log(`skip: Token 解不开 ${detail}`);
-    await finishVerify(false, 'token_locked', detail);
-    return;
+  const cached = cachedAuthIdentity(rawToken);
+  let userId = cached?.userId || '';
+  if (!userId) {
+    const token = unwrapCursorAuthToken(rawToken);
+    if (!token || token.startsWith(SAFE_PREFIX)) {
+      const detail = lastUnwrapError || 'Token 解不开';
+      log(`skip: Token 解不开 ${detail}`);
+      await finishVerify(false, 'token_locked', detail);
+      await fireTask;
+      return;
+    }
+    const payload = decodeJwt(token);
+    const sub = payload?.sub ? String(payload.sub) : membershipId;
+    if (!sub) {
+      log('skip: 无 userId');
+      await finishVerify(false, 'no_userid', '无 userId');
+      await fireTask;
+      return;
+    }
+    if (typeof payload?.exp === 'number' && payload.exp * 1000 < Date.now()) {
+      log('skip: Token 已过期');
+      await finishVerify(false, 'token_expired', 'Token 已过期');
+      await fireTask;
+      return;
+    }
+    userId = userIdFromSub(sub);
+    rememberAuthIdentity(rawToken, userId, payload?.exp);
   }
-  const payload = decodeJwt(token);
-  const sub = payload?.sub ? String(payload.sub) : membershipId;
-  if (!sub) {
-    log('skip: 无 userId');
-    await finishVerify(false, 'no_userid', '无 userId');
-    return;
-  }
-  if (typeof payload?.exp === 'number' && payload.exp * 1000 < Date.now()) {
-    log('skip: Token 已过期');
-    await finishVerify(false, 'token_expired', 'Token 已过期');
-    return;
-  }
-  const userId = userIdFromSub(sub);
   const apiBaseUrl = String(build.apiBaseUrl).replace(/\/+$/, '');
 
   // 自检只证明脚本能读会话、能打到看板，不当成一次真正的 Hook 打开
@@ -1484,6 +1711,7 @@ async function main() {
   if (!ok) {
     log(`fail HTTP ${status} ${data.error || data.code || ''}`);
     await finishVerify(false, 'http_fail', `HTTP ${status} ${data.error || data.code || ''}`);
+    await fireTask;
     return;
   }
   writeState({
@@ -1499,30 +1727,42 @@ async function main() {
     `ok created=${Boolean(data.created)} member=${data.member?.id || ''} email=${email} via=${apiBaseUrl}`,
   );
   maybeScheduleExtensionUpdate(build);
+  await fireTask;
 }
 
 function isExecutedDirectly() {
   const entry = process.argv[1];
   if (!entry) return false;
+  const self = fileURLToPath(import.meta.url);
   try {
-    return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url));
+    // macOS 的 /var 与 /tmp 是符号链接，不解开就会当成没被直接执行
+    return realpathSync(entry) === realpathSync(self);
   } catch {
-    return false;
+    try {
+      return path.resolve(entry) === path.resolve(self);
+    } catch {
+      return false;
+    }
   }
 }
 
 if (isExecutedDirectly()) {
   reexecIfNoSqlite();
   const run = process.env.CTU_HOOK_FIRE
-    ? reportHookFire().catch((e) => log(`fire: ${e?.message || e}`))
+    ? Promise.all([
+        reportHookFire().catch((e) => log(`fire: ${e?.message || e}`)),
+        process.env.CTU_TURN_USAGE_FLUSH === '1'
+          ? flushTurnUsage().catch((e) => log(`usage: ${e?.message || e}`))
+          : Promise.resolve(),
+      ])
     : process.env.CTU_TURN_USAGE_FLUSH === '1'
-    ? flushTurnUsage().catch((e) => log(`usage: ${e?.message || e}`))
-    : process.env.CTU_HOOK_UPDATE === '1'
-      ? runExtensionUpdate().catch((e) => log(`update error ${e?.message || e}`))
-      : main().catch(async (e) => {
-          log(`error ${e?.message || e}`);
-          await finishVerify(false, 'script_error', e?.message || String(e));
-        });
+      ? flushTurnUsage().catch((e) => log(`usage: ${e?.message || e}`))
+      : process.env.CTU_HOOK_UPDATE === '1'
+        ? runExtensionUpdate().catch((e) => log(`update error ${e?.message || e}`))
+        : main().catch(async (e) => {
+            log(`error ${e?.message || e}`);
+            await finishVerify(false, 'script_error', e?.message || String(e));
+          });
   void run.finally(() => {
     process.exit(0);
   });

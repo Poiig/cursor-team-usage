@@ -99,5 +99,23 @@ pick_node() {
   return 1
 }
 
-NODE="$(pick_node)" || exit 0
+CACHE_FILE="$HOME/.cursor/ctu-presence/hook-node"
+pick_cached() {
+  local c
+  [ -f "$CACHE_FILE" ] || return 1
+  c="$(tr -d '\r' < "$CACHE_FILE" 2>/dev/null || true)"
+  [ -n "$c" ] && [ -x "$c" ] || return 1
+  printf '%s\n' "$c"
+}
+
+if [ -n "${CTU_HOOK_NODE:-}" ]; then
+  NODE="$(pick_node)" || exit 0
+else
+  NODE="$(pick_cached || true)"
+  if [ -z "$NODE" ]; then
+    NODE="$(pick_node)" || exit 0
+  fi
+fi
+mkdir -p "$(dirname "$CACHE_FILE")"
+printf '%s\n' "$NODE" > "$CACHE_FILE"
 exec "$NODE" "$DIR/ctu-hook-report.mjs"

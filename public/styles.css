@@ -2443,7 +2443,10 @@ code {
   justify-content: space-between;
   gap: 12px;
   max-width: 420px;
-  line-height: 1.9;
+  line-height: 1.7;
+}
+.user-usage-account + .user-usage-account {
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 .usage-outside-pool {
   padding: 0 6px;

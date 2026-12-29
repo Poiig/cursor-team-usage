@@ -1349,8 +1349,12 @@ function userUsageRowsHtml(report) {
   return report.users
     .map((row, i) => {
       const pct = report.totalTokens ? ((row.tokens / report.totalTokens) * 100).toFixed(1) : '0.0';
+      const many = row.accounts.length > 1;
       const accounts = row.accounts
-        .map((a) => `<div class="user-usage-account"><span>${usageAccountHtml(a, settings.privacyMode)}</span><span class="muted">${escapeHtml(formatTokens(a.tokens))}</span></div>`)
+        .map((a) => {
+          const share = many && row.tokens ? ` <span class="muted">${((a.tokens / row.tokens) * 100).toFixed(1)}%</span>` : '';
+          return `<div class="user-usage-account"><span>${usageAccountHtml(a, settings.privacyMode)}</span><span class="muted">${escapeHtml(formatTokens(a.tokens))}${share}</span></div>`;
+        })
         .join('');
       return `<tr>
         <td class="rank-num">${i + 1}</td>
@@ -1368,7 +1372,7 @@ function userUsageRowsHtml(report) {
 async function renderUserRank() {
   document.getElementById('todayRankTitle').textContent = '今日用量排行';
   document.getElementById('todayRankHint').textContent =
-    '按今日各使用人的 tokens 从高到低，由插件 Hook 上报，含号池外账号；子代理用量可能未计入。';
+    '按今日各使用人的 tokens 从高到低，由插件 Hook 上报，含号池外账号；子代理用量可能未计入。一人用了多个账号时，账号用量分行显示各账号的 Tokens 和占本人用量的比例。';
   document.querySelector('#todayRankTable thead').innerHTML = USER_USAGE_HEAD;
   els.todayRankBody.innerHTML = `<tr><td colspan="6" class="muted">加载中…</td></tr>`;
   const stale = () => todayRankMode !== 'users' || todayRankDate;
@@ -3116,7 +3120,7 @@ async function loadUserUsageReport() {
     }
     select.innerHTML = days.join('');
     select.value = report.date;
-    note.textContent = `当日合计 ${formatTokens(report.totalTokens) || '0'} Tokens。由插件 Hook 上报，保留近 30 日，含号池外账号；子代理用量可能未计入。`;
+    note.textContent = `当日合计 ${formatTokens(report.totalTokens) || '0'} Tokens。一人用了多个账号时分行显示。由插件 Hook 上报，保留近 30 日，含号池外账号；子代理用量可能未计入。`;
     body.innerHTML = userUsageRowsHtml(report);
   } catch (e) {
     if (seq !== userUsageSeq) return;
