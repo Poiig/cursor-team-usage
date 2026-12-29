@@ -7514,3 +7514,74 @@ test('sessionStart 后台按登录票上报，缓存邮箱补上缺失的 hook �
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('Hook 升级后不沿用旧扩展目录的 build-info 缓存', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const http = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+
+  const home = mkdtempSync(path.join(tmpdir(), 'ctu-build-info-cache-'));
+  const hooks = path.join(home, '.cursor', 'ctu-presence', 'hooks');
+  const oldExt = path.join(home, '.cursor', 'extensions', 'poiig.cursor-team-usage-reporter-0.2.66');
+  const newExt = path.join(home, '.cursor', 'extensions', 'poiig.cursor-team-usage-reporter-0.2.68');
+  mkdirSync(hooks, { recursive: true });
+  mkdirSync(oldExt, { recursive: true });
+  mkdirSync(newExt, { recursive: true });
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'extension');
+  copyFileSync(path.join(root, 'cursor-plugin', 'hooks', 'ctu-hook-report.mjs'), path.join(hooks, 'ctu-hook-report.mjs'));
+  for (const name of ['presence-skip.mjs', 'ctu-file-log.mjs', 'presence-user-hooks.mjs', 'presence-hooks-config.mjs']) {
+    copyFileSync(path.join(root, name), path.join(home, '.cursor', 'ctu-presence', name));
+  }
+
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seen.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const info = (version) =>
+    JSON.stringify({
+      version,
+      apiBaseUrl: `http://127.0.0.1:${port}`,
+      accessKey: 'k',
+      operatorUsername: 'alice',
+      operatorProof: 'p',
+    });
+  writeFileSync(path.join(oldExt, 'build-info.json'), info('0.2.66'));
+  writeFileSync(path.join(newExt, 'build-info.json'), info('0.2.68'));
+  writeFileSync(path.join(home, '.cursor', 'ctu-presence', 'build-info.json'), info('0.2.68'));
+  writeFileSync(path.join(home, '.cursor', 'ctu-presence', 'build-info.path'), `${path.join(oldExt, 'build-info.json')}\n`);
+
+  try {
+    const child = spawn(process.execPath, [path.join(hooks, 'ctu-hook-report.mjs')], {
+      env: { ...process.env, HOME: home, USERPROFILE: home, CTU_HOOK_FIRE: 'stop', CTU_HOOK_SKIP_UPDATE: '1' },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    const code = await new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', resolve);
+    });
+    assert.equal(code, 0);
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && !seen.some((row) => row.url === '/api/agent/hook-fire')) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const fire = seen.find((row) => row.url === '/api/agent/hook-fire');
+    assert.equal(fire?.body.pluginVersion, '0.2.68');
+    const cachedPath = readFileSync(path.join(home, '.cursor', 'ctu-presence', 'build-info.path'), 'utf8').trim();
+    assert.notEqual(cachedPath, path.join(oldExt, 'build-info.json'));
+    assert.equal(JSON.parse(readFileSync(cachedPath, 'utf8')).version, '0.2.68');
+  } finally {
+    server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

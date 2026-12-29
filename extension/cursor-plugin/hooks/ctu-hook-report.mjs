@@ -166,44 +166,40 @@ function readBuildInfoFile(p) {
   return null;
 }
 
+/** 升级后旧扩展目录常还在，缓存路径仍可读，必须和副本、已装扩展比版本。 */
 function findBuildInfo() {
+  let found = null;
+  const take = (p) => {
+    const info = readBuildInfoFile(p);
+    if (info && (!found || isNewerVersion(String(info.version || ''), String(found.version || '')))) {
+      found = info;
+    }
+  };
+
   try {
-    const cached = readBuildInfoFile(readFileSync(BUILD_INFO_CACHE, 'utf8').trim());
-    if (cached) return cached;
+    take(readFileSync(BUILD_INFO_CACHE, 'utf8').trim());
   } catch {
     /* 无缓存再扫 */
   }
 
-  const candidates = [];
   const pluginRoot = process.env.CURSOR_PLUGIN_ROOT || '';
   if (pluginRoot) {
-    candidates.push(path.join(pluginRoot, '..', 'build-info.json'));
-    candidates.push(path.join(pluginRoot, 'build-info.json'));
+    take(path.join(pluginRoot, '..', 'build-info.json'));
+    take(path.join(pluginRoot, 'build-info.json'));
   }
   // .../extension/cursor-plugin/hooks → 扩展根目录 build-info.json
-  candidates.push(path.join(HOOK_DIR, '..', '..', 'build-info.json'));
-  candidates.push(path.join(HOOK_DIR, '..', 'build-info.json'));
+  take(path.join(HOOK_DIR, '..', '..', 'build-info.json'));
+  take(path.join(HOOK_DIR, '..', 'build-info.json'));
 
-  let found = null;
-  for (const p of candidates) {
-    found = readBuildInfoFile(p);
-    if (found) break;
-  }
-
-  if (!found) {
-    const roots = [
-      path.join(os.homedir(), '.cursor', 'extensions'),
-      path.join(os.homedir(), '.vscode', 'extensions'),
-    ];
-    outer: for (const root of roots) {
-      if (!existsSync(root)) continue;
-      const dirs = readdirSync(root)
-        .filter((d) => d.startsWith('poiig.cursor-team-usage-reporter-'))
-        .sort()
-        .reverse();
-      for (const d of dirs) {
-        found = readBuildInfoFile(path.join(root, d, 'build-info.json'));
-        if (found) break outer;
+  const roots = [
+    path.join(os.homedir(), '.cursor', 'extensions'),
+    path.join(os.homedir(), '.vscode', 'extensions'),
+  ];
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    for (const d of readdirSync(root)) {
+      if (d.startsWith('poiig.cursor-team-usage-reporter-')) {
+        take(path.join(root, d, 'build-info.json'));
       }
     }
   }
