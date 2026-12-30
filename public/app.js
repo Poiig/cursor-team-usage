@@ -48,6 +48,7 @@ import {
   resolveSpendRow,
   saveSettings,
   setBusy,
+  renderPager,
   ACCOUNTS_HASH_KEY,
   downloadUserRules,
   fetchUserRules,
@@ -177,11 +178,14 @@ const els = {
   hookFireLogBody: document.getElementById('hookFireLogBody'),
   hookCheckLogBody: document.getElementById('hookCheckLogBody'),
   hookCheckFilter: document.getElementById('hookCheckFilter'),
+  hookFireFilter: document.getElementById('hookFireFilter'),
+  logsSearch: document.getElementById('logsSearch'),
   upgradeLogBody: document.getElementById('upgradeLogBody'),
   loginLogBody: document.getElementById('loginLogBody'),
   refreshLogBody: document.getElementById('refreshLogBody'),
   accountLogBody: document.getElementById('accountLogBody'),
   opsLogBody: document.getElementById('opsLogBody'),
+  logsPager: document.getElementById('logsPager'),
   btnRefreshLogs: document.getElementById('btnRefreshLogs'),
   btnRefreshReports: document.getElementById('btnRefreshReports'),
   chartTeamUsage: document.getElementById('chartTeamUsage'),
@@ -271,8 +275,14 @@ let switchLogsCache = [];
 let usersCache = [];
 /** @type {'switches' | 'reports' | 'hookFires' | 'hookChecks' | 'upgrades' | 'refreshes' | 'accounts' | 'logins' | 'ops'} */
 let activeLogKind = 'switches';
+/** 日志页每页条数，避免一次拉几百上千条。 */
+const LOGS_PAGE_SIZE = 20;
+let logsPage = 1;
 /** @type {'all' | 'ok' | 'fail'} */
 let hookCheckResultFilter = 'all';
+/** @type {'all' | 'stop' | 'sessionStart' | 'workspaceOpen'} */
+let hookFireEventFilter = 'all';
+let logsSearchTimer = 0;
 /** @type {object[]} */
 let hookCheckLogsCache = [];
 let recommendedSwitchId = null;
@@ -1902,6 +1912,7 @@ function setLogKind(kind) {
         ? kind
         : 'switches'
       : 'switches';
+  if (next !== activeLogKind) logsPage = 1;
   activeLogKind = next;
   document.querySelectorAll('.logs-nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.log === next);
@@ -2415,11 +2426,20 @@ function switchUsageGainCell(log, logs, index) {
   if (log.status !== 'success' || start == null) return '<span class="muted">—</span>';
   let end = null;
   let endLabel = '至今';
-  for (let i = index - 1; i >= 0; i--) {
-    if (logs[i].memberId === log.memberId && logs[i].usageTotalPercent != null) {
-      end = Number(logs[i].usageTotalPercent);
-      endLabel = `至 ${formatDateTime(logs[i].createdAt)} 再次切入`;
-      break;
+  // 分页后本页看不到更新的切换，接口会带上下一次切入
+  if (Object.prototype.hasOwnProperty.call(log, 'nextSwitch')) {
+    const next = log.nextSwitch;
+    if (next && next.usageTotalPercent != null) {
+      end = Number(next.usageTotalPercent);
+      endLabel = `至 ${formatDateTime(next.createdAt)} 再次切入`;
+    }
+  } else {
+    for (let i = index - 1; i >= 0; i--) {
+      if (logs[i].memberId === log.memberId && logs[i].usageTotalPercent != null) {
+        end = Number(logs[i].usageTotalPercent);
+        endLabel = `至 ${formatDateTime(logs[i].createdAt)} 再次切入`;
+        break;
+      }
     }
   }
   if (end == null) {
@@ -2546,6 +2566,42 @@ function hookVerifyLabel(reason) {
   return key ? labels[key] || key : '';
 }
 
+/** 当前日志页请求参数。 */
+function logsPageQuery(extra = '') {
+  const params = new URLSearchParams();
+  params.set('page', String(logsPage));
+  params.set('pageSize', String(LOGS_PAGE_SIZE));
+  const q = (els.logsSearch?.value || '').trim();
+  if (q) params.set('q', q);
+  if (extra) {
+    for (const [key, value] of new URLSearchParams(extra)) params.set(key, value);
+  }
+  return params.toString();
+}
+
+/**
+ * 画出日志分页条；总页变少时退回最后一页再拉一次。
+ * @param {number} total
+ */
+function paintLogsPager(total) {
+  const n = Math.max(0, Number(total) || 0);
+  const pages = Math.max(1, Math.ceil(n / LOGS_PAGE_SIZE) || 1);
+  if (logsPage > pages) {
+    logsPage = pages;
+    void loadLogs();
+    return;
+  }
+  renderPager(els.logsPager, {
+    page: logsPage,
+    pageSize: LOGS_PAGE_SIZE,
+    total: n,
+    onPage: (page) => {
+      logsPage = page;
+      void loadLogs();
+    },
+  });
+}
+
 /** 日志页：只拉当前侧栏这一类。第一次打开若等齐全部接口，空表会卡住半秒以上。 */
 let logsLoadSeq = 0;
 
@@ -2557,17 +2613,19 @@ async function loadLogs() {
     if (kind === 'switches' || !isAdmin()) {
       // 「切换后新增」最新一段要用账号当前用量，直接打开日志页时账号列表可能还没加载
       const membersTask = membersCache.length ? null : api('/api/members').catch(() => null);
-      const switchData = await api('/api/switch-logs?limit=200');
+      const switchData = await api(`/api/switch-logs?${logsPageQuery()}`);
       const mem = await membersTask;
       if (seq !== logsLoadSeq) return;
       if (mem?.members) membersCache = mem.members;
       switchLogsCache = switchData.logs || [];
       renderSwitchLogRows(switchLogsCache);
+      paintLogsPager(switchData.total);
       return;
     }
 
     if (kind === 'reports' && els.reportLogBody) {
-      const logs = (await api('/api/report-logs?limit=200'))?.logs || [];
+      const data = await api(`/api/report-logs?${logsPageQuery()}`);
+      const logs = data?.logs || [];
       if (seq !== logsLoadSeq) return;
       els.reportLogBody.innerHTML = logs.length
         ? logs
@@ -2589,7 +2647,7 @@ async function loadLogs() {
             <td><span class="badge ${log.ok ? 'ok' : 'danger'}">${
               log.ok ? '成功' : '失败'
             }</span>${log.error ? ` <span class="muted">${escapeHtml(log.error)}</span>` : ''}${
-              log.errorLogs
+              !log.ok && log.errorLogs
                 ? `<details class="muted"><summary>错误日志</summary><pre>${escapeHtml(log.errorLogs)}</pre></details>`
                 : ''
             }</td>
@@ -2597,11 +2655,17 @@ async function loadLogs() {
             )
             .join('')
         : '<tr><td colspan="7" class="muted">暂无自动上报记录</td></tr>';
+      paintLogsPager(data.total);
       return;
     }
 
     if (kind === 'hookFires' && els.hookFireLogBody) {
-      const logs = (await api('/api/hook-fire-logs?limit=200'))?.logs || [];
+      els.hookFireFilter?.querySelectorAll('.filter-tab').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.event === hookFireEventFilter);
+      });
+      const extra = hookFireEventFilter === 'all' ? '' : `event=${hookFireEventFilter}`;
+      const data = await api(`/api/hook-fire-logs?${logsPageQuery(extra)}`);
+      const logs = data?.logs || [];
       if (seq !== logsLoadSeq) return;
       const eventLabel = (event) => {
         const key = String(event || '');
@@ -2624,19 +2688,24 @@ async function loadLogs() {
             })
             .join('')
         : '<tr><td colspan="7" class="muted">暂无 Hook 触发记录</td></tr>';
+      paintLogsPager(data.total);
       return;
     }
 
     if (kind === 'hookChecks' && els.hookCheckLogBody) {
-      const logs = (await api('/api/hook-verify-logs?limit=200'))?.logs || [];
+      const extra = hookCheckResultFilter === 'all' ? '' : `result=${hookCheckResultFilter}`;
+      const data = await api(`/api/hook-verify-logs?${logsPageQuery(extra)}`);
+      const logs = data?.logs || [];
       if (seq !== logsLoadSeq) return;
       hookCheckLogsCache = logs;
       renderHookCheckLogs();
+      paintLogsPager(data.total);
       return;
     }
 
     if (kind === 'upgrades' && els.upgradeLogBody) {
-      const logs = (await api('/api/upgrade-logs?limit=200'))?.logs || [];
+      const data = await api(`/api/upgrade-logs?${logsPageQuery()}`);
+      const logs = data?.logs || [];
       if (seq !== logsLoadSeq) return;
       const sourceLabel = (s) =>
         ({ hook: 'Hook', ide: 'IDE', manual: '手动', gate: '登录门禁' }[String(s || '')] ||
@@ -2665,11 +2734,13 @@ async function loadLogs() {
             })
             .join('')
         : '<tr><td colspan="7" class="muted">暂无插件升级记录</td></tr>';
+      paintLogsPager(data.total);
       return;
     }
 
     if (kind === 'logins' && els.loginLogBody) {
-      const logs = (await api('/api/login-logs?limit=100'))?.logs || [];
+      const data = await api(`/api/login-logs?${logsPageQuery()}`);
+      const logs = data?.logs || [];
       if (seq !== logsLoadSeq) return;
       els.loginLogBody.innerHTML = logs.length
         ? logs
@@ -2687,11 +2758,13 @@ async function loadLogs() {
             )
             .join('')
         : '<tr><td colspan="5" class="muted">暂无登录记录</td></tr>';
+      paintLogsPager(data.total);
       return;
     }
 
     if (kind === 'refreshes' && els.refreshLogBody) {
-      const logs = (await api('/api/refresh-logs?limit=1000'))?.logs || [];
+      const data = await api(`/api/refresh-logs?${logsPageQuery()}`);
+      const logs = data?.logs || [];
       if (seq !== logsLoadSeq) return;
       els.refreshLogBody.innerHTML = logs.length
         ? logs
@@ -2732,11 +2805,13 @@ async function loadLogs() {
             })
             .join('')
         : '<tr><td colspan="6" class="muted">暂无刷新记录</td></tr>';
+      paintLogsPager(data.total);
       return;
     }
 
     if (kind === 'accounts' && els.accountLogBody) {
-      const logs = (await api('/api/account-logs?limit=1000'))?.logs || [];
+      const data = await api(`/api/account-logs?${logsPageQuery()}`);
+      const logs = data?.logs || [];
       if (seq !== logsLoadSeq) return;
       const fmt = (iso) => (iso ? formatDateTime(iso) || iso : '');
       els.accountLogBody.innerHTML = logs.length
@@ -2771,11 +2846,13 @@ async function loadLogs() {
             })
             .join('')
         : '<tr><td colspan="6" class="muted">暂无添加账号 / 续票记录</td></tr>';
+      paintLogsPager(data.total);
       return;
     }
 
     if (kind === 'ops' && els.opsLogBody) {
-      const logs = (await api('/api/app-logs?limit=1000'))?.logs || [];
+      const data = await api(`/api/app-logs?${logsPageQuery()}`);
+      const logs = data?.logs || [];
       if (seq !== logsLoadSeq) return;
       els.opsLogBody.innerHTML = logs.length
         ? logs
@@ -2793,6 +2870,7 @@ async function loadLogs() {
             })
             .join('')
         : '<tr><td colspan="4" class="muted">暂无操作记录</td></tr>';
+      paintLogsPager(data.total);
     }
   } catch (e) {
     if (seq !== logsLoadSeq) return;
@@ -4528,7 +4606,24 @@ els.hookCheckFilter?.addEventListener('click', (event) => {
   if (!btn) return;
   const next = btn.dataset.result;
   hookCheckResultFilter = next === 'ok' || next === 'fail' ? next : 'all';
-  renderHookCheckLogs();
+  logsPage = 1;
+  void loadLogs();
+});
+els.hookFireFilter?.addEventListener('click', (event) => {
+  const btn = event.target.closest('button[data-event]');
+  if (!btn) return;
+  const next = btn.dataset.event;
+  hookFireEventFilter =
+    next === 'stop' || next === 'sessionStart' || next === 'workspaceOpen' ? next : 'all';
+  logsPage = 1;
+  void loadLogs();
+});
+els.logsSearch?.addEventListener('input', () => {
+  window.clearTimeout(logsSearchTimer);
+  logsSearchTimer = window.setTimeout(() => {
+    logsPage = 1;
+    void loadLogs();
+  }, 250);
 });
 els.btnAddUser?.addEventListener('click', () => openUserDialog());
 els.btnInstallExtension?.addEventListener('click', () => oneClickInstallExtension());

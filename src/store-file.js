@@ -17,7 +17,7 @@ import {
 } from './store-member-fields.js';
 import { recordSyncPercents } from './usage-percent-history.js';
 import { carryCycleHistory } from './billing-cycle.js';
-import { createSideDataApi } from './store-side-data.js';
+import { createSideDataApi, fileRowMatchesSearch } from './store-side-data.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.join(__dirname, '..', 'data');
@@ -104,17 +104,25 @@ export async function deletePluginClient(username) {
 export async function insertLoginEvent(row) {
   return sideApi().insertLoginEvent(row);
 }
-/** @param {number} limit */
-export async function listLoginEvents(limit) {
-  return sideApi().listLoginEvents(limit);
+/** @param {number} limit @param {number} [offset] @param {object} [search] */
+export async function listLoginEvents(limit, offset, search) {
+  return sideApi().listLoginEvents(limit, offset, search);
+}
+/** 日志页分页要登录记录总数。 @param {object} [search] */
+export async function countLoginEvents(search) {
+  return sideApi().countLoginEvents(search);
 }
 /** @param {any} row */
 export async function insertReportEvent(row) {
   return sideApi().insertReportEvent(row);
 }
-/** @param {number} limit */
-export async function listReportEvents(limit) {
-  return sideApi().listReportEvents(limit);
+/** @param {number} limit @param {number} [offset] @param {object} [search] */
+export async function listReportEvents(limit, offset, search) {
+  return sideApi().listReportEvents(limit, offset, search);
+}
+/** 日志页分页要上报记录总数。 @param {object} [search] */
+export async function countReportEvents(search) {
+  return sideApi().countReportEvents(search);
 }
 /** @param {string} sinceIso */
 export async function listReportHostsSince(sinceIso) {
@@ -167,8 +175,12 @@ export async function insertAppLog(row) {
 export async function listAppLogsForHydrate(sinceIso, limit) {
   return sideApi().listAppLogsForHydrate(sinceIso, limit);
 }
-export async function listAppLogs(limit, actions) {
-  return sideApi().listAppLogs(limit, actions);
+export async function listAppLogs(limit, actions, offset, hookCheck, search) {
+  return sideApi().listAppLogs(limit, actions, offset, hookCheck, search);
+}
+/** 日志页分页要应用日志总数。 @param {string[]} [actions] @param {string} [hookCheck] @param {object} [search] */
+export async function countAppLogs(actions, hookCheck, search) {
+  return sideApi().countAppLogs(actions, hookCheck, search);
 }
 /** @param {number} [max] */
 export async function pruneLoginEvents(max) {
@@ -959,11 +971,49 @@ export async function deleteHostActivitySince(memberId, hostname, sinceIso) {
   await sideApi().deleteReportEventsForHost(memberId, hostname, sinceIso);
 }
 
-/** @param {{ limit?: number }} [opts] */
+/** 文件切换记录按操作者和主机收窄，分页才能和总数对上。 */
+function filterFileSwitchLogs(logs, search) {
+  return logs.filter((log) =>
+    fileRowMatchesSearch(log, search, [
+      'operatorUsername',
+      'hostname',
+      'memberDisplayName',
+      'memberEmail',
+      'clientIp',
+    ]),
+  );
+}
+
+/** @param {{ limit?: number, offset?: number, search?: object }} [opts] */
 export async function listSwitchLogs(opts = {}) {
   const limit = Math.min(500, Math.max(1, Number(opts.limit) || 100));
-  const logs = await readSwitchLogs();
-  return logs.slice(0, limit);
+  const offset = Math.max(0, Number(opts.offset) || 0);
+  const logs = filterFileSwitchLogs(await readSwitchLogs(), opts.search);
+  return logs.slice(offset, offset + limit);
+}
+
+/** 日志页分页要切换记录总数。 @param {object} [search] */
+export async function countSwitchLogs(search = null) {
+  return filterFileSwitchLogs(await readSwitchLogs(), search).length;
+}
+
+/**
+ * 分页后本页看不到更新的切换，要单独找出同账号下一次切入。
+ * @param {string} memberId
+ * @param {string} afterIso
+ */
+export async function findNextSwitchLog(memberId, afterIso) {
+  const id = String(memberId || '');
+  const afterMs = Date.parse(afterIso);
+  if (!id || !Number.isFinite(afterMs)) return null;
+  let best = null;
+  for (const log of await readSwitchLogs()) {
+    if (log.memberId !== id || log.usageTotalPercent == null) continue;
+    const at = Date.parse(log.createdAt);
+    if (!Number.isFinite(at) || at <= afterMs) continue;
+    if (!best || at < Date.parse(best.createdAt)) best = log;
+  }
+  return best;
 }
 
 /** @param {string} id */

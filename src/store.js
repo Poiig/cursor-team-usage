@@ -188,9 +188,23 @@ export async function deleteHostActivitySince(memberId, hostname, sinceIso) {
   return api().deleteHostActivitySince(memberId, hostname, sinceIso);
 }
 
-/** @param {{ limit?: number }} [opts] */
+/** @param {{ limit?: number, offset?: number }} [opts] */
 export async function listSwitchLogs(opts) {
   return api().listSwitchLogs(opts);
+}
+
+/** 日志页分页要切换记录总数。 @param {object} [search] */
+export async function countSwitchLogs(search) {
+  return api().countSwitchLogs(search);
+}
+
+/**
+ * 分页后找出同账号下一次切入，用来算「切换后新增」。
+ * @param {string} memberId
+ * @param {string} afterIso
+ */
+export async function findNextSwitchLog(memberId, afterIso) {
+  return api().findNextSwitchLog(memberId, afterIso);
 }
 
 /** @param {string} id */
@@ -323,9 +337,14 @@ export async function insertLoginEvent(row) {
   return api().insertLoginEvent(row);
 }
 
-/** @param {number} limit */
-export async function listStoredLoginEvents(limit) {
-  return api().listLoginEvents(limit);
+/** @param {number} limit @param {number} [offset] @param {object} [search] */
+export async function listStoredLoginEvents(limit, offset, search) {
+  return api().listLoginEvents(limit, offset, search);
+}
+
+/** 日志页分页要登录记录总数。 @param {object} [search] */
+export async function countStoredLoginEvents(search) {
+  return api().countLoginEvents(search);
 }
 
 /** @param {any} row */
@@ -333,9 +352,14 @@ export async function insertReportEvent(row) {
   return api().insertReportEvent(row);
 }
 
-/** @param {number} limit */
-export async function listStoredReportEvents(limit) {
-  return api().listReportEvents(limit);
+/** @param {number} limit @param {number} [offset] @param {object} [search] */
+export async function listStoredReportEvents(limit, offset, search) {
+  return api().listReportEvents(limit, offset, search);
+}
+
+/** 日志页分页要上报记录总数。 @param {object} [search] */
+export async function countStoredReportEvents(search) {
+  return api().countReportEvents(search);
 }
 
 /** 某时刻起成功上报过的 (账号, 主机, 使用人) 去重行，用于统计账号 24 小时内的电脑数。 @param {string} sinceIso */
@@ -397,9 +421,14 @@ export async function listAppLogsForHydrate(sinceIso, limit) {
   return api().listAppLogsForHydrate(sinceIso, limit);
 }
 
-/** @param {number} [limit] @param {string[]} [actions] */
-export async function listAppLogs(limit, actions) {
-  return api().listAppLogs(limit, actions);
+/** @param {number} [limit] @param {string[]} [actions] @param {number} [offset] @param {string} [hookCheck] @param {object} [search] */
+export async function listAppLogs(limit, actions, offset, hookCheck, search) {
+  return api().listAppLogs(limit, actions, offset, hookCheck, search);
+}
+
+/** 日志页分页要应用日志总数。 @param {string[]} [actions] @param {string} [hookCheck] @param {object} [search] */
+export async function countAppLogs(actions, hookCheck, search) {
+  return api().countAppLogs(actions, hookCheck, search);
 }
 
 /** @param {number} [max] */

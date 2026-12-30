@@ -28,7 +28,7 @@ import {
   usageEventsRangeStartMs,
   usageRangeSummaryFromSql,
 } from './usage-events.js';
-import { createSideDataApi } from './store-side-data.js';
+import { createSideDataApi, pgTextSearch } from './store-side-data.js';
 
 const { Pool } = pg;
 
@@ -413,17 +413,25 @@ export async function deletePluginClient(username) {
 export async function insertLoginEvent(row) {
   return sideApi().insertLoginEvent(row);
 }
-/** @param {number} limit */
-export async function listLoginEvents(limit) {
-  return sideApi().listLoginEvents(limit);
+/** @param {number} limit @param {number} [offset] @param {object} [search] */
+export async function listLoginEvents(limit, offset, search) {
+  return sideApi().listLoginEvents(limit, offset, search);
+}
+/** 日志页分页要登录记录总数。 @param {object} [search] */
+export async function countLoginEvents(search) {
+  return sideApi().countLoginEvents(search);
 }
 /** @param {any} row */
 export async function insertReportEvent(row) {
   return sideApi().insertReportEvent(row);
 }
-/** @param {number} limit */
-export async function listReportEvents(limit) {
-  return sideApi().listReportEvents(limit);
+/** @param {number} limit @param {number} [offset] @param {object} [search] */
+export async function listReportEvents(limit, offset, search) {
+  return sideApi().listReportEvents(limit, offset, search);
+}
+/** 日志页分页要上报记录总数。 @param {object} [search] */
+export async function countReportEvents(search) {
+  return sideApi().countReportEvents(search);
 }
 /** @param {string} sinceIso */
 export async function listReportHostsSince(sinceIso) {
@@ -476,8 +484,12 @@ export async function insertAppLog(row) {
 export async function listAppLogsForHydrate(sinceIso, limit) {
   return sideApi().listAppLogsForHydrate(sinceIso, limit);
 }
-export async function listAppLogs(limit, actions) {
-  return sideApi().listAppLogs(limit, actions);
+export async function listAppLogs(limit, actions, offset, hookCheck, search) {
+  return sideApi().listAppLogs(limit, actions, offset, hookCheck, search);
+}
+/** 日志页分页要应用日志总数。 @param {string[]} [actions] @param {string} [hookCheck] @param {object} [search] */
+export async function countAppLogs(actions, hookCheck, search) {
+  return sideApi().countAppLogs(actions, hookCheck, search);
 }
 /** @param {number} [max] */
 export async function pruneLoginEvents(max) {
@@ -1848,14 +1860,49 @@ export async function deleteHostActivitySince(memberId, hostname, sinceIso) {
   await sideApi().deleteReportEventsForHost(memberId, hostname, sinceIso);
 }
 
-/** @param {{ limit?: number }} [opts] */
+/** @param {{ limit?: number, offset?: number, search?: object }} [opts] */
 export async function listSwitchLogs(opts = {}) {
   const limit = Math.min(500, Math.max(1, Number(opts.limit) || 100));
+  const offset = Math.max(0, Number(opts.offset) || 0);
+  const params = [];
+  const where = pgTextSearch(
+    opts.search,
+    ['operator_username', 'hostname', 'member_display_name', 'member_email', 'client_ip'],
+    params,
+  );
+  params.push(limit, offset);
   const { rows } = await db().query(
-    'SELECT * FROM account_switch_logs ORDER BY created_at DESC LIMIT $1',
-    [limit],
+    `SELECT * FROM account_switch_logs${where} ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params,
   );
   return rows.map(rowToSwitchLog);
+}
+
+/** 日志页分页要切换记录总数。 @param {object} [search] */
+export async function countSwitchLogs(search = null) {
+  const params = [];
+  const where = pgTextSearch(
+    search,
+    ['operator_username', 'hostname', 'member_display_name', 'member_email', 'client_ip'],
+    params,
+  );
+  const { rows } = await db().query(`SELECT COUNT(*)::int AS n FROM account_switch_logs${where}`, params);
+  return Number(rows[0]?.n) || 0;
+}
+
+/**
+ * 分页后本页看不到更新的切换，要单独找出同账号下一次切入。
+ * @param {string} memberId
+ * @param {string} afterIso
+ */
+export async function findNextSwitchLog(memberId, afterIso) {
+  const { rows } = await db().query(
+    `SELECT * FROM account_switch_logs
+     WHERE member_id = $1 AND created_at > $2 AND usage_total_percent IS NOT NULL
+     ORDER BY created_at ASC LIMIT 1`,
+    [memberId, afterIso],
+  );
+  return rows[0] ? rowToSwitchLog(rows[0]) : null;
 }
 
 /** @param {string} id */

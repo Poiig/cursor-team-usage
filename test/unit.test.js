@@ -7590,3 +7590,98 @@ test('Hook 升级后不沿用旧扩展目录的 build-info 缓存', async () => 
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('日志分页：按页取应用日志，Hook 检查筛选后仍能计总数', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const { buildAppLogRow } = await import('../src/store-side-data.js');
+  const dir = await mkdtemp(pathMod.join(tmpdir(), 'ctu-log-page-'));
+  const prevDriver = process.env.STORE_DRIVER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  process.env.STORE_DRIVER = 'sqlite';
+  process.env.SQLITE_PATH = pathMod.join(dir, 't.sqlite');
+  try {
+    await loadAppConfig();
+    const store = await import('../src/store-sqlite.js');
+    await store.close().catch(() => {});
+    await store.init();
+    const rows = [
+      ['Hook触发', { 事件: 'stop' }, '2026-12-30T01:00:00.000Z'],
+      ['Hook触发', { 事件: 'sessionStart' }, '2026-12-30T01:01:00.000Z'],
+      ['Hook校验', { 结果: '通过', 使用人: 'a' }, '2026-12-30T01:02:00.000Z'],
+      ['Hook校验', { 结果: '失败', 使用人: 'b' }, '2026-12-30T01:03:00.000Z'],
+      ['Hook校验', { 步骤: '拒绝', 原因: 'proof' }, '2026-12-30T01:04:00.000Z'],
+      ['插件升级', { 结果: '成功' }, '2026-12-30T01:05:00.000Z'],
+    ];
+    for (const [action, fields, createdAt] of rows) {
+      const row = buildAppLogRow(action, fields, `[${createdAt}] [${action}]`);
+      row.createdAt = createdAt;
+      await store.insertAppLog(row);
+    }
+    assert.equal(await store.countAppLogs(['Hook触发']), 2);
+    const page1 = await store.listAppLogs(1, ['Hook触发'], 0);
+    const page2 = await store.listAppLogs(1, ['Hook触发'], 1);
+    assert.equal(page1.length, 1);
+    assert.equal(page2.length, 1);
+    assert.equal(page1[0].fields['事件'], 'sessionStart');
+    assert.equal(page2[0].fields['事件'], 'stop');
+    assert.equal(await store.countAppLogs(['Hook触发'], '', { event: 'stop' }), 1);
+    const onlyStop = await store.listAppLogs(10, ['Hook触发'], 0, '', { event: 'stop' });
+    assert.equal(onlyStop.length, 1);
+    assert.equal(onlyStop[0].fields['事件'], 'stop');
+    assert.equal(await store.countAppLogs(['Hook校验'], 'ok'), 1);
+    assert.equal(await store.countAppLogs(['Hook校验'], 'fail'), 2);
+    const byUser = await store.listAppLogs(10, ['Hook校验'], 0, '', { users: ['a'] });
+    assert.equal(byUser.length, 1);
+    assert.equal(byUser[0].fields['使用人'], 'a');
+    const failed = await store.listAppLogs(10, ['Hook校验'], 0, 'fail');
+    assert.equal(failed.length, 2);
+    assert.equal(failed[0].fields['步骤'], '拒绝');
+
+    await store.insertSwitchLog({
+      id: 's1',
+      createdAt: '2026-12-30T02:00:00.000Z',
+      operatorUsername: 'alice',
+      memberId: 'm1',
+      usageTotalPercent: 10,
+      status: 'success',
+    });
+    await store.insertSwitchLog({
+      id: 's2',
+      createdAt: '2026-12-30T03:00:00.000Z',
+      operatorUsername: 'bob',
+      memberId: 'm1',
+      usageTotalPercent: 18,
+      status: 'success',
+    });
+    assert.equal(await store.countSwitchLogs(), 2);
+    const older = await store.listSwitchLogs({ limit: 1, offset: 1 });
+    assert.equal(older[0].id, 's1');
+    assert.equal(await store.countSwitchLogs({ q: 'alice' }), 1);
+    const aliceSwitch = await store.listSwitchLogs({ limit: 10, search: { q: 'alice' } });
+    assert.equal(aliceSwitch.length, 1);
+    assert.equal(aliceSwitch[0].id, 's1');
+    const next = await store.findNextSwitchLog('m1', '2026-12-30T02:00:00.000Z');
+    assert.equal(next?.id, 's2');
+    assert.equal(next?.usageTotalPercent, 18);
+  } finally {
+    const sqlite = await import('../src/store-sqlite.js');
+    await sqlite.close().catch(() => {});
+    if (prevDriver === undefined) delete process.env.STORE_DRIVER;
+    else process.env.STORE_DRIVER = prevDriver;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    await loadAppConfig();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('分页跳页：页码收进 1 到总页数', async () => {
+  const { clampPagerPage } = await import('../public/shared.js');
+  assert.equal(clampPagerPage('3', 150, 1), 3);
+  assert.equal(clampPagerPage('0', 150, 4), 1);
+  assert.equal(clampPagerPage('999', 150, 4), 150);
+  assert.equal(clampPagerPage('', 150, 4), 4);
+  assert.equal(clampPagerPage('x', 150, 4), 4);
+});

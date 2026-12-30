@@ -325,6 +325,7 @@
         <div class="panel-head">
           <h2>日志</h2>
           <div class="toolbar">
+            <input type="search" id="logsSearch" placeholder="搜索使用人 / 主机" autocomplete="off" />
             <button type="button" class="btn" id="btnRefreshLogs">刷新</button>
           </div>
         </div>
@@ -380,6 +381,12 @@
               </div>
             </div>
             <div class="logs-pane hidden" data-log-pane="hookFires">
+              <div class="filter-tabs" id="hookFireFilter" role="tablist" aria-label="Hook 触发时机筛选">
+                <button type="button" class="filter-tab active" data-event="all">全部</button>
+                <button type="button" class="filter-tab" data-event="stop">对话结束</button>
+                <button type="button" class="filter-tab" data-event="sessionStart">会话开始</button>
+                <button type="button" class="filter-tab" data-event="workspaceOpen">打开工作区</button>
+              </div>
               <div class="rank-table-wrap logs-table-wrap">
                 <table class="rank-table">
                   <thead>
@@ -479,6 +486,7 @@
                 </table>
               </div>
             </div>
+            <div class="pager" id="logsPager" hidden></div>
           </div>
         </div>
       </section>

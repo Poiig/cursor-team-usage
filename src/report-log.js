@@ -1,7 +1,7 @@
 /** Reporter 自动上报审计日志，落存储驱动。 */
 
 import { randomUUID } from 'node:crypto';
-import { insertReportEvent, listStoredReportEvents, pruneReportEvents } from './store.js';
+import { countStoredReportEvents, insertReportEvent, listStoredReportEvents, pruneReportEvents } from './store.js';
 import { REPORT_EVENTS_MAX } from './store-side-data.js';
 
 /** 客户端附带的本机错误日志，截断后才能进上报记录。 */
@@ -48,10 +48,15 @@ export function normalizeHookFire(body) {
   };
 }
 
-/** @param {number} [limit] */
-export async function listReportEvents(limit = 200) {
+/** @param {number} [limit] @param {number} [offset] @param {object} [search] */
+export async function listReportEvents(limit = 200, offset = 0, search = null) {
   const n = Math.max(1, Math.min(1000, Number(limit) || 200));
-  return listStoredReportEvents(n);
+  return listStoredReportEvents(n, Math.max(0, Number(offset) || 0), search);
+}
+
+/** 日志页分页要上报记录总数。 @param {object} [search] */
+export async function countReportEvents(search = null) {
+  return countStoredReportEvents(search);
 }
 
 /** 报表统计要扫保留期内全部上报，不受日志页 1000 条上限限制。 */

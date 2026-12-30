@@ -95,6 +95,7 @@ import {
   markUsageEventsCatchup,
   loadAccountPresenceMap,
   initStore,
+  countAppLogs,
   listAppLogs,
   listMembers,
   listMemberSessions,
@@ -136,6 +137,8 @@ import {
   createAccountSwitch,
   finishAccountSwitch,
   getSwitchReport,
+  attachNextSwitchLogs,
+  countAccountSwitchLogs,
   listAccountSwitchLogs,
   recommendSwitchMember,
   recordHomeAccountRestore,
@@ -169,7 +172,7 @@ import {
   clearPresenceForMember,
   shouldApplyReportPresence,
 } from './account-presence.js';
-import { listLoginEvents, recordLoginEvent } from './login-log.js';
+import { countLoginEvents, listLoginEvents, recordLoginEvent } from './login-log.js';
 import { createApplication, lookupApplication, markApplication } from './applications.js';
 import { verifyOperatorUsername } from './operator-proof.js';
 import {
@@ -184,9 +187,9 @@ import {
   recordPluginReport,
 } from './plugin-clients.js';
 import { recordPluginUpgrade } from './plugin-upgrade.js';
-import { listReportEvents, listReportEventsForStats, normalizeHookFire, recordReportEvent } from './report-log.js';
+import { countReportEvents, listReportEvents, listReportEventsForStats, normalizeHookFire, recordReportEvent } from './report-log.js';
 import { buildPresenceReport, PRESENCE_REPORT_DAYS } from './presence-report.js';
-import { REPORT_EVENTS_MAX } from './store-side-data.js';
+import { REPORT_EVENTS_MAX, cleanLogQuery } from './store-side-data.js';
 import { pushSwitchApprovalNotice, runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
 import { getPersonDetail } from './people.js';
 import { dailyUserUsage, memberTurnUsage, recordTurnUsage, todayUsageByUser } from './turn-usage.js';
@@ -1324,6 +1327,25 @@ async function serveStatic(urlPath) {
 }
 
 /**
+ * 日志页带 page 时按页取；其它调用仍用原来的 limit。
+ * @param {URL} url
+ * @param {number} fallbackLimit
+ * @param {number} [maxLimit]
+ */
+function readLogsPaging(url, fallbackLimit, maxLimit = 1000) {
+  if (url.searchParams.has('page') || url.searchParams.has('pageSize')) {
+    const pageSize = Math.min(100, Math.max(10, Number(url.searchParams.get('pageSize') || 20) || 20));
+    const page = Math.max(1, Math.floor(Number(url.searchParams.get('page') || 1) || 1));
+    return { paged: true, page, pageSize, limit: pageSize, offset: (page - 1) * pageSize };
+  }
+  const limit = Math.min(
+    maxLimit,
+    Math.max(1, Number(url.searchParams.get('limit') || fallbackLimit) || fallbackLimit),
+  );
+  return { paged: false, page: 1, pageSize: limit, limit, offset: 0 };
+}
+
+/**
  * @param {import('node:http').IncomingMessage} req
  * @param {string} pathname
  */
@@ -1479,6 +1501,32 @@ function formatLogOperatorLabel(username, aliasByUser) {
   if (!name) return '';
   const alias = aliasByUser.get(name.toLowerCase()) || '';
   return alias ? `${name}（${alias}）` : name;
+}
+
+const HOOK_FIRE_EVENTS = new Set(['sessionStart', 'workspaceOpen', 'stop', 'manual']);
+
+/**
+ * 日志搜索按使用人、别名和主机收窄；Hook 触发还可以按事件筛。
+ * @param {URL} url
+ * @param {string} [event]
+ */
+async function readLogSearch(url, event = '') {
+  const q = cleanLogQuery(url.searchParams.get('q'));
+  const fireEvent = HOOK_FIRE_EVENTS.has(event) ? event : '';
+  if (!q && !fireEvent) return null;
+  const users = [];
+  if (q) {
+    const needle = q.toLowerCase();
+    for (const user of await listPublicUsers()) {
+      const username = String(user.username || '').trim();
+      const alias = String(user.alias || '').trim();
+      if (!username) continue;
+      if (username.toLowerCase().includes(needle) || alias.toLowerCase().includes(needle)) {
+        users.push(username);
+      }
+    }
+  }
+  return { q, users, event: fireEvent };
 }
 
 /** 未登录跳登录页时带上原地址，登录后回到原页面（哈希由浏览器自动保留）。 */
@@ -1970,24 +2018,38 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && pathname === '/api/login-logs') {
       await assertAdmin(req);
-      const limit = Number(url.searchParams.get('limit') || 200);
+      const paging = readLogsPaging(url, 200);
+      const search = await readLogSearch(url);
       const aliasByUser = await operatorAliasByUser();
-      const logs = (await listLoginEvents(limit)).map((log) => ({
+      const logs = (await listLoginEvents(paging.limit, paging.offset, search)).map((log) => ({
         ...log,
         operatorLabel: formatLogOperatorLabel(log.username, aliasByUser) || log.username || '—',
       }));
-      return sendJson(res, 200, { logs });
+      if (!paging.paged) return sendJson(res, 200, { logs });
+      return sendJson(res, 200, {
+        logs,
+        total: await countLoginEvents(search),
+        page: paging.page,
+        pageSize: paging.pageSize,
+      });
     }
 
     if (method === 'GET' && pathname === '/api/report-logs') {
       await assertAdmin(req);
-      const limit = Number(url.searchParams.get('limit') || 200);
+      const paging = readLogsPaging(url, 200);
+      const search = await readLogSearch(url);
       const aliasByUser = await operatorAliasByUser();
-      const logs = (await listReportEvents(limit)).map((log) => ({
+      const logs = (await listReportEvents(paging.limit, paging.offset, search)).map((log) => ({
         ...log,
         operatorLabel: formatLogOperatorLabel(log.operatorUsername, aliasByUser) || null,
       }));
-      return sendJson(res, 200, { logs });
+      if (!paging.paged) return sendJson(res, 200, { logs });
+      return sendJson(res, 200, {
+        logs,
+        total: await countReportEvents(search),
+        page: paging.page,
+        pageSize: paging.pageSize,
+      });
     }
 
     // 管理员手动测企微推送（无候选也会发一条说明）
@@ -2082,79 +2144,132 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/switch-logs') {
-      const limit = Number(url.searchParams.get('limit') || 100);
-      const logs = await listAccountSwitchLogs({ limit });
+      const paging = readLogsPaging(url, 100, 500);
+      const search = await readLogSearch(url);
+      let logs = await listAccountSwitchLogs({ limit: paging.limit, offset: paging.offset, search });
+      if (paging.paged) logs = await attachNextSwitchLogs(logs);
       const aliasByUser = new Map(
         (await listPublicUsers()).map((u) => [
           String(u.username || '').toLowerCase(),
           String(u.alias || '').trim(),
         ]),
       );
+      const mapped = logs.map((log) => {
+        const username = String(log.operatorUsername || '').trim();
+        const alias = aliasByUser.get(username.toLowerCase()) || '';
+        return {
+          ...log,
+          operatorAlias: alias || null,
+          operatorLabel: alias ? `${username}（${alias}）` : username || '—',
+        };
+      });
+      if (!paging.paged) return sendJson(res, 200, { logs: mapped });
       return sendJson(res, 200, {
-        logs: logs.map((log) => {
-          const username = String(log.operatorUsername || '').trim();
-          const alias = aliasByUser.get(username.toLowerCase()) || '';
-          return {
-            ...log,
-            operatorAlias: alias || null,
-            operatorLabel: alias ? `${username}（${alias}）` : username || '—',
-          };
-        }),
+        logs: mapped,
+        total: await countAccountSwitchLogs(search),
+        page: paging.page,
+        pageSize: paging.pageSize,
       });
     }
 
     if (method === 'GET' && pathname === '/api/refresh-logs') {
       await assertAdmin(req);
-      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 300)));
-      const logs = await listAppLogs(limit, ['刷新', '自动刷新', '全量刷新']);
-      return sendJson(res, 200, { logs });
+      const paging = readLogsPaging(url, 300);
+      const search = await readLogSearch(url);
+      const actions = ['刷新', '自动刷新', '全量刷新'];
+      const logs = await listAppLogs(paging.limit, actions, paging.offset, '', search);
+      if (!paging.paged) return sendJson(res, 200, { logs });
+      return sendJson(res, 200, {
+        logs,
+        total: await countAppLogs(actions, '', search),
+        page: paging.page,
+        pageSize: paging.pageSize,
+      });
     }
 
     if (method === 'GET' && pathname === '/api/account-logs') {
       await assertAdmin(req);
-      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 300)));
-      const logs = await listAppLogs(limit, ['添加账号', '续票']);
-      return sendJson(res, 200, { logs });
+      const paging = readLogsPaging(url, 300);
+      const search = await readLogSearch(url);
+      const actions = ['添加账号', '续票'];
+      const logs = await listAppLogs(paging.limit, actions, paging.offset, '', search);
+      if (!paging.paged) return sendJson(res, 200, { logs });
+      return sendJson(res, 200, {
+        logs,
+        total: await countAppLogs(actions, '', search),
+        page: paging.page,
+        pageSize: paging.pageSize,
+      });
     }
 
     if (method === 'GET' && pathname === '/api/app-logs') {
       await assertAdmin(req);
-      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 500)));
-      const logs = await listAppLogs(limit);
-      return sendJson(res, 200, { logs });
+      const paging = readLogsPaging(url, 500);
+      const search = await readLogSearch(url);
+      const logs = await listAppLogs(paging.limit, [], paging.offset, '', search);
+      if (!paging.paged) return sendJson(res, 200, { logs });
+      return sendJson(res, 200, {
+        logs,
+        total: await countAppLogs([], '', search),
+        page: paging.page,
+        pageSize: paging.pageSize,
+      });
     }
 
     if (method === 'GET' && pathname === '/api/upgrade-logs') {
       await assertAdmin(req);
-      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
+      const paging = readLogsPaging(url, 200);
+      const search = await readLogSearch(url);
       const aliasByUser = await operatorAliasByUser();
-      const logs = (await listAppLogs(limit, ['插件升级'])).map((log) => ({
+      const logs = (await listAppLogs(paging.limit, ['插件升级'], paging.offset, '', search)).map((log) => ({
         ...log,
         operatorLabel: formatLogOperatorLabel(log.fields?.['操作者'], aliasByUser) || null,
       }));
-      return sendJson(res, 200, { logs });
+      if (!paging.paged) return sendJson(res, 200, { logs });
+      return sendJson(res, 200, {
+        logs,
+        total: await countAppLogs(['插件升级'], '', search),
+        page: paging.page,
+        pageSize: paging.pageSize,
+      });
     }
 
     if (method === 'GET' && pathname === '/api/hook-fire-logs') {
       await assertAdmin(req);
-      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
+      const paging = readLogsPaging(url, 200);
+      const search = await readLogSearch(url, String(url.searchParams.get('event') || ''));
       const aliasByUser = await operatorAliasByUser();
-      const logs = (await listAppLogs(limit, ['Hook触发'])).map((log) => ({
+      const logs = (await listAppLogs(paging.limit, ['Hook触发'], paging.offset, '', search)).map((log) => ({
         ...log,
         operatorLabel: formatLogOperatorLabel(log.fields?.['使用人'], aliasByUser) || null,
       }));
-      return sendJson(res, 200, { logs });
+      if (!paging.paged) return sendJson(res, 200, { logs });
+      return sendJson(res, 200, {
+        logs,
+        total: await countAppLogs(['Hook触发'], '', search),
+        page: paging.page,
+        pageSize: paging.pageSize,
+      });
     }
 
     if (method === 'GET' && pathname === '/api/hook-verify-logs') {
       await assertAdmin(req);
-      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
+      const paging = readLogsPaging(url, 200);
+      const result = String(url.searchParams.get('result') || '');
+      const hookCheck = result === 'ok' || result === 'fail' ? result : '';
+      const search = await readLogSearch(url);
       const aliasByUser = await operatorAliasByUser();
-      const logs = (await listAppLogs(limit, ['Hook校验'])).map((log) => ({
+      const logs = (await listAppLogs(paging.limit, ['Hook校验'], paging.offset, hookCheck, search)).map((log) => ({
         ...log,
         operatorLabel: formatLogOperatorLabel(log.fields?.['使用人'], aliasByUser) || null,
       }));
-      return sendJson(res, 200, { logs });
+      if (!paging.paged) return sendJson(res, 200, { logs });
+      return sendJson(res, 200, {
+        logs,
+        total: await countAppLogs(['Hook校验'], hookCheck, search),
+        page: paging.page,
+        pageSize: paging.pageSize,
+      });
     }
 
     if (method === 'GET' && pathname === '/api/reports/subscriptions') {

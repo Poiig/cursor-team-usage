@@ -1,7 +1,7 @@
 /** 控制台登录审计日志，落存储驱动。 */
 
 import { randomUUID } from 'node:crypto';
-import { insertLoginEvent, listStoredLoginEvents, pruneLoginEvents } from './store.js';
+import { countStoredLoginEvents, insertLoginEvent, listStoredLoginEvents, pruneLoginEvents } from './store.js';
 import { LOGIN_EVENTS_MAX } from './store-side-data.js';
 
 /**
@@ -21,8 +21,13 @@ export async function recordLoginEvent(input) {
   await pruneLoginEvents(LOGIN_EVENTS_MAX);
 }
 
-/** @param {number} [limit] */
-export async function listLoginEvents(limit = 200) {
+/** @param {number} [limit] @param {number} [offset] @param {object} [search] */
+export async function listLoginEvents(limit = 200, offset = 0, search = null) {
   const n = Math.max(1, Math.min(1000, Number(limit) || 200));
-  return listStoredLoginEvents(n);
+  return listStoredLoginEvents(n, Math.max(0, Number(offset) || 0), search);
+}
+
+/** 日志页分页要登录记录总数。 @param {object} [search] */
+export async function countLoginEvents(search = null) {
+  return countStoredLoginEvents(search);
 }

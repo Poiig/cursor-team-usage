@@ -32,6 +32,8 @@ import {
 } from './switch-approval.js';
 import { memberLogLabel, writeAppLog } from './app-log.js';
 import {
+  countSwitchLogs,
+  findNextSwitchLog,
   getAllMembersInternal,
   getMemberInternal,
   getSwitchLog,
@@ -802,10 +804,35 @@ export function publicSwitchLog(log) {
   return rest;
 }
 
-/** @param {{ limit?: number }} [opts] */
+/** @param {{ limit?: number, offset?: number }} [opts] */
 export async function listAccountSwitchLogs(opts) {
   await sweepExpiredTickets();
   return (await listSwitchLogs(opts)).map(publicSwitchLog);
+}
+
+/** 日志页分页要切换记录总数。 @param {object} [search] */
+export async function countAccountSwitchLogs(search = null) {
+  await sweepExpiredTickets();
+  return countSwitchLogs(search);
+}
+
+/**
+ * 分页后本页没有更新的切换，给每条补上下一次切入，前端才能算「切换后新增」。
+ * @param {object[]} logs
+ */
+export async function attachNextSwitchLogs(logs) {
+  return Promise.all(
+    (logs || []).map(async (log) => {
+      if (!log?.memberId) return { ...log, nextSwitch: null };
+      const next = await findNextSwitchLog(log.memberId, log.createdAt);
+      return {
+        ...log,
+        nextSwitch: next
+          ? { createdAt: next.createdAt, usageTotalPercent: next.usageTotalPercent }
+          : null,
+      };
+    }),
+  );
 }
 
 /**

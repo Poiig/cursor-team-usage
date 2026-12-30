@@ -35,6 +35,157 @@ export const PRESENCE_HYDRATE_MS = 7 * 24 * 60 * 60 * 1000;
  * }} SideCtx
  */
 
+/** Hook 检查通过：拒绝和失败都算没过，分页筛选要和日志页同一口径。 */
+function hookCheckLogPassed(fields) {
+  if (String(fields?.['步骤'] || '') === '拒绝') return false;
+  return String(fields?.['结果'] || '') === '通过';
+}
+
+/** SQLite 里 Hook 检查结果存在 fields_json，分页要在库里筛。 */
+function sqliteHookCheckClause(hookCheck) {
+  const passed = `(IFNULL(json_extract(fields_json, '$."步骤"'), '') != '拒绝' AND json_extract(fields_json, '$."结果"') = '通过')`;
+  if (hookCheck === 'ok') return passed;
+  if (hookCheck === 'fail') return `NOT ${passed}`;
+  return '';
+}
+
+/** Postgres 的 fields_json 是 jsonb，分页筛选直接取字段。 */
+function pgHookCheckClause(hookCheck) {
+  const passed = `(COALESCE(fields_json->>'步骤', '') <> '拒绝' AND fields_json->>'结果' = '通过')`;
+  if (hookCheck === 'ok') return passed;
+  if (hookCheck === 'fail') return `NOT ${passed}`;
+  return '';
+}
+
+/** 日志搜索词去掉通配符，避免 LIKE 被输入放大。 */
+export function cleanLogQuery(value) {
+  return String(value || '')
+    .replace(/[%_\\]/g, '')
+    .trim()
+    .slice(0, 80);
+}
+
+/**
+ * @param {{ q?: string, users?: string[], event?: string } | null | undefined} search
+ */
+function logSearchNeedles(search) {
+  const q = cleanLogQuery(search?.q);
+  const users = Array.isArray(search?.users)
+    ? [...new Set(search.users.map((u) => String(u || '').trim()).filter(Boolean))]
+    : [];
+  return { q, users, like: q ? `%${q}%` : '', event: String(search?.event || '').trim() };
+}
+
+/** SQLite 应用日志按事件、使用人和正文收窄。 */
+function sqliteAppLogSearch(search, clauses, params) {
+  const { q, users, like, event } = logSearchNeedles(search);
+  if (event) {
+    clauses.push(`json_extract(fields_json, '$."事件"') = ?`);
+    params.push(event);
+  }
+  if (!q && !users.length) return;
+  const parts = [];
+  if (q) {
+    parts.push('line LIKE ?');
+    params.push(like);
+  }
+  if (users.length) {
+    const marks = users.map(() => '?').join(',');
+    parts.push(`json_extract(fields_json, '$."使用人"') IN (${marks})`);
+    params.push(...users);
+    parts.push(`json_extract(fields_json, '$."操作者"') IN (${marks})`);
+    params.push(...users);
+  }
+  clauses.push(`(${parts.join(' OR ')})`);
+}
+
+/** Postgres 应用日志按事件、使用人和正文收窄。 */
+function pgAppLogSearch(search, clauses, params) {
+  const { q, users, like, event } = logSearchNeedles(search);
+  if (event) {
+    params.push(event);
+    clauses.push(`fields_json->>'事件' = $${params.length}`);
+  }
+  if (!q && !users.length) return;
+  const parts = [];
+  if (q) {
+    params.push(like);
+    parts.push(`line ILIKE $${params.length}`);
+  }
+  if (users.length) {
+    params.push(users);
+    parts.push(`fields_json->>'使用人' = ANY($${params.length}::text[])`);
+    parts.push(`fields_json->>'操作者' = ANY($${params.length}::text[])`);
+  }
+  clauses.push(`(${parts.join(' OR ')})`);
+}
+
+/** 文件驱动按事件、使用人和正文收窄。 */
+function fileAppLogMatches(row, search) {
+  const { q, users, event } = logSearchNeedles(search);
+  if (event && String(row.fields?.['事件'] || '') !== event) return false;
+  if (!q && !users.length) return true;
+  const who = String(row.fields?.['使用人'] || row.fields?.['操作者'] || '');
+  if (users.includes(who)) return true;
+  if (!q) return false;
+  const hay = `${row.line || ''} ${who} ${row.fields?.['主机名'] || ''}`.toLowerCase();
+  return hay.includes(q.toLowerCase());
+}
+
+/** SQLite 登录/上报/切换的人名主机搜索条件。 */
+export function sqliteTextSearch(search, columns, params) {
+  const { q, users, like } = logSearchNeedles(search);
+  if (!q && !users.length) return '';
+  const parts = [];
+  if (q) {
+    for (const col of columns) {
+      parts.push(`IFNULL(${col}, '') LIKE ?`);
+      params.push(like);
+    }
+  }
+  if (users.length && columns.includes('username')) {
+    parts.push(`username IN (${users.map(() => '?').join(',')})`);
+    params.push(...users);
+  }
+  if (users.length && columns.includes('operator_username')) {
+    parts.push(`operator_username IN (${users.map(() => '?').join(',')})`);
+    params.push(...users);
+  }
+  return parts.length ? ` WHERE (${parts.join(' OR ')})` : '';
+}
+
+/** Postgres 登录/上报的人名主机搜索条件。 */
+export function pgTextSearch(search, columns, params) {
+  const { q, users, like } = logSearchNeedles(search);
+  if (!q && !users.length) return '';
+  const parts = [];
+  if (q) {
+    for (const col of columns) {
+      params.push(like);
+      parts.push(`COALESCE(${col}, '') ILIKE $${params.length}`);
+    }
+  }
+  if (users.length && columns.includes('username')) {
+    params.push(users);
+    parts.push(`username = ANY($${params.length}::text[])`);
+  }
+  if (users.length && columns.includes('operator_username')) {
+    params.push(users);
+    parts.push(`operator_username = ANY($${params.length}::text[])`);
+  }
+  return parts.length ? ` WHERE (${parts.join(' OR ')})` : '';
+}
+
+/** 文件登录/上报行是否命中搜索。 */
+export function fileRowMatchesSearch(row, search, fields) {
+  const { q, users } = logSearchNeedles(search);
+  if (!q && !users.length) return true;
+  if (users.includes(String(row.username || row.operatorUsername || ''))) return true;
+  if (!q) return false;
+  const hay = fields.map((key) => String(row[key] || '')).join(' ').toLowerCase();
+  return hay.includes(q.toLowerCase());
+}
+
 /**
  * @param {SideCtx} ctx
  */
@@ -332,11 +483,20 @@ function createSqliteApi(ctx) {
       await persist();
     },
 
-    async listLoginEvents(limit) {
+    async listLoginEvents(limit, offset = 0, search = null) {
+      const params = [];
+      const where = sqliteTextSearch(search, ['username', 'ip'], params);
       return getAll(
-        'SELECT * FROM login_events ORDER BY created_at DESC LIMIT ?',
-        [limit],
+        `SELECT * FROM login_events${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+        [...params, limit, Math.max(0, Number(offset) || 0)],
       ).map(loginRowFromDb);
+    },
+
+    /** 日志页分页要总数，不能只靠本页条数。 */
+    async countLoginEvents(search = null) {
+      const params = [];
+      const where = sqliteTextSearch(search, ['username', 'ip'], params);
+      return Number(getOne(`SELECT COUNT(*) AS n FROM login_events${where}`, params)?.n) || 0;
     },
 
     async insertReportEvent(row) {
@@ -344,11 +504,28 @@ function createSqliteApi(ctx) {
       await persist();
     },
 
-    async listReportEvents(limit) {
+    async listReportEvents(limit, offset = 0, search = null) {
+      const params = [];
+      const where = sqliteTextSearch(
+        search,
+        ['operator_username', 'hostname', 'host_remark', 'member_display_name', 'member_email'],
+        params,
+      );
       return getAll(
-        'SELECT * FROM report_events ORDER BY created_at DESC LIMIT ?',
-        [limit],
+        `SELECT * FROM report_events${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+        [...params, limit, Math.max(0, Number(offset) || 0)],
       ).map(reportRowFromDb);
+    },
+
+    /** 日志页分页要总数。 */
+    async countReportEvents(search = null) {
+      const params = [];
+      const where = sqliteTextSearch(
+        search,
+        ['operator_username', 'hostname', 'host_remark', 'member_display_name', 'member_email'],
+        params,
+      );
+      return Number(getOne(`SELECT COUNT(*) AS n FROM report_events${where}`, params)?.n) || 0;
     },
 
     async listReportHostsSince(sinceIso) {
@@ -415,14 +592,21 @@ function createSqliteApi(ctx) {
       }));
     },
 
-    async listAppLogs(limit = 200, actions = []) {
+    async listAppLogs(limit = 200, actions = [], offset = 0, hookCheck = '', search = null) {
       const allowed = Array.isArray(actions) ? actions.filter(Boolean) : [];
-      const where = allowed.length
-        ? ` WHERE action IN (${allowed.map(() => '?').join(',')})`
-        : '';
+      const clauses = [];
+      const params = [];
+      if (allowed.length) {
+        clauses.push(`action IN (${allowed.map(() => '?').join(',')})`);
+        params.push(...allowed);
+      }
+      const hookClause = sqliteHookCheckClause(hookCheck);
+      if (hookClause) clauses.push(hookClause);
+      sqliteAppLogSearch(search, clauses, params);
+      const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
       return getAll(
-        `SELECT * FROM app_logs${where} ORDER BY created_at DESC LIMIT ?`,
-        [...allowed, limit],
+        `SELECT * FROM app_logs${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+        [...params, limit, Math.max(0, Number(offset) || 0)],
       ).map((row) => ({
         id: String(row.id),
         createdAt: String(row.created_at),
@@ -430,6 +614,22 @@ function createSqliteApi(ctx) {
         line: String(row.line || ''),
         fields: parseJsonObject(row.fields_json),
       }));
+    },
+
+    /** 日志页分页要按类型（以及 Hook 检查筛选）计总数。 */
+    async countAppLogs(actions = [], hookCheck = '', search = null) {
+      const allowed = Array.isArray(actions) ? actions.filter(Boolean) : [];
+      const clauses = [];
+      const params = [];
+      if (allowed.length) {
+        clauses.push(`action IN (${allowed.map(() => '?').join(',')})`);
+        params.push(...allowed);
+      }
+      const hookClause = sqliteHookCheckClause(hookCheck);
+      if (hookClause) clauses.push(hookClause);
+      sqliteAppLogSearch(search, clauses, params);
+      const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
+      return Number(getOne(`SELECT COUNT(*) AS n FROM app_logs${where}`, params)?.n) || 0;
     },
 
     async pruneLoginEvents(max = LOGIN_EVENTS_MAX) {
@@ -875,24 +1075,54 @@ function createPgApi(ctx) {
       await insertLoginEventRow(row);
     },
 
-    async listLoginEvents(limit) {
+    async listLoginEvents(limit, offset = 0, search = null) {
+      const params = [];
+      const where = pgTextSearch(search, ['username', 'ip'], params);
+      params.push(limit, Math.max(0, Number(offset) || 0));
       const { rows } = await query(
-        'SELECT * FROM login_events ORDER BY created_at DESC LIMIT $1',
-        [limit],
+        `SELECT * FROM login_events${where} ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params,
       );
       return rows.map(loginRowFromDb);
+    },
+
+    /** 日志页分页要总数，不能只靠本页条数。 */
+    async countLoginEvents(search = null) {
+      const params = [];
+      const where = pgTextSearch(search, ['username', 'ip'], params);
+      const { rows } = await query(`SELECT COUNT(*)::int AS n FROM login_events${where}`, params);
+      return Number(rows[0]?.n) || 0;
     },
 
     async insertReportEvent(row) {
       await insertReportEventRow(row);
     },
 
-    async listReportEvents(limit) {
+    async listReportEvents(limit, offset = 0, search = null) {
+      const params = [];
+      const where = pgTextSearch(
+        search,
+        ['operator_username', 'hostname', 'host_remark', 'member_display_name', 'member_email'],
+        params,
+      );
+      params.push(limit, Math.max(0, Number(offset) || 0));
       const { rows } = await query(
-        'SELECT * FROM report_events ORDER BY created_at DESC LIMIT $1',
-        [limit],
+        `SELECT * FROM report_events${where} ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params,
       );
       return rows.map(reportRowFromDb);
+    },
+
+    /** 日志页分页要总数。 */
+    async countReportEvents(search = null) {
+      const params = [];
+      const where = pgTextSearch(
+        search,
+        ['operator_username', 'hostname', 'host_remark', 'member_display_name', 'member_email'],
+        params,
+      );
+      const { rows } = await query(`SELECT COUNT(*)::int AS n FROM report_events${where}`, params);
+      return Number(rows[0]?.n) || 0;
     },
 
     async listReportHostsSince(sinceIso) {
@@ -960,17 +1190,21 @@ function createPgApi(ctx) {
       }));
     },
 
-    async listAppLogs(limit = 200, actions = []) {
+    async listAppLogs(limit = 200, actions = [], offset = 0, hookCheck = '', search = null) {
       const allowed = Array.isArray(actions) ? actions.filter(Boolean) : [];
-      const params = [limit];
-      let where = '';
+      const params = [];
+      const clauses = [];
       if (allowed.length) {
-        params.unshift(allowed);
-        where = ' WHERE action = ANY($1::text[])';
+        params.push(allowed);
+        clauses.push(`action = ANY($${params.length}::text[])`);
       }
-      const limitArg = allowed.length ? '$2' : '$1';
+      const hookClause = pgHookCheckClause(hookCheck);
+      if (hookClause) clauses.push(hookClause);
+      pgAppLogSearch(search, clauses, params);
+      const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
+      params.push(limit, Math.max(0, Number(offset) || 0));
       const { rows } = await query(
-        `SELECT * FROM app_logs${where} ORDER BY created_at DESC LIMIT ${limitArg}`,
+        `SELECT * FROM app_logs${where} ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
         params,
       );
       return rows.map((row) => ({
@@ -980,6 +1214,23 @@ function createPgApi(ctx) {
         line: String(row.line || ''),
         fields: typeof row.fields_json === 'object' ? row.fields_json : parseJsonObject(row.fields_json),
       }));
+    },
+
+    /** 日志页分页要按类型（以及 Hook 检查筛选）计总数。 */
+    async countAppLogs(actions = [], hookCheck = '', search = null) {
+      const allowed = Array.isArray(actions) ? actions.filter(Boolean) : [];
+      const params = [];
+      const clauses = [];
+      if (allowed.length) {
+        params.push(allowed);
+        clauses.push(`action = ANY($${params.length}::text[])`);
+      }
+      const hookClause = pgHookCheckClause(hookCheck);
+      if (hookClause) clauses.push(hookClause);
+      pgAppLogSearch(search, clauses, params);
+      const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
+      const { rows } = await query(`SELECT COUNT(*)::int AS n FROM app_logs${where}`, params);
+      return Number(rows[0]?.n) || 0;
     },
 
     async pruneLoginEvents(max = LOGIN_EVENTS_MAX) {
@@ -1154,6 +1405,27 @@ function createFileApi(ctx) {
     await writeFile(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
   }
 
+  /** 文件驱动没有 SQL，分页前先按类型和 Hook 检查结果筛。 */
+  async function filterFileAppLogs(actions, hookCheck, search = null) {
+    const rows = await readJson(paths.appLogs, []);
+    const allowed = new Set(Array.isArray(actions) ? actions.filter(Boolean) : []);
+    return (Array.isArray(rows) ? rows : [])
+      .filter((r) => !allowed.size || allowed.has(r.action))
+      .map((r) => ({
+        id: String(r.id || ''),
+        createdAt: String(r.createdAt || ''),
+        action: String(r.action || ''),
+        line: String(r.line || ''),
+        fields: r.fields || parseJsonObject(r.fieldsJson),
+      }))
+      .filter((r) => {
+        if (hookCheck !== 'ok' && hookCheck !== 'fail') return fileAppLogMatches(r, search);
+        const passed = hookCheckLogPassed(r.fields);
+        if (hookCheck === 'ok' ? !passed : passed) return false;
+        return fileAppLogMatches(r, search);
+      });
+  }
+
   return {
     async initSide() {},
 
@@ -1182,9 +1454,20 @@ function createFileApi(ctx) {
       await writeJson(paths.login, list);
     },
 
-    async listLoginEvents(limit) {
+    async listLoginEvents(limit, offset = 0, search = null) {
       const rows = await readJson(paths.login, []);
-      return (Array.isArray(rows) ? rows : []).slice(0, limit);
+      const filtered = (Array.isArray(rows) ? rows : []).filter((r) =>
+        fileRowMatchesSearch(r, search, ['username', 'ip']),
+      );
+      const start = Math.max(0, Number(offset) || 0);
+      return filtered.slice(start, start + limit);
+    },
+
+    /** 日志页分页要总数。 */
+    async countLoginEvents(search = null) {
+      const rows = await readJson(paths.login, []);
+      return (Array.isArray(rows) ? rows : []).filter((r) => fileRowMatchesSearch(r, search, ['username', 'ip']))
+        .length;
     },
 
     async insertReportEvent(row) {
@@ -1195,9 +1478,33 @@ function createFileApi(ctx) {
       await writeJson(paths.report, list);
     },
 
-    async listReportEvents(limit) {
+    async listReportEvents(limit, offset = 0, search = null) {
       const rows = await readJson(paths.report, []);
-      return (Array.isArray(rows) ? rows : []).slice(0, limit);
+      const filtered = (Array.isArray(rows) ? rows : []).filter((r) =>
+        fileRowMatchesSearch(r, search, [
+          'operatorUsername',
+          'hostname',
+          'hostRemark',
+          'memberDisplayName',
+          'memberEmail',
+        ]),
+      );
+      const start = Math.max(0, Number(offset) || 0);
+      return filtered.slice(start, start + limit);
+    },
+
+    /** 日志页分页要总数。 */
+    async countReportEvents(search = null) {
+      const rows = await readJson(paths.report, []);
+      return (Array.isArray(rows) ? rows : []).filter((r) =>
+        fileRowMatchesSearch(r, search, [
+          'operatorUsername',
+          'hostname',
+          'hostRemark',
+          'memberDisplayName',
+          'memberEmail',
+        ]),
+      ).length;
     },
 
     async listReportHostsSince(sinceIso) {
@@ -1281,19 +1588,15 @@ function createFileApi(ctx) {
         }));
     },
 
-    async listAppLogs(limit = 200, actions = []) {
-      const rows = await readJson(paths.appLogs, []);
-      const allowed = new Set(Array.isArray(actions) ? actions.filter(Boolean) : []);
-      return (Array.isArray(rows) ? rows : [])
-        .filter((r) => !allowed.size || allowed.has(r.action))
-        .slice(0, limit)
-        .map((r) => ({
-          id: String(r.id || ''),
-          createdAt: String(r.createdAt || ''),
-          action: String(r.action || ''),
-          line: String(r.line || ''),
-          fields: r.fields || parseJsonObject(r.fieldsJson),
-        }));
+    async listAppLogs(limit = 200, actions = [], offset = 0, hookCheck = '', search = null) {
+      const filtered = await filterFileAppLogs(actions, hookCheck, search);
+      const start = Math.max(0, Number(offset) || 0);
+      return filtered.slice(start, start + limit);
+    },
+
+    /** 日志页分页要按类型（以及 Hook 检查筛选）计总数。 */
+    async countAppLogs(actions = [], hookCheck = '', search = null) {
+      return (await filterFileAppLogs(actions, hookCheck, search)).length;
     },
 
     async pruneLoginEvents(max = LOGIN_EVENTS_MAX) {

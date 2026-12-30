@@ -771,7 +771,23 @@ export function formatMemberSeatAdvice(member) {
 }
 
 /**
- * 简易分页条：上一页 / 页码 / 下一页；total≤pageSize 时只显示条数。
+ * 把跳页输入收成合法页码；空值或非数字保持当前页。
+ * @param {unknown} value
+ * @param {number} pages
+ * @param {number} current
+ */
+export function clampPagerPage(value, pages, current) {
+  const max = Math.max(1, Math.floor(Number(pages) || 1));
+  const now = Math.min(max, Math.max(1, Math.floor(Number(current) || 1)));
+  const text = String(value ?? '').trim();
+  if (!text) return now;
+  const n = Math.floor(Number(text));
+  if (!Number.isFinite(n)) return now;
+  return Math.min(max, Math.max(1, n));
+}
+
+/**
+ * 简易分页条：上一页 / 页码 / 下一页；页码可输入后回车跳转。total≤pageSize 时只显示条数。
  * @param {HTMLElement | null} el
  * @param {{ page: number, pageSize: number, total: number, onPage: (page: number) => void }} opts
  */
@@ -793,7 +809,10 @@ export function renderPager(el, opts) {
   }
   el.innerHTML = `
     <button type="button" class="btn pager-btn" data-pager="prev" ${page <= 1 ? 'disabled' : ''}>上一页</button>
-    <span class="pager-meta">${page} / ${pages} · 共 ${total} 条</span>
+    <label class="pager-jump">
+      <input type="number" min="1" max="${pages}" value="${page}" inputmode="numeric" aria-label="跳转到页" />
+      <span class="pager-meta">/ ${pages} · 共 ${total} 条</span>
+    </label>
     <button type="button" class="btn pager-btn" data-pager="next" ${page >= pages ? 'disabled' : ''}>下一页</button>`;
   el.querySelectorAll('[data-pager]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -801,6 +820,18 @@ export function renderPager(el, opts) {
       opts.onPage(dir === 'prev' ? page - 1 : page + 1);
     });
   });
+  const input = el.querySelector('.pager-jump input');
+  const jump = () => {
+    const next = clampPagerPage(input?.value, pages, page);
+    if (input) input.value = String(next);
+    if (next !== page) opts.onPage(next);
+  };
+  input?.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    jump();
+  });
+  input?.addEventListener('change', jump);
 }
 
 /** 票据提示里的账号称呼：邮箱优先，后面跟显示名。 */
