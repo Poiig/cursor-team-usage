@@ -4917,6 +4917,9 @@ test('安装插件时把 hook 合并进用户 hooks.json，升级换脚本且不
     assert.match(hooks.hooks.sessionStart[1].command, /^bash /);
     assert.equal(hooks.hooks.workspaceOpen.length, 1);
     assert.equal(hooks.hooks.stop.length, 1);
+    assert.equal(hooks.hooks.sessionEnd.length, 1);
+    assert.equal(hooks.hooks.subagentStop.length, 1);
+    assert.equal(hooks.hooks.postToolUseFailure.length, 1);
     assert.doesNotMatch(hooks.hooks.sessionStart[1].command, /run-report\.cmd/);
     assert.doesNotMatch(hooks.hooks.sessionStart[1].command, /CURSOR_PLUGIN_ROOT/);
     assert.equal(readFileSync(path.join(dest, 'ctu-hook-report.mjs'), 'utf8'), 'script-0.2.45');
@@ -7280,6 +7283,7 @@ test('Hook 触发：只接受已知事件并截断字段', async () => {
       pluginVersion: '0.2.65',
       grokVersion: '3.36',
       email: 'a@x.com',
+      tokenTotal: 15,
     }),
     {
       event: 'stop',
@@ -7287,9 +7291,101 @@ test('Hook 触发：只接受已知事件并截断字段', async () => {
       pluginVersion: '0.2.65',
       grokVersion: '3.36',
       email: 'a@x.com',
+      tokenTotal: 15,
     },
   );
+  assert.equal(normalizeHookFire({ event: 'sessionEnd' }).tokenTotal, 0);
+  assert.equal(normalizeHookFire({ event: 'subagentStop', tokenTotal: -3 }).tokenTotal, 0);
+  assert.equal(normalizeHookFire({ event: 'postToolUseFailure', tokens: 8 }).tokenTotal, 8);
   assert.equal(normalizeHookFire({ event: 'sessionStart', hostname: 'x'.repeat(200) }).hostname.length, 120);
+});
+
+test('Hook 触发 token：没有计数按 0，有则取输入加输出', async () => {
+  const { hookFireTokenTotal } = await import('../extension/cursor-plugin/hooks/ctu-hook-report.mjs');
+  assert.equal(hookFireTokenTotal({ status: 'aborted' }), 0);
+  assert.equal(hookFireTokenTotal({ input_tokens: 12, output_tokens: 3 }), 15);
+});
+
+test('会话结束和工具中断只记触发日志，普通工具失败不记', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync, copyFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const http = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+
+  const home = mkdtempSync(path.join(tmpdir(), 'ctu-fire-only-'));
+  const hooks = path.join(home, '.cursor', 'ctu-presence', 'hooks');
+  const ext = path.join(home, '.cursor', 'extensions', 'poiig.cursor-team-usage-reporter-0.2.69');
+  mkdirSync(hooks, { recursive: true });
+  mkdirSync(ext, { recursive: true });
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'extension');
+  copyFileSync(path.join(root, 'cursor-plugin', 'hooks', 'ctu-hook-report.mjs'), path.join(hooks, 'ctu-hook-report.mjs'));
+  for (const name of ['presence-skip.mjs', 'ctu-file-log.mjs', 'presence-user-hooks.mjs', 'presence-hooks-config.mjs']) {
+    copyFileSync(path.join(root, name), path.join(home, '.cursor', 'ctu-presence', name));
+  }
+
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seen.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  writeFileSync(
+    path.join(ext, 'build-info.json'),
+    JSON.stringify({
+      version: '0.2.69',
+      apiBaseUrl: `http://127.0.0.1:${port}`,
+      accessKey: 'k',
+      operatorUsername: 'alice',
+      operatorProof: 'p',
+    }),
+  );
+
+  const runHook = async (payload) => {
+    const child = spawn(process.execPath, [path.join(hooks, 'ctu-hook-report.mjs')], {
+      env: { ...process.env, HOME: home, USERPROFILE: home, CTU_HOOK_SKIP_UPDATE: '1' },
+      stdio: ['pipe', 'ignore', 'pipe'],
+    });
+    child.stdin.end(JSON.stringify(payload));
+    const code = await new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', resolve);
+    });
+    assert.equal(code, 0);
+  };
+
+  try {
+    await runHook({ hook_event_name: 'postToolUseFailure', is_interrupt: false, user_email: 'alice@x.com' });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(seen.filter((row) => row.url === '/api/agent/hook-fire').length, 0);
+
+    await runHook({ hook_event_name: 'sessionEnd', user_email: 'alice@x.com' });
+    await runHook({
+      hook_event_name: 'postToolUseFailure',
+      is_interrupt: true,
+      input_tokens: 4,
+      output_tokens: 1,
+      user_email: 'alice@x.com',
+    });
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && seen.filter((row) => row.url === '/api/agent/hook-fire').length < 2) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const fires = seen.filter((row) => row.url === '/api/agent/hook-fire').map((row) => row.body);
+    assert.equal(fires.some((row) => row.event === 'sessionEnd' && row.tokenTotal === 0), true);
+    assert.equal(fires.some((row) => row.event === 'postToolUseFailure' && row.tokenTotal === 5), true);
+    assert.equal(seen.some((row) => row.url === '/api/agent/report'), false);
+  } finally {
+    server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test('个人用量：stop 事件拆出缓存 token、去重并按模型汇总', async () => {
@@ -7414,7 +7510,9 @@ test('stop Hook 本机落盘后由一个后台进程补发触发日志和用量'
     ) {
       await new Promise((r) => setTimeout(r, 50));
     }
-    assert.equal(seen.some((row) => row.url === '/api/agent/hook-fire' && row.body.event === 'stop'), true);
+    const fire = seen.find((row) => row.url === '/api/agent/hook-fire' && row.body.event === 'stop');
+    assert.equal(Boolean(fire), true);
+    assert.equal(fire?.body.tokenTotal, 15);
     const usage = seen.find((row) => row.url === '/api/agent/turn-usage');
     assert.equal(usage?.body.turns?.[0]?.turnId, 'g-stop-1');
     assert.equal(usage?.body.turns?.[0]?.email, 'alice@x.com');

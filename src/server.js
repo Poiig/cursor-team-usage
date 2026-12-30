@@ -187,7 +187,7 @@ import {
   recordPluginReport,
 } from './plugin-clients.js';
 import { recordPluginUpgrade } from './plugin-upgrade.js';
-import { countReportEvents, listReportEvents, listReportEventsForStats, normalizeHookFire, recordReportEvent } from './report-log.js';
+import { countReportEvents, HOOK_FIRE_EVENTS, listReportEvents, listReportEventsForStats, normalizeHookFire, recordReportEvent } from './report-log.js';
 import { buildPresenceReport, PRESENCE_REPORT_DAYS } from './presence-report.js';
 import { REPORT_EVENTS_MAX, cleanLogQuery } from './store-side-data.js';
 import { pushSwitchApprovalNotice, runExpiringNotify, setupExpiringNotifySchedule } from './notify.js';
@@ -1503,8 +1503,6 @@ function formatLogOperatorLabel(username, aliasByUser) {
   return alias ? `${name}（${alias}）` : name;
 }
 
-const HOOK_FIRE_EVENTS = new Set(['sessionStart', 'workspaceOpen', 'stop', 'manual']);
-
 /**
  * 日志搜索按使用人、别名和主机收窄；Hook 触发还可以按事件筛。
  * @param {URL} url
@@ -2705,6 +2703,7 @@ const server = http.createServer(async (req, res) => {
         插件版本: fire.pluginVersion || undefined,
         Grok版本: fire.grokVersion || undefined,
         邮箱: fire.email || undefined,
+        Tokens: fire.tokenTotal,
       });
       return sendJson(res, 200, { ok: true });
     }

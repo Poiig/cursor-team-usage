@@ -25,10 +25,21 @@ export async function recordReportEvent(input) {
   await pruneReportEvents(REPORT_EVENTS_MAX);
 }
 
-const HOOK_FIRE_EVENTS = new Set(['sessionStart', 'workspaceOpen', 'stop', 'manual']);
+export const HOOK_FIRE_EVENTS = new Set([
+  'sessionStart',
+  'workspaceOpen',
+  'stop',
+  'sessionEnd',
+  'subagentStop',
+  'postToolUseFailure',
+  'manual',
+]);
+
+/** 单轮 token 超过这个量级只可能是脏数据。 */
+const HOOK_FIRE_TOKENS_MAX = 1e10;
 
 /**
- * Hook 触发上报里只收这几项，非法事件直接丢掉。
+ * Hook 触发上报里只收这几项，非法事件直接丢掉。没有 token 按 0 记。
  * @param {any} body
  */
 export function normalizeHookFire(body) {
@@ -39,12 +50,16 @@ export function normalizeHookFire(body) {
       .replace(/[\u0000-\u001f\u007f]/g, '')
       .trim()
       .slice(0, max) || null;
+  const raw = Number(body?.tokenTotal ?? body?.tokens);
+  const tokenTotal =
+    Number.isFinite(raw) && raw > 0 ? Math.min(Math.round(raw), HOOK_FIRE_TOKENS_MAX) : 0;
   return {
     event,
     hostname: text(body?.hostname, 120),
     pluginVersion: text(body?.pluginVersion, 40),
     grokVersion: text(body?.grokVersion, 40),
     email: text(body?.email, 200),
+    tokenTotal,
   };
 }
 

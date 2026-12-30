@@ -1278,6 +1278,21 @@ async function refreshInstalledHookScripts(remoteVer) {
   await refreshLocalHookScripts(installedRoot);
 }
 
+/** 这些时机只记触发日志，不跑席位上报。工具失败只收用户中断，避免普通失败刷屏。 */
+const FIRE_ONLY_EVENTS = new Set(['sessionEnd', 'subagentStop', 'postToolUseFailure']);
+
+/**
+ * Hook 带来的本轮 token 总数。没有或非法时按 0，日志页才能固定显示。
+ * @param {any} hook
+ */
+export function hookFireTokenTotal(hook) {
+  const inputTokens = Number(hook?.input_tokens);
+  const outputTokens = Number(hook?.output_tokens);
+  const input = Number.isFinite(inputTokens) && inputTokens > 0 ? inputTokens : 0;
+  const output = Number.isFinite(outputTokens) && outputTokens > 0 ? outputTokens : 0;
+  return Math.round(input + output);
+}
+
 /**
  * 从 stop 事件取出本轮用量。中断等没有 token 的轮次不记。
  * @param {any} hook
@@ -1363,18 +1378,20 @@ function spawnHookChild(extra) {
 }
 
 /** 触发记录后台发送，失败不影响本次 Hook。 */
-function scheduleHookFire(event, email) {
+function scheduleHookFire(event, email, tokenTotal = 0) {
   spawnHookChild({
     CTU_HOOK_FIRE: String(event || ''),
     CTU_HOOK_FIRE_EMAIL: String(email || ''),
+    CTU_HOOK_FIRE_TOKENS: String(tokenTotal || 0),
   });
 }
 
 /** 对话结束只再拉起一个后台进程：触发日志和用量同时发，互不等待。 */
-function scheduleStopBackground(email) {
+function scheduleStopBackground(email, tokenTotal = 0) {
   spawnHookChild({
     CTU_HOOK_FIRE: 'stop',
     CTU_HOOK_FIRE_EMAIL: String(email || ''),
+    CTU_HOOK_FIRE_TOKENS: String(tokenTotal || 0),
     CTU_TURN_USAGE_FLUSH: '1',
   });
 }
@@ -1392,6 +1409,7 @@ async function reportHookFire(event, email) {
     pluginVersion: build.version || undefined,
     grokVersion: grokBuildVersion() || undefined,
     email: email || process.env.CTU_HOOK_FIRE_EMAIL || undefined,
+    tokenTotal: Math.max(0, Math.round(Number(process.env.CTU_HOOK_FIRE_TOKENS) || 0)),
   };
   // Cursor 经常不带 user_email，尤其是 sessionStart 和部分 stop；本机缓存邮箱是明文
   if (!fire.email) {
@@ -1552,6 +1570,11 @@ async function main() {
   ) {
     return;
   }
+  if (!VERIFYING && FIRE_ONLY_EVENTS.has(event)) {
+    if (event === 'postToolUseFailure' && hook?.is_interrupt !== true) return;
+    scheduleHookFire(event, hook?.user_email, hookFireTokenTotal(hook));
+    return;
+  }
   // 对话结束很频繁，过期日志留给打开会话时再清
   if (event !== 'stop') {
     try {
@@ -1565,7 +1588,7 @@ async function main() {
     const turn = turnUsageFromHook(hook);
     if (!turn) {
       log(`usage: 本轮无 token status=${hook?.status || ''}`);
-      if (!VERIFYING) scheduleHookFire(event, hook?.user_email);
+      if (!VERIFYING) scheduleHookFire(event, hook?.user_email, 0);
       return;
     }
     mkdirSync(TURN_USAGE_DIR, { recursive: true });
@@ -1575,7 +1598,7 @@ async function main() {
     const bound = await attachTurnAccount(turn);
     writeFileSync(tmp, JSON.stringify(bound), 'utf8');
     renameSync(tmp, file);
-    if (!VERIFYING) scheduleStopBackground(bound.email || hook?.user_email);
+    if (!VERIFYING) scheduleStopBackground(bound.email || hook?.user_email, hookFireTokenTotal(hook));
     return;
   }
   log(`start event=${event} email=${hook?.user_email || ''} node=${process.versions.node} platform=${process.platform}`);

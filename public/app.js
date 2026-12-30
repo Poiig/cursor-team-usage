@@ -280,8 +280,16 @@ const LOGS_PAGE_SIZE = 20;
 let logsPage = 1;
 /** @type {'all' | 'ok' | 'fail'} */
 let hookCheckResultFilter = 'all';
-/** @type {'all' | 'stop' | 'sessionStart' | 'workspaceOpen'} */
+/** @type {'all' | 'stop' | 'sessionStart' | 'workspaceOpen' | 'sessionEnd' | 'subagentStop' | 'postToolUseFailure'} */
 let hookFireEventFilter = 'all';
+const HOOK_FIRE_FILTERS = new Set([
+  'stop',
+  'sessionStart',
+  'workspaceOpen',
+  'sessionEnd',
+  'subagentStop',
+  'postToolUseFailure',
+]);
 let logsSearchTimer = 0;
 /** @type {object[]} */
 let hookCheckLogsCache = [];
@@ -2669,8 +2677,20 @@ async function loadLogs() {
       if (seq !== logsLoadSeq) return;
       const eventLabel = (event) => {
         const key = String(event || '');
-        const zh = { sessionStart: '会话开始', workspaceOpen: '打开工作区', stop: '对话结束', manual: '手动' }[key];
+        const zh = {
+          sessionStart: '会话开始',
+          workspaceOpen: '打开工作区',
+          stop: '对话结束',
+          sessionEnd: '会话结束',
+          subagentStop: '子代理结束',
+          postToolUseFailure: '工具中断',
+          manual: '手动',
+        }[key];
         return zh ? `${key}（${zh}）` : key || '—';
+      };
+      const tokenLabel = (value) => {
+        const n = Number(value);
+        return n > 0 ? formatTokens(n) : '0';
       };
       els.hookFireLogBody.innerHTML = logs.length
         ? logs
@@ -2681,13 +2701,14 @@ async function loadLogs() {
             <td>${escapeHtml(log.operatorLabel || f['使用人'] || '—')}</td>
             <td>${escapeHtml(f['主机名'] || '—')}</td>
             <td class="hook-fire-event">${escapeHtml(eventLabel(f['事件']))}</td>
+            <td class="num">${escapeHtml(tokenLabel(f['Tokens']))}</td>
             <td>${escapeHtml(f['插件版本'] || '—')}</td>
             <td>${escapeHtml(f['Grok版本'] || '—')}</td>
             <td>${escapeHtml(f['邮箱'] || '—')}</td>
           </tr>`;
             })
             .join('')
-        : '<tr><td colspan="7" class="muted">暂无 Hook 触发记录</td></tr>';
+        : '<tr><td colspan="8" class="muted">暂无 Hook 触发记录</td></tr>';
       paintLogsPager(data.total);
       return;
     }
@@ -4613,8 +4634,7 @@ els.hookFireFilter?.addEventListener('click', (event) => {
   const btn = event.target.closest('button[data-event]');
   if (!btn) return;
   const next = btn.dataset.event;
-  hookFireEventFilter =
-    next === 'stop' || next === 'sessionStart' || next === 'workspaceOpen' ? next : 'all';
+  hookFireEventFilter = HOOK_FIRE_FILTERS.has(next) ? next : 'all';
   logsPage = 1;
   void loadLogs();
 });
